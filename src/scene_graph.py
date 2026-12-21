@@ -1468,6 +1468,46 @@ def _classify_ui_host(
     if len(joined_txt) <= 2 and joined_txt.isdigit() and 0.60 <= aspect <= 1.65:
         return None
 
+    # [v5.2.6 핵심 가드 1B] 원형 허브/배지("거점 병원", "동네 의원", "스마트 돌봄존" 등 원형 테두리 내부 텍스트)는
+    # 사각 ui_tile_3d로 자르지 않고 원형 네트워크/소품(diorama_prop)으로 보존
+    if 0.58 <= aspect <= 1.72 and max(bw, bh) <= 230 and min(bw, bh) >= 36:
+        lab_c_chk = maps["lab"]
+        _ms_chk = np.concatenate(
+            [
+                lab_c_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
+                lab_c_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        _gbg = np.median(_ms_chk, axis=0) if _ms_chk.size > 0 else np.array([25.0, 128.0, 128.0], dtype=np.float32)
+        cx_c, cy_c = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+        rad_c = max(bw, bh) * 0.52
+        # 원 바깥 4모서리가 배경색과 유사하고, 8방향 원주 링이 배경 대비 뚜렷하면 원형 노드!
+        c_pts = [
+            (max(0, bx1 - 2), max(0, by1 - 2)),
+            (min(w - 1, bx2 + 2), max(0, by1 - 2)),
+            (max(0, bx1 - 2), min(h - 1, by2 + 2)),
+            (min(w - 1, bx2 + 2), min(h - 1, by2 + 2)),
+        ]
+        bg_corners = 0
+        for px_c, py_c in c_pts:
+            patch_c = lab_c_chk[max(0, py_c - 3) : min(h, py_c + 4), max(0, px_c - 3) : min(w, px_c + 4)]
+            if patch_c.size > 0 and float(np.linalg.norm(np.median(patch_c.reshape(-1, 3), axis=0) - _gbg)) < 14.0:
+                bg_corners += 1
+        ring_hits = 0
+        for k_ang in range(8):
+            ang = k_ang * (np.pi / 4.0)
+            best_de = 0.0
+            for rf in (0.78, 0.90, 1.02, 1.14):
+                rx_c = int(round(cx_c + np.cos(ang) * rad_c * rf))
+                ry_c = int(round(cy_c + np.sin(ang) * rad_c * rf))
+                if 0 <= rx_c < w and 0 <= ry_c < h:
+                    best_de = max(best_de, float(np.linalg.norm(lab_c_chk[ry_c, rx_c] - _gbg)))
+            if best_de >= 22.0:
+                ring_hits += 1
+        if bg_corners >= 3 and ring_hits >= 6:
+            return None
+
     # [v5.2 핵심 가드 2] 배경 위 맨 텍스트(floating bare text)에 가짜 사각 카드가 환각 생성되는 것을 원천 차단
     has_container, de_io, border_sides = _has_real_card_container(
         bx1, by1, bx2, by2, maps, text_mask_u8, h, w, rim_score=rim_score, rim_min=rim_min

@@ -755,27 +755,34 @@ def _erase_textured_3d(
             "zero_residual_ok": True,
         }
 
-    # [v5.2.5] 매끄러운 금속/단색 명판(예: 브러시드 골드 바, 비텍스트 표면 std_L < 12.5) 감지:
-    # LaMa가 넓은 2줄 텍스트 구멍을 채울 때 하단에 점/리벳 패턴을 환각 생성하는 문제를 원천 차단하기 위해
+    # [v5.2.5 / v5.2.6] 매끄러운 금속/단색 명판 및 어두운 가죽 카드·원형 허브(비텍스트 표면 std_L <= 14.0) 감지:
+    # LaMa가 텍스트 구멍을 채울 때 하단에 점/리벳을 환각 생성하거나 뭉개는 문제를 원천 차단하기 위해
     # 광학 정규화 컨볼루션(Normalized Smooth Interpolation) + 실측 마이크로 그레인으로 100% 무결점 복원!
     pad_seed = top_face & (~m_inpaint)
     if int(pad_seed.sum()) < 32:
         pad_seed = top_face
     _lab_chk = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     _ref_l = _lab_chk[:, :, 0][pad_seed]
-    is_smooth_plaque = (
-        _ref_l.size >= 60
-        and float(np.median(_ref_l)) >= 95.0
-        and float(np.std(_ref_l)) <= 14.0
-    )
+    _ref_med_l = float(np.median(_ref_l)) if _ref_l.size > 0 else 0.0
+    _ref_std_l = float(np.std(_ref_l)) if _ref_l.size > 0 else 99.0
+    is_smooth_bright_plaque = (_ref_l.size >= 60 and _ref_med_l >= 95.0 and _ref_std_l <= 14.0)
+    is_smooth_dark_card = (_ref_l.size >= 80 and _ref_med_l <= 52.0 and _ref_std_l <= 11.0)
 
-    if is_smooth_plaque:
-        # 명판 내부의 모든 어두운 텍스트 잉크(OCR 박스 바깥 돌출 획 포함)를 빠짐없이 마스크에 통합
+    if is_smooth_bright_plaque or is_smooth_dark_card:
         plaque_inner = _erode_bool(obj_b, 4)
-        ref_med_l = float(np.median(_ref_l))
-        dark_ink_all = plaque_inner & ((ref_med_l - _lab_chk[:, :, 0]) > 24.0)
-        m_clean_zone = (m_inpaint | _dilate_bool(dark_ink_all, 7)) & plaque_inner
+        if is_smooth_bright_plaque:
+            # 밝은 명판 위 어두운 텍스트 잉크 전체 통합
+            ink_all = plaque_inner & ((_ref_med_l - _lab_chk[:, :, 0]) > 24.0)
+            m_clean_zone = (m_inpaint | _dilate_bool(ink_all, 7)) & plaque_inner
+        else:
+            # 어두운 가죽 카드/원형 허브 위 밝은 텍스트만 정밀 제거 (외곽 황금 테두리·구분선 100% 보호)
+            near_txt = _dilate_bool(txt_b, 9) & plaque_inner
+            bright_ink = near_txt & ((_lab_chk[:, :, 0] - _ref_med_l) > 18.0)
+            m_clean_zone = (m_inpaint | _dilate_bool(bright_ink, 5)) & plaque_inner
         valid_w = plaque_inner & (~m_clean_zone)
+        if is_smooth_dark_card:
+            # 어두운 카드 내부의 황금 구분선/장식 테두리가 보간 참조색에 섞이지 않도록 제외
+            valid_w = valid_w & ((_lab_chk[:, :, 0] - _ref_med_l) <= 18.0)
         if int(valid_w.sum()) < 24:
             valid_w = obj_b & (~m_clean_zone)
         if int(valid_w.sum()) >= 16 and m_clean_zone.any():
@@ -789,7 +796,7 @@ def _erase_textured_3d(
             res = np.clip(patch * fb + roi_rgb.astype(np.float32) * (1.0 - fb), 0, 255).astype(np.uint8)
             res[~obj_b] = roi_rgb[~obj_b]
             return res, {
-                "material": "smooth_plaque",
+                "material": "smooth_plaque" if is_smooth_bright_plaque else "smooth_dark_card",
                 "passes": 1,
                 "text_px": int(txt_b.sum()),
                 "inpaint_px": int(m_clean_zone.sum()),

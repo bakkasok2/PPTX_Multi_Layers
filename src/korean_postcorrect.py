@@ -685,6 +685,7 @@ _KOREAN_OCR_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"험력(?=을|이|은|의|과|으로|하|\s|$)"), "협력"),
     (re.compile(r"[해헤]온대구"), "해운대구"),
     (re.compile(r"둑거노인"), "독거노인"),
+    (re.compile(r"들봄(?=존|\s|$)"), "돌봄"),
     (re.compile(r"퉁근"), "통근"),
     (re.compile(r"필력의\s*주체"), "활력의 주체"),
     (re.compile(r"시물레이션"), "시뮬레이션"),

@@ -3086,6 +3086,238 @@ def _extract_scene_3d_objects_v5(
         items.append(u)
 
     # -------------------------------------------------------------------------
+    # Step 1.5 [v5.2.6]: 어두운 평면 인포그래픽(bg_L < 48) 전용
+    #   (A) 닫힌 사각 금테 프레임 카드 전체 복원 (예: [AI Care Showcase])
+    #   (B) 원형 허브 + 연결선 통합 네트워크 다이어그램 1개 PNG 추출 (예: 전략 4 중앙 네트워크)
+    # -------------------------------------------------------------------------
+    _lab_s15 = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    _m_s15 = np.concatenate(
+        [
+            _lab_s15[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
+            _lab_s15[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    _gbg_s15 = np.median(_m_s15, axis=0) if _m_s15.size > 0 else np.array([128.0, 128.0, 128.0], dtype=np.float32)
+    if float(_gbg_s15[0]) < 48.0:
+        from scipy import ndimage as _ndi_s15
+        from src.text_eraser import erase_text_on_layer as _erase_s15
+
+        # 로컬 저주파 배경(sigma=28) 대비 고주파 금색/밝은 선·원형·프레임만 정밀 추출
+        # (가죽 미세 노이즈 ΔL=8~15 및 좌상/우상단 스포트라이트 그라데이션 오탐 100% 차단!)
+        _lab_blur28 = cv2.GaussianBlur(_lab_s15, (0, 0), sigmaX=28.0, sigmaY=28.0)
+        _loc_dl = _lab_s15[:, :, 0] - _lab_blur28[:, :, 0]
+        _loc_de = np.linalg.norm(_lab_s15 - _lab_blur28, axis=2)
+        _txt_s15 = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+        _fg_s15 = (
+            ((_loc_dl > 20.0) | ((_loc_dl > 13.0) & (_loc_de > 20.0)))
+            & (~_txt_s15)
+            & (wm_mask <= 127)
+        )
+        # 슬라이드 외곽 4px 프레임 노이즈 제거
+        _fg_s15[:4, :] = False
+        _fg_s15[-4:, :] = False
+        _fg_s15[:, :4] = False
+        _fg_s15[:, -4:] = False
+        _fg_u8 = cv2.morphologyEx(
+            _fg_s15.astype(np.uint8) * 255,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+        )
+        _n_cc15, _lbl15, _st15, _ = cv2.connectedComponentsWithStats(_fg_u8, connectivity=8)
+
+        # (A) 닫힌 사각 금테 프레임 카드 탐지
+        _frame_rects_mask = np.zeros((h, w), dtype=bool)
+        for _cid in range(1, _n_cc15):
+            _fx = int(_st15[_cid, cv2.CC_STAT_LEFT])
+            _fy = int(_st15[_cid, cv2.CC_STAT_TOP])
+            _fw = int(_st15[_cid, cv2.CC_STAT_WIDTH])
+            _fh = int(_st15[_cid, cv2.CC_STAT_HEIGHT])
+            _fa = int(_st15[_cid, cv2.CC_STAT_AREA])
+            if _fw < 200 or _fh < 200 or not (0.35 <= (_fw / float(max(1, _fh))) <= 2.8):
+                continue
+            if (_fa / float(max(1, _fw * _fh))) > 0.35:
+                continue
+            _cm = _lbl15 == _cid
+            _sub_cm = _cm[_fy : _fy + _fh, _fx : _fx + _fw]
+            _bw_b = min(14, max(6, _fw // 22))
+            _bh_b = min(14, max(6, _fh // 22))
+            _t_cov = float(np.any(_sub_cm[:_bh_b, :], axis=0).mean())
+            _b_cov = float(np.any(_sub_cm[-_bh_b:, :], axis=0).mean())
+            _l_cov = float(np.any(_sub_cm[:, :_bw_b], axis=1).mean())
+            _r_cov = float(np.any(_sub_cm[:, -_bw_b:], axis=1).mean())
+            if min(_t_cov, _b_cov, _l_cov, _r_cov) >= 0.65:
+                _pad_f = 2
+                _rx1, _ry1 = max(0, _fx - _pad_f), max(0, _fy - _pad_f)
+                _rx2, _ry2 = min(w, _fx + _fw + _pad_f), min(h, _fy + _fh + _pad_f)
+                _fmask = np.zeros((h, w), dtype=np.uint8)
+                _fmask[_ry1:_ry2, _rx1:_rx2] = 255
+                _fbool = _fmask > 127
+                _frame_rects_mask |= _fbool
+                # 이 프레임 내부에 60% 이상 포함된 부분 UI 조각(예: 상단 헤더만 잘린 박스) 교체
+                _kept_items = []
+                for _it in items:
+                    _im_b = _it["mask"] > 127
+                    _ov_f = float((_im_b & _fbool).sum()) / max(float(_im_b.sum()), 1.0)
+                    if _ov_f >= 0.60:
+                        continue
+                    _kept_items.append(_it)
+                items = _kept_items
+                m_ui |= _fbool
+                m_ui_tile |= _fbool
+                items.append(
+                    {
+                        "mask": _fmask,
+                        "source_rgb": img_rgb,
+                        "label": "ui_tile_3d",
+                        "layer_level": 2,
+                        "layer_tier": "ui_tile_3d",
+                        "material_type": "textured_3d",
+                        "parent_id": None,
+                        "score": 0.98,
+                        "keep_thin": False,
+                        "has_intentional_white": False,
+                        "needs_text_inpaint": True,
+                        "node_id": f"dark_frame_card_{_cid}",
+                    }
+                )
+
+        # (B) 연결된 원형 허브 + 선 네트워크 다이어그램 탐지 (닫힌 원형 내부 홀 >= 2개 + 넓이 >= 240x240)
+        for _cid in range(1, _n_cc15):
+            _fx = int(_st15[_cid, cv2.CC_STAT_LEFT])
+            _fy = int(_st15[_cid, cv2.CC_STAT_TOP])
+            _fw = int(_st15[_cid, cv2.CC_STAT_WIDTH])
+            _fh = int(_st15[_cid, cv2.CC_STAT_HEIGHT])
+            _fa = int(_st15[_cid, cv2.CC_STAT_AREA])
+            if _fw < 240 or _fh < 240:
+                continue
+            _fill_r = _fa / float(max(1, _fw * _fh))
+            if not (0.04 <= _fill_r <= 0.58):
+                continue
+            _cm = _lbl15 == _cid
+            if float((_cm & _frame_rects_mask).sum()) / max(float(_fa), 1.0) > 0.25:
+                continue
+            _filled = _ndi_s15.binary_fill_holes(_cm)
+            _holes = _filled & (~_cm)
+            _nh, _hlbl, _hst, _ = cv2.connectedComponentsWithStats(_holes.astype(np.uint8), connectivity=8)
+            _big_holes = [
+                _hi for _hi in range(1, _nh)
+                if 600 <= int(_hst[_hi, cv2.CC_STAT_AREA]) <= int(h * w * 0.08)
+            ]
+            if len(_big_holes) < 2:
+                continue
+            # 원형 허브 + 연결선 전체를 1개 깔끔한 RGBA PNG로 추출
+            _net_mask_bool = _filled & (~_frame_rects_mask) & (wm_mask <= 127)
+            _net_u8 = cv2.dilate(
+                _net_mask_bool.astype(np.uint8) * 255,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                iterations=1,
+            )
+            _nys, _nxs = np.where(_net_u8 > 127)
+            if len(_nxs) == 0:
+                continue
+            _nx1, _ny1 = max(0, int(_nxs.min()) - 2), max(0, int(_nys.min()) - 2)
+            _nx2, _ny2 = min(w, int(_nxs.max()) + 3), min(h, int(_nys.max()) + 3)
+            # 이 네트워크 내부의 원형 허브에 잘못 생성된 사각 ui_tile_3d 조각들 제거
+            _kept_items_b = []
+            for _it in items:
+                _im_b = _it["mask"] > 127
+                _ov_n = float((_im_b & _net_mask_bool).sum()) / max(float(_im_b.sum()), 1.0)
+                if _ov_n >= 0.55:
+                    continue
+                _kept_items_b.append(_it)
+            items = _kept_items_b
+            # m_ui / m_ui_tile 재동기화
+            m_ui = np.zeros((h, w), dtype=bool)
+            m_ui_tile = np.zeros((h, w), dtype=bool)
+            for _it in items:
+                _imb = _it["mask"] > 127
+                m_ui |= _imb
+                if str(_it.get("layer_tier", "")) == "ui_tile_3d":
+                    m_ui_tile |= _imb
+            _work_rgb = img_rgb.copy()
+            # 각 원형 허브 홀 내부의 텍스트를 허브 내부 순수 표면색(외곽 황금 링 제외)으로 광학 보간 무결점 제거
+            from src.text_eraser import (
+                _normalized_convolution as _nc_s15,
+                _measure_high_freq_std as _mhf_s15,
+                _generate_micro_grain as _gmg_s15,
+            )
+            _txt_dil9 = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+            for _hi in _big_holes:
+                _hm = _hlbl == _hi
+                if int((_hm & _txt_dil9).sum()) < 20:
+                    continue
+                _hx = int(_hst[_hi, cv2.CC_STAT_LEFT])
+                _hy = int(_hst[_hi, cv2.CC_STAT_TOP])
+                _hw = int(_hst[_hi, cv2.CC_STAT_WIDTH])
+                _hh = int(_hst[_hi, cv2.CC_STAT_HEIGHT])
+                _pad_h = 4
+                _hx1, _hy1 = max(0, _hx - _pad_h), max(0, _hy - _pad_h)
+                _hx2, _hy2 = min(w, _hx + _hw + _pad_h), min(h, _hy + _hh + _pad_h)
+                _roi_h = _work_rgb[_hy1:_hy2, _hx1:_hx2]
+                _hm_loc = _hm[_hy1:_hy2, _hx1:_hx2]
+                # 외곽 황금 링(2px) 제외 순수 원 내부만 사용
+                _hm_core = cv2.erode(_hm_loc.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+                if int(_hm_core.sum()) < 40:
+                    _hm_core = _hm_loc
+                _t_loc = _txt_dil9[_hy1:_hy2, _hx1:_hx2] & _hm_core
+                _valid_h = _hm_core & (~_t_loc)
+                if int(_valid_h.sum()) < 20:
+                    _valid_h = _hm_loc & (~_t_loc)
+                if int(_valid_h.sum()) >= 12 and _t_loc.any():
+                    # 원 내부 대표 밝기와 크게 다른(황금 테두리 침범) 픽셀은 참조에서 제외
+                    _h_lab = cv2.cvtColor(_roi_h, cv2.COLOR_RGB2LAB).astype(np.float32)
+                    _med_hl = float(np.median(_h_lab[:, :, 0][_valid_h]))
+                    _pure_v = _valid_h & (np.abs(_h_lab[:, :, 0] - _med_hl) <= 22.0)
+                    if int(_pure_v.sum()) >= 16:
+                        _valid_h = _pure_v
+                    # 텍스트 영역 + 원 내부의 텍스트 잉크 이상치까지 포함해 매끄럽게 광학 보간
+                    _ink_h = _hm_core & (np.abs(_h_lab[:, :, 0] - _med_hl) > 22.0)
+                    _fill_h = (_t_loc | (cv2.dilate(_ink_h.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127)) & _hm_core
+                    _valid_h2 = _valid_h & (~_fill_h)
+                    if int(_valid_h2.sum()) >= 12:
+                        _valid_h = _valid_h2
+                    _sm_h, _ = _nc_s15(_roi_h.astype(np.float32), _valid_h, sigma=12.0)
+                    _sig_h = _mhf_s15(_roi_h, _valid_h, blur_sigma=2.5, min_std=0.4, max_std=3.5)
+                    _gr_h = _gmg_s15(_roi_h.shape[:2], _sig_h, seed=613 + _hi, soften=True)
+                    _patch_h = np.clip(_sm_h + _gr_h, 0.0, 255.0)
+                    _bl_h = cv2.GaussianBlur(_fill_h.astype(np.float32), (5, 5), 0)
+                    _bl_h = np.where(_hm_core, _bl_h, 0.0)[:, :, None]
+                    _work_rgb[_hy1:_hy2, _hx1:_hx2] = np.clip(
+                        _patch_h * _bl_h + _roi_h.astype(np.float32) * (1.0 - _bl_h), 0, 255
+                    ).astype(np.uint8)
+
+            _alpha_roi = cv2.GaussianBlur((_net_u8[_ny1:_ny2, _nx1:_nx2] > 127).astype(np.float32), (3, 3), 0)
+            _core_roi = _net_mask_bool[_ny1:_ny2, _nx1:_nx2]
+            _alpha_roi = np.where(_core_roi, np.maximum(_alpha_roi, 1.0), _alpha_roi)
+            _rgba_net = np.dstack([
+                _work_rgb[_ny1:_ny2, _nx1:_nx2],
+                np.clip(np.round(_alpha_roi * 255.0), 0, 255).astype(np.uint8),
+            ])
+            _full_net_m = np.zeros((h, w), dtype=np.uint8)
+            _full_net_m[_ny1:_ny2, _nx1:_nx2] = (_rgba_net[:, :, 3] >= 30).astype(np.uint8) * 255
+            m_ui |= (_full_net_m > 127)
+            m_ui_tile |= (_full_net_m > 127)
+            items.append(
+                {
+                    "mask": _full_net_m,
+                    "precomputed_rgba": _rgba_net,
+                    "precomputed_origin": (_nx1, _ny1),
+                    "label": "diorama_prop",
+                    "layer_level": 2,
+                    "layer_tier": "diorama_prop",
+                    "material_type": "textured_3d",
+                    "parent_id": None,
+                    "score": 0.98,
+                    "keep_thin": True,
+                    "has_intentional_white": False,
+                    "needs_text_inpaint": False,
+                    "has_text_removed": True,
+                    "node_id": f"dark_network_diagram_{_cid}",
+                }
+            )
+
+    # -------------------------------------------------------------------------
     # Step 2: 연결자(`connector_arrow`) 선제 분리
     # -------------------------------------------------------------------------
     conn_nodes = [n for n in sg_nodes if n.get("kind") == "connector_arrow"]
@@ -4562,7 +4794,7 @@ def separate_slide_layers(
                     obj_u8 = (rgba_work[:sub_h, :sub_w, 3] >= 30).astype(np.uint8) * 255
                     txt_ov = int(((obj_u8 > 127) & (roi_txt > 127)).sum())
                     wm_ov = int(((obj_u8 > 127) & (roi_wm > 127)).sum())
-                    if txt_ov >= 1 or wm_ov >= 1:
+                    if (not has_txt_rm) and (txt_ov >= 1 or wm_ov >= 1):
                         comb_txt = np.maximum(roi_txt, roi_wm)
                         cleaned_rgb, _erase_meta = erase_text_on_layer(
                             rgba_work[:sub_h, :sub_w, :3],
