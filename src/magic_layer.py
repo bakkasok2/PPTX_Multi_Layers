@@ -3224,9 +3224,9 @@ def _extract_scene_3d_objects_v5(
         if extent < 0.18:
             continue
 
-        # 텍스트 자체만 감싸는 조각 제외
+        # 텍스트 자체만 감싸는 조각 제외 (줄간격 포함 다행 맨 텍스트 오탐까지 차단)
         txt_ov = float((m_clean & (solid_text_mask > 127)).sum())
-        if txt_ov / max(clean_area, 1.0) > 0.55:
+        if txt_ov / max(clean_area, 1.0) > 0.30:
             continue
 
         # IS-Net 전경 신뢰도 검증 (배경 책상/매트 오탐 차단, 단 중앙 핵심 고에지/고IS-Net 3D 조형물은 나무색이라도 보존!)

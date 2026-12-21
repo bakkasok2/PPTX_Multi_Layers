@@ -458,6 +458,35 @@ def _is_non_text_noise(
     }:
         return True
 
+    # 4b. 원형 금속 메달/배지 내부의 대형 장식 단일 숫자 (예: 동전/원형 엠블럼 안의 '1', '2', '3')
+    #     원형 외곽 링이 감싸고 있으면 독립 그래픽 개체(메달)의 일부로 보존해 원형 훼손 및 사각 절단 방지
+    if not has_kr and len(text) == 1 and text.isdigit() and poly_h >= 36.0 and img_bgr is not None:
+        r_est = int(round(poly_h * 1.15))
+        x0 = max(0, int(round(cx)) - r_est)
+        y0 = max(0, int(round(cy)) - r_est)
+        x1 = min(img_w, int(round(cx)) + r_est)
+        y1 = min(img_h, int(round(cy)) + r_est)
+        patch = img_bgr[y0:y1, x0:x1]
+        if patch.shape[0] >= 40 and patch.shape[1] >= 40:
+            gray_p = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+            edges_p = cv2.Canny(gray_p, 45, 130)
+            ph, pw = edges_p.shape[:2]
+            yy, xx = np.ogrid[:ph, :pw]
+            dist_c = np.sqrt((xx - pw * 0.5) ** 2 + (yy - ph * 0.5) ** 2)
+            ring = (dist_c >= poly_h * 0.55) & (dist_c <= poly_h * 1.05)
+            # 8방위(45도 간격) 섹터 중 최소 6개 이상에 원형 테두리 에지가 존재하면 원형 엠블럼 확정
+            if int(ring.sum()) > 50:
+                ang = np.arctan2(yy - ph * 0.5, xx - pw * 0.5)
+                sectors_hit = 0
+                for s_i in range(8):
+                    a0 = -np.pi + s_i * (np.pi / 4.0)
+                    a1 = a0 + (np.pi / 4.0)
+                    sec = ring & (ang >= a0) & (ang < a1)
+                    if int((edges_p[sec] > 0).sum()) >= 6:
+                        sectors_hit += 1
+                if sectors_hit >= 6:
+                    return True
+
     # 5. 대형/소형 회중시계 문자판 로마숫자 오탐 차단 (XII, XI, XLII, XlII, I~X 등)
     if not has_kr and _is_clock_roman_token(text):
         if _is_inside_clock_dial(img_bgr, feat, img_w, img_h):

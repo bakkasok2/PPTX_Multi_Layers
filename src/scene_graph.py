@@ -1398,7 +1398,24 @@ def _has_real_card_container(
         if de_s >= 13.0 or edge_ok:
             valid_sides += 1
 
+    # 전역 배경 대표색과의 비교: 배경 위 맨 텍스트가 인접 카드 1~2변만 스쳐 통과하는 현상 차단
+    margin_samples = np.concatenate(
+        [
+            lab[int(h * 0.14) : int(h * 0.86), int(w * 0.03) : int(w * 0.06)].reshape(-1, 3),
+            lab[int(h * 0.14) : int(h * 0.86), int(w * 0.94) : int(w * 0.97)].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    global_bg_lab = np.median(margin_samples, axis=0) if margin_samples.size > 0 else in_med
+    de_global_bg = float(np.linalg.norm(in_med - global_bg_lab))
+    de_valid_sides = sum(1 for d in side_des if d >= 13.0)
+
     med_de = float(np.median(side_des)) if side_des else 0.0
+    # 내부가 전역 배경과 거의 동일(de_global_bg < 8.5)하고 뚜렷한 사방 테두리(rim_min >= 8.0)도 없으며
+    # 색차 통과 변도 3개 미만이면 배경 위 맨 텍스트로 간주해 가짜 사각 카드 생성 차단!
+    if de_global_bg < 8.5 and rim_min < 8.0 and de_valid_sides < 3:
+        return False, med_de, valid_sides
+
     has_container = (
         (valid_sides >= 3 and (med_de >= 14.5 or rim_min >= 15.0))
         or (rim_score >= 16.0 and rim_min >= 8.0 and med_de >= 8.0)
@@ -1428,7 +1445,7 @@ def _classify_ui_host(
     rim_min = float(snap.get("rim_min", 0.0))
 
     # [v5.2 핵심 가드 1] 원형 숫자 메달/배지("1","2","3" 등 단일 숫자)는 사각 ui_tile_3d가 아닌 3D/원형 소품(diorama_prop)으로 보존
-    joined_txt = "".join(str(t).strip() for t in (cluster.get("texts") or [])).strip()
+    joined_txt = str(cluster.get("text_preview") or "").replace("/", "").strip()
     if len(joined_txt) <= 2 and joined_txt.isdigit() and 0.60 <= aspect <= 1.65:
         return None
 
