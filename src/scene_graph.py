@@ -1175,6 +1175,25 @@ def _snap_host_rect_around_cluster(
     x2 = min(w, max(x2, tx2 + 6))
     y2 = min(h, max(y2, ty2 + 6))
 
+    # [v5.2.2] 밝은 명판(금색 바 등)이 어두운 배경으로 좌/우 과확장되는 현상 방지
+    lab_map = maps["lab"]
+    if not is_top_band and (x2 - x1) > int(tw * 1.35):
+        inner_nt = (maps["r_rim"][ty1:ty2, tx1:tx2] >= 0)  # 영역 유효성 확인
+        if (ty2 - ty1) >= 12 and (tx2 - tx1) >= 20:
+            plaque_lab = np.median(lab_map[ty1:ty2, tx1:tx2].reshape(-1, 3), axis=0)
+            col_med = np.median(lab_map[max(y1 + 4, ty1) : min(y2 - 4, ty2), x1:x2], axis=0)
+            col_de = np.linalg.norm(col_med - plaque_lab, axis=1)
+            r_start = max(0, tx2 - x1)
+            run = 0
+            for xi in range(r_start, len(col_de)):
+                if col_de[xi] > 28.0:
+                    run += 1
+                    if run >= 8:
+                        x2 = min(x2, x1 + xi - run + 6)
+                        break
+                else:
+                    run = 0
+
     return {
         "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
         "x1": int(x1),

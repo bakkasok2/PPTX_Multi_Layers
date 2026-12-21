@@ -3093,7 +3093,11 @@ def _extract_scene_3d_objects_v5(
     for cn in conn_nodes:
         c_item = _extract_connector_arrow_v5(img_rgb, cn, m_ui, h, w)
         if c_item is not None:
-            m_conn |= c_item["mask"] > 127
+            cm_bool = c_item["mask"] > 127
+            # 텍스트가 12% 이상 겹치는 조각은 연결자(화살표)가 아니라 텍스트 오탐이므로 차단
+            if float((cm_bool & (solid_text_mask > 127)).sum()) / max(float(cm_bool.sum()), 1.0) > 0.12:
+                continue
+            m_conn |= cm_bool
             items.append(c_item)
 
     # -------------------------------------------------------------------------
@@ -3224,10 +3228,25 @@ def _extract_scene_3d_objects_v5(
         if extent < 0.18:
             continue
 
-        # 텍스트 자체만 감싸는 조각 제외 (줄간격 포함 다행 맨 텍스트 오탐까지 차단)
+        # 텍스트 자체만 감싸는 조각 제외 (줄간격 포함 다행 맨 텍스트 + 배경색 혼합 오탐까지 완전 차단)
         txt_ov = float((m_clean & (solid_text_mask > 127)).sum())
-        if txt_ov / max(clean_area, 1.0) > 0.30:
+        txt_ratio = txt_ov / max(clean_area, 1.0)
+        if txt_ratio > 0.30:
             continue
+        if txt_ratio > 0.12:
+            nt_m = m_clean & (solid_text_mask < 127)
+            if int(nt_m.sum()) >= 30:
+                nt_med = np.median(lab_c[nt_m], axis=0)
+                margin_bg = np.concatenate(
+                    [
+                        lab_c[int(h * 0.15) : int(h * 0.85), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
+                        lab_c[int(h * 0.15) : int(h * 0.85), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
+                    ],
+                    axis=0,
+                )
+                g_bg_lab = np.median(margin_bg, axis=0) if margin_bg.size > 0 else nt_med
+                if float(np.linalg.norm(nt_med - g_bg_lab)) < 18.0:
+                    continue
 
         # IS-Net 전경 신뢰도 검증 (배경 책상/매트 오탐 차단, 단 중앙 핵심 고에지/고IS-Net 3D 조형물은 나무색이라도 보존!)
         if isnet_prob is not None:
@@ -3301,6 +3320,8 @@ def _extract_scene_3d_objects_v5(
             if 0.0020 <= ar <= 0.36:
                 full_m = np.zeros((h, w), dtype=bool)
                 full_m[ry1:ry2, rx1:rx2] = lbl_c == cid
+                if float((full_m & (solid_text_mask > 127)).sum()) / max(float(ca), 1.0) > 0.20:
+                    continue
                 med_lab = np.median(lab_c[full_m], axis=0)
                 raw_props.append(
                     {
@@ -3343,6 +3364,8 @@ def _extract_scene_3d_objects_v5(
             if not (0.012 <= ar <= 0.36):
                 continue
             comp_h = lbl_hc == cid
+            if float((comp_h & (solid_text_mask > 127)).sum()) / max(float(ca), 1.0) > 0.20:
+                continue
             e_d = float(edges_c[comp_h].mean())
             i_m = float(isnet_prob[comp_h].mean()) if isnet_prob is not None else 0.0
             if e_d <= 0.04 and i_m < 0.28:
