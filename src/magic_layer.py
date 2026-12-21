@@ -3097,6 +3097,13 @@ def _extract_scene_3d_objects_v5(
             # 텍스트가 12% 이상 겹치는 조각은 연결자(화살표)가 아니라 텍스트 오탐이므로 차단
             if float((cm_bool & (solid_text_mask > 127)).sum()) / max(float(cm_bool.sum()), 1.0) > 0.12:
                 continue
+            # 얇은 세로/대각선 구분선은 배경에 보존 (connector_arrow로 떼어내지 않음)
+            cys, cxs = np.where(cm_bool)
+            if len(cxs) > 0:
+                cbw = int(cxs.max()) - int(cxs.min()) + 1
+                cbh = int(cys.max()) - int(cys.min()) + 1
+                if cbw < 36 and cbh > int(cbw * 1.6):
+                    continue
             m_conn |= cm_bool
             items.append(c_item)
 
@@ -3472,16 +3479,62 @@ def _extract_scene_3d_objects_v5(
             ly = np.clip(np.round(np.linspace(cy1, cy2, steps)).astype(np.int32), 0, h - 1)
             return bool(slab_barrier[ly, lx].any())
 
+        # [v5.2.4] 수평 연속 파이프라인 브리지 병합:
+        # 좌·우 파이프 조각이 중간 짧은 직선 구간(<= 240px)으로 끊긴 경우,
+        # 사이의 금속/전경 브리지 픽셀을 복원해 끊김 없는 단일 연속 파이프 개체로 병합한다!
+        margin_s_pipe = np.concatenate(
+            [
+                lab_c[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
+                lab_c[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        g_bg_pipe = np.median(margin_s_pipe, axis=0) if margin_s_pipe.size > 0 else np.array([25.0, 128.0, 128.0], dtype=np.float32)
+
         for i in range(n_rp):
             for j in range(i + 1, n_rp):
                 ri, rj = _find(i), _find(j)
                 if ri == rj:
                     continue
-                # 공간 근접 여부 (Hard Barrier 미통과 조건)
-                if not (dil_masks[i] & raw_props[j]["mask"]).any() and not (dil_masks[j] & raw_props[i]["mask"]).any():
-                    continue
                 if _crosses_barrier(grp_mask[ri], grp_mask[rj]):
                     continue
+
+                is_touch = (dil_masks[i] & raw_props[j]["mask"]).any() or (dil_masks[j] & raw_props[i]["mask"]).any()
+                bridge_mask: np.ndarray | None = None
+
+                if not is_touch:
+                    # 수평 파이프 브리지 검사
+                    ys_a, xs_a = np.where(grp_mask[ri])
+                    ys_b, xs_b = np.where(grp_mask[rj])
+                    if len(xs_a) == 0 or len(xs_b) == 0:
+                        continue
+                    ax1, ax2, ay1, ay2 = int(xs_a.min()), int(xs_a.max()), int(ys_a.min()), int(ys_a.max())
+                    bx1, bx2, by1, by2 = int(xs_b.min()), int(xs_b.max()), int(ys_b.min()), int(ys_b.max())
+                    if ax1 > bx1:
+                        ax1, ax2, ay1, ay2, bx1, bx2, by1, by2 = bx1, bx2, by1, by2, ax1, ax2, ay1, ay2
+                    gap_x = bx1 - ax2
+                    ov_y1, ov_y2 = max(ay1, by1), min(ay2, by2)
+                    min_h = max(1, min(ay2 - ay1 + 1, by2 - by1 + 1))
+                    if 0 < gap_x <= 240 and (ov_y2 - ov_y1) >= int(min_h * 0.35):
+                        de_ij_b = float(np.linalg.norm(grp_lab[ri] - grp_lab[rj]))
+                        if de_ij_b <= 26.0:
+                            # 갭 구간에서 배경 대비 뚜렷한 금속/전경 연속 브리지 확인
+                            gx1, gx2 = max(0, ax2 - 4), min(w, bx1 + 4)
+                            gy1, gy2 = max(0, ov_y1 - 8), min(h, ov_y2 + 8)
+                            corridor_lab = lab_c[gy1:gy2, gx1:gx2]
+                            de_cor = np.linalg.norm(corridor_lab - g_bg_pipe[None, None, :], axis=2)
+                            fg_cor = (de_cor > 18.0) & (~m_ui[gy1:gy2, gx1:gx2]) & (solid_text_mask[gy1:gy2, gx1:gx2] < 127)
+                            col_has_fg = np.any(fg_cor, axis=0)
+                            if col_has_fg.size > 0 and float(np.mean(col_has_fg)) >= 0.85:
+                                fg_u8 = cv2.morphologyEx(
+                                    fg_cor.astype(np.uint8) * 255,
+                                    cv2.MORPH_CLOSE,
+                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                                )
+                                bridge_mask = np.zeros((h, w), dtype=bool)
+                                bridge_mask[gy1:gy2, gx1:gx2] = fg_u8 > 127
+                    if bridge_mask is None:
+                        continue
 
                 # 재질 Lab 유사성 (ΔE <= 26.0) 또는 강한 부품 포함(>= 50%)
                 de_ij = float(np.linalg.norm(grp_lab[ri] - grp_lab[rj]))
@@ -3492,6 +3545,8 @@ def _extract_scene_3d_objects_v5(
                     continue
 
                 union_m = grp_mask[ri] | grp_mask[rj]
+                if bridge_mask is not None:
+                    union_m = union_m | bridge_mask
                 union_ratio = float(union_m.sum()) / img_area
                 union_is_hero = _is_central_hero_3d(union_m)
                 max_u_ratio = 0.36 if union_is_hero else 0.22
@@ -4702,19 +4757,36 @@ def separate_slide_layers(
     if not has_base_surface:
         # [v5.0 scene_3d 순수 빈 책상 배경 복원]
         # 추출 성공/탈락 여부와 무관하게 scene_graph의 모든 중앙 콘텐츠 + all_objects_mask 강제 합집합
-        v5_all_content = scene_3d_aux_masks.get("all_content_mask")
-        base_remove_3d = (
-            np.maximum(all_objects_mask, v5_all_content)
-            if v5_all_content is not None and v5_all_content.shape[:2] == (h, w)
-            else all_objects_mask
+        # [v5.2.4] 어두운 평면 인포그래픽 배경(L < 48, 예: 다크 가죽/네이비 슬라이드) 감지:
+        # 3D 원목 책상(L >= 80)과 달리 25px 드리움 그림자가 없고 1~2px 얇은 황금 구분선이 텍스트 바로 옆에 있으므로,
+        # 실제 추출된 개체(`all_objects_mask`)만 타이트하게 제거(15x15)해 배경 구분선을 100% 보존한다!
+        _bg_lab_chk = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        _margin_l = np.concatenate(
+            [
+                _bg_lab_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05), 0].ravel(),
+                _bg_lab_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98), 0].ravel(),
+            ]
         )
-        obj_dil = cv2.dilate(base_remove_3d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45)), iterations=1)
-        # 방향성 그림자 팽창 (하단 +20px)
-        k_sh_3d = np.zeros((41, 11), dtype=np.uint8)
-        k_sh_3d[20:, :] = 1
-        obj_dil = cv2.dilate(obj_dil, k_sh_3d, iterations=1)
+        is_dark_flat_bg = (float(np.median(_margin_l)) < 48.0) if _margin_l.size > 0 else False
 
-        txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
+        if is_dark_flat_bg:
+            base_remove_3d = all_objects_mask
+            obj_dil = cv2.dilate(base_remove_3d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
+            txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), iterations=1)
+        else:
+            v5_all_content = scene_3d_aux_masks.get("all_content_mask")
+            base_remove_3d = (
+                np.maximum(all_objects_mask, v5_all_content)
+                if v5_all_content is not None and v5_all_content.shape[:2] == (h, w)
+                else all_objects_mask
+            )
+            obj_dil = cv2.dilate(base_remove_3d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45)), iterations=1)
+            # 방향성 그림자 팽창 (하단 +20px)
+            k_sh_3d = np.zeros((41, 11), dtype=np.uint8)
+            k_sh_3d[20:, :] = 1
+            obj_dil = cv2.dilate(obj_dil, k_sh_3d, iterations=1)
+            txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
+
         wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)), iterations=1)
         bg_remove_mask = np.maximum(np.maximum(obj_dil, txt_dil), wm_dil)
 

@@ -174,13 +174,14 @@ def _extract_top_face_mask(roi_rgb: np.ndarray, obj_b: np.ndarray, txt_b: np.nda
 
     top_l = float(np.percentile(l_ch[ref_upper], 60))
     # 하단 24% 구간에서 텍스트가 아닌 픽셀 중 상단면보다 현저히 어두운 픽셀(3D 입체 두께/베벨)만 제외
-    # 중요: (~txt_b)를 반드시 적용해 하단 줄의 어두운 글자 잉크가 베벨로 오인되지 않도록 보호한다.
+    # 중요: (~_dilate_bool(txt_b, 15))를 적용해 하단 줄의 돌출 글자 획/받침이 베벨로 오인되어 남지 않도록 보호한다.
+    txt_guard = _dilate_bool(txt_b, 15)
     bottom_band = np.zeros((h, w), dtype=bool)
     bottom_band[y_min + int(bh * 0.76) : y_max + 1, :] = True
-    dark_bevel = obj_b & bottom_band & (~txt_b) & ((top_l - l_ch) > 22.0)
+    dark_bevel = obj_b & bottom_band & (~txt_guard) & ((top_l - l_ch) > 22.0)
 
     # 좌우 외곽 3px 어두운 측면도 제외 (텍스트 제외)
-    side_bevel = obj_b & (~_erode_bool(obj_b, 7)) & (~txt_b) & ((top_l - l_ch) > 26.0)
+    side_bevel = obj_b & (~_erode_bool(obj_b, 7)) & (~txt_guard) & ((top_l - l_ch) > 26.0)
     top_face = obj_b & (~dark_bevel) & (~side_bevel)
     if int(top_face.sum()) < int(obj_b.sum()) * 0.35:
         return obj_b.copy()
@@ -768,10 +769,12 @@ def _erase_textured_3d(
     passes = 1
 
     # 2-Pass 로컬 배경 추정 잔상 검증 게이트 (어두운 베벨 제외 순수 상단면만 valid_ref로 사용)
-    valid_ref = m_inner & (~_dilate_bool(m_inpaint, 5))
+    # m_inpaint 내부뿐 아니라 인접 13px 링까지 검사해 OCR 박스 하단/좌우로 살짝 삐져나온 글자 받침 잔상까지 100% 소거
+    check_zone = (m_inpaint | _dilate_bool(m_inpaint, 13)) & m_inner
+    valid_ref = m_inner & (~_dilate_bool(check_zone, 5))
     if int(valid_ref.sum()) < 24:
         valid_ref = top_face & (~m_inpaint)
-    ver1 = verify_zero_residual(res, m_inpaint, valid_ref, de_floor=11.0)
+    ver1 = verify_zero_residual(res, check_zone if check_zone.any() else m_inpaint, valid_ref, de_floor=11.0)
     res_before_p2 = int(ver1["residual_px"])
     ver_final = ver1
 
@@ -785,7 +788,7 @@ def _erase_textured_3d(
             blend2 = np.where(top_face, blend2, 0.0)[:, :, None]
             res = np.clip(res2_pad.astype(np.float32) * blend2 + res.astype(np.float32) * (1.0 - blend2), 0, 255).astype(np.uint8)
             passes = 2
-            ver_final = verify_zero_residual(res, m_inpaint, valid_ref, de_floor=11.0)
+            ver_final = verify_zero_residual(res, check_zone if check_zone.any() else m_inpaint, valid_ref, de_floor=11.0)
 
             # 2차 LaMa 후에도 강한 텍스트 잔상이 남으면 국소 Normalized Convolution + 실측 그레인 클린업
             if not ver_final["passed"] and ver_final["residual_mask"].any():
@@ -799,7 +802,7 @@ def _erase_textured_3d(
                     fb = cv2.GaussianBlur(still_m.astype(np.float32), (5, 5), 0)
                     fb = np.where(top_face, fb, 0.0)[:, :, None]
                     res = np.clip(patch * fb + res.astype(np.float32) * (1.0 - fb), 0, 255).astype(np.uint8)
-                    ver_final = verify_zero_residual(res, m_inpaint, valid_ref, de_floor=11.0)
+                    ver_final = verify_zero_residual(res, check_zone if check_zone.any() else m_inpaint, valid_ref, de_floor=11.0)
 
     # 오브젝트 바깥 픽셀 100% 보존
     res[~obj_b] = roi_rgb[~obj_b]

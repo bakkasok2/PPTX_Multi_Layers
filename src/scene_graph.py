@@ -2097,6 +2097,13 @@ def _detect_connector_arrows(
         for i in range(len(diorama_props)):
             for j in range(i + 1, len(diorama_props)):
                 pa, pb = diorama_props[i], diorama_props[j]
+                paw, pah = int(pa["bbox"][2]), int(pa["bbox"][3])
+                pbw, pbh = int(pb["bbox"][2]), int(pb["bbox"][3])
+                # 가로로 긴 파이프/배너형 구조물은 연결 막대로 쪼개지 않고 하나의 연속 구조물로 유지
+                if (paw / max(1.0, float(pah))) > 1.85 or (pbw / max(1.0, float(pbh))) > 1.85:
+                    continue
+                if paw > int(w * 0.28) or pbw > int(w * 0.28):
+                    continue
                 gap = _bbox_gap_distance(pa["bbox"], pb["bbox"])
                 # 이미 맞닿은 연속 구조물(예: 수평 파이프 좌/우 조각)은 연결 막대로 자르지 않음
                 if gap < 24 or gap > int(w * 0.14):
@@ -2110,7 +2117,7 @@ def _detect_connector_arrows(
                 mx2 = int(min(w, max(acx, bcx) - abs(bcx - acx) * 0.25))
                 my1 = int(max(0, min(acy, bcy) - 22))
                 my2 = int(min(h, max(acy, bcy) + 22))
-                if mx2 <= mx1 + 20 or my2 <= my1 + 14:
+                if mx2 <= mx1 + 36 or my2 <= my1 + 16:
                     continue
                 roi_em = edge_mag[my1:my2, mx1:mx2]
                 if float((roi_em > 45.0).mean()) >= 0.12:
