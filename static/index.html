@@ -97,7 +97,20 @@
     .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
     .btn-success { background: var(--success); border-color: var(--success); color: #06281e; }
     .btn-success:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+    .btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
     .btn-sm { padding: 4px 9px; font-size: 11px; }
+    .elapsed-pill {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 700;
+      color: #a5b4fc;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 2px 9px;
+      border-radius: 99px;
+      white-space: nowrap;
+    }
 
     select.scope-select {
       background: var(--bg-card);
@@ -530,12 +543,14 @@
         <option value="current">현재 슬라이드만 분리</option>
       </select>
       <button class="btn btn-primary" id="btnProcess" disabled>매직레이어 분리 시작</button>
+      <button class="btn btn-danger" id="btnCancel" style="display:none;">중단</button>
       <button class="btn btn-success" id="btnDownload" disabled>PPTX 저장 &amp; 다운로드</button>
     </div>
   </header>
 
   <div class="progress-bar-wrap">
     <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+    <span class="elapsed-pill" id="elapsedTimer" style="display:none;">⏱ 00:00</span>
     <span id="statusText">PPTX 파일을 업로드하면 자동으로 슬라이드 이미지를 추출합니다.</span>
   </div>
 
@@ -666,9 +681,45 @@
       showOutlines: true,
       selectedTextId: null,
       pollTimer: null,
+      elapsedTimer: null,
+      processStartMs: null,
     };
 
     const $ = (id) => document.getElementById(id);
+
+    function formatElapsed(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const hh = Math.floor(s / 3600);
+      const mm = Math.floor((s % 3600) / 60);
+      const ss = s % 60;
+      const pad = (n) => String(n).padStart(2, "0");
+      return hh > 0 ? `${pad(hh)}:${pad(mm)}:${pad(ss)}` : `${pad(mm)}:${pad(ss)}`;
+    }
+
+    function startElapsedTimer() {
+      stopElapsedTimer();
+      state.processStartMs = Date.now();
+      const el = $("elapsedTimer");
+      el.style.display = "inline-block";
+      el.textContent = "⏱ 00:00";
+      state.elapsedTimer = setInterval(() => {
+        if (!state.processStartMs) return;
+        const sec = (Date.now() - state.processStartMs) / 1000;
+        el.textContent = `⏱ ${formatElapsed(sec)}`;
+      }, 1000);
+    }
+
+    function stopElapsedTimer(finalSec = null) {
+      if (state.elapsedTimer) {
+        clearInterval(state.elapsedTimer);
+        state.elapsedTimer = null;
+      }
+      if (finalSec !== null && Number.isFinite(finalSec)) {
+        const el = $("elapsedTimer");
+        el.style.display = "inline-block";
+        el.textContent = `⏱ ${formatElapsed(finalSec)}`;
+      }
+    }
 
     function setStatus(pct, msg) {
       $("progressFill").style.width = `${Math.max(0, Math.min(100, pct))}%`;
@@ -911,6 +962,11 @@
       const scope = $("scopeSelect").value;
       const slideIndices = scope === "current" ? [state.currentSlide] : null;
       $("btnProcess").disabled = true;
+      $("btnDownload").disabled = true;
+      $("btnCancel").style.display = "inline-flex";
+      $("btnCancel").disabled = false;
+      $("btnCancel").textContent = "중단";
+      startElapsedTimer();
       setStatus(5, "v5.1 Semantic Scene Graph 매직레이어 분리 작업을 시작합니다...");
 
       try {
@@ -927,9 +983,26 @@
         if (!res.ok) throw new Error(data.detail || "작업 시작 실패");
         pollJobStatus();
       } catch (err) {
+        stopElapsedTimer();
         $("btnProcess").disabled = false;
+        $("btnCancel").style.display = "none";
         setStatus(0, `오류: ${err.message}`);
         alert(err.message);
+      }
+    }
+
+    async function cancelProcessing() {
+      if (!state.jobId) return;
+      $("btnCancel").disabled = true;
+      $("btnCancel").textContent = "중단 중...";
+      try {
+        const res = await fetch(`/api/jobs/${state.jobId}/cancel`, { method: "POST" });
+        const data = await res.json();
+        if (res.ok && data.message) {
+          setStatus(parseFloat($("progressFill").style.width) || 10, data.message);
+        }
+      } catch (err) {
+        console.error(err);
       }
     }
 
@@ -941,12 +1014,18 @@
           const res = await fetch(`/api/jobs/${state.jobId}/status`);
           const st = await res.json();
           setStatus(st.progress || 0, st.message || "");
+          if (typeof st.elapsed_sec === "number" && st.elapsed_sec > 0) {
+            $("elapsedTimer").style.display = "inline-block";
+            $("elapsedTimer").textContent = `⏱ ${formatElapsed(st.elapsed_sec)}`;
+          }
           if (state.jobMeta) state.jobMeta.processed_slides = st.processed_slides || [];
           renderSlideList();
 
-          if (st.status === "completed") {
+          if (st.status === "completed" || st.status === "cancelled") {
             clearInterval(state.pollTimer);
+            stopElapsedTimer(typeof st.elapsed_sec === "number" ? st.elapsed_sec : null);
             $("btnProcess").disabled = false;
+            $("btnCancel").style.display = "none";
             $("btnDownload").disabled = !st.has_output;
             if ((st.processed_slides || []).includes(state.currentSlide)) {
               await fetchSlideLayers(state.currentSlide);
@@ -955,7 +1034,9 @@
             loadFonts();
           } else if (st.status === "error") {
             clearInterval(state.pollTimer);
+            stopElapsedTimer(typeof st.elapsed_sec === "number" ? st.elapsed_sec : null);
             $("btnProcess").disabled = false;
+            $("btnCancel").style.display = "none";
             alert(`매직레이어 분리 중 오류: ${st.error || st.message}`);
           }
         } catch (err) {
@@ -1242,6 +1323,7 @@
     $("dropZone").addEventListener("click", () => $("fileInput").click());
     $("fileInput").addEventListener("change", (e) => uploadFile(e.target.files[0]));
     $("btnProcess").addEventListener("click", startProcessing);
+    $("btnCancel").addEventListener("click", cancelProcessing);
     $("btnDownload").addEventListener("click", exportAndDownload);
     $("btnSearchFont").addEventListener("click", () => loadFonts($("fontSearch").value.trim()));
     $("fontSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") loadFonts($("fontSearch").value.trim()); });

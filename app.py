@@ -44,6 +44,69 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 # 메모리 내 Job 상태 관리 (job_meta.json에도 영속화)
 _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
+_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+def _build_mixed_slides_data(
+    job: dict[str, Any],
+    layers_dir: Path,
+    overrides: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """분리 완료된 슬라이드는 매직레이어로, 미분리 슬라이드는 원본 이미지 상태로 전체 슬라이드 목록을 구성."""
+    processed_set = set(int(i) for i in job.get("processed_slides") or [])
+    ov_map = overrides or {}
+    slides_data: list[dict[str, Any]] = []
+
+    for s_meta in sorted(job.get("slides") or [], key=lambda x: int(x["slide_index"])):
+        s_idx = int(s_meta["slide_index"])
+        layer_json = layers_dir / f"slide_{s_idx:03d}" / "layer_data.json"
+        if s_idx in processed_set and layer_json.exists():
+            s_data = read_json(layer_json)
+            ov = ov_map.get(str(s_idx)) or ov_map.get(s_idx)
+            if isinstance(ov, dict):
+                if "include_background" in ov:
+                    s_data["include_background"] = bool(ov["include_background"])
+                if "include_objects" in ov:
+                    s_data["include_objects"] = bool(ov["include_objects"])
+                if "include_texts" in ov:
+                    s_data["include_texts"] = bool(ov["include_texts"])
+                if "hidden_object_ids" in ov:
+                    hidden_objs = set(ov["hidden_object_ids"] or [])
+                    for obj in s_data.get("objects") or []:
+                        obj["visible"] = obj.get("id") not in hidden_objs
+                if "text_edits" in ov and isinstance(ov["text_edits"], dict):
+                    for txt in s_data.get("texts") or []:
+                        tid = txt.get("id")
+                        if tid in ov["text_edits"]:
+                            edit = ov["text_edits"][tid]
+                            if "text" in edit:
+                                txt["text"] = str(edit["text"])
+                            if "font_size_pt" in edit:
+                                txt["font_size_pt"] = float(edit["font_size_pt"])
+                            if "visible" in edit:
+                                txt["visible"] = bool(edit["visible"])
+                            if "bold" in edit:
+                                txt["bold"] = bool(edit["bold"])
+                            if "font_name" in edit and edit["font_name"]:
+                                txt["font_name"] = str(edit["font_name"])
+                                txt["font_override"] = str(edit["font_name"])
+            slides_data.append(s_data)
+        else:
+            # 미분리 슬라이드는 원본 고해상도 슬라이드 이미지 1장으로 그대로 유지
+            slides_data.append(
+                {
+                    "slide_index": s_idx,
+                    "image_width": int(s_meta.get("width") or 1376),
+                    "image_height": int(s_meta.get("height") or 768),
+                    "background_path": s_meta.get("image_path"),
+                    "include_background": True,
+                    "include_objects": False,
+                    "include_texts": False,
+                    "objects": [],
+                    "texts": [],
+                }
+            )
+    return slides_data
 
 
 class FontInstallRequest(BaseModel):
@@ -278,7 +341,12 @@ def _run_job_background(
         normalized_mode = "auto"
 
     try:
+        cancel_evt = _CANCEL_EVENTS.setdefault(job_id, threading.Event())
+        cancel_evt.clear()
         job["status"] = "processing"
+        job["cancel_requested"] = False
+        job["started_at"] = time.time()
+        job["finished_at"] = None
         job["progress"] = 5
         job["error"] = None
         job["font_mode"] = normalized_mode
@@ -322,8 +390,12 @@ def _run_job_background(
 
         processed_set = set(int(i) for i in job.get("processed_slides") or [])
         total_n = len(targets)
+        cancelled = False
 
         for idx_pos, s_meta in enumerate(targets):
+            if cancel_evt.is_set():
+                cancelled = True
+                break
             s_idx = int(s_meta["slide_index"])
             pct = 10 + int((idx_pos / max(1, total_n)) * 80)
             job["progress"] = pct
@@ -346,18 +418,20 @@ def _run_job_background(
             processed_set.add(s_idx)
             job["processed_slides"] = sorted(processed_set)
             _save_job(job_id, job)
+            if cancel_evt.is_set():
+                cancelled = True
+                break
 
-        # 완료된 슬라이드들로 기본 output.pptx 자동 생성
-        job["progress"] = 93
-        job["message"] = "분리된 레이어를 계층형 PPTX 파일로 조립 중..."
+        # 완료/중단 시: 분리된 슬라이드는 매직레이어로, 미분리 슬라이드는 원본 이미지 상태로 전체 PPTX 조립
+        job["progress"] = 95 if not cancelled else max(int(job.get("progress") or 10), 10)
+        job["message"] = (
+            f"작업 중단 — 분리 완료 {len(processed_set)}장 + 원본 유지 {max(0, job['total_slides'] - len(processed_set))}장으로 PPTX 저장 중..."
+            if cancelled
+            else "분리된 레이어를 계층형 PPTX 파일로 조립 중..."
+        )
         _save_job(job_id, job)
 
-        slides_data = []
-        for s_idx in sorted(processed_set):
-            layer_json = layers_dir / f"slide_{s_idx:03d}" / "layer_data.json"
-            if layer_json.exists():
-                slides_data.append(read_json(layer_json))
-
+        slides_data = _build_mixed_slides_data(job, layers_dir)
         out_pptx = job_dir / "output.pptx"
         build_pptx_from_layers(
             slides_data=slides_data,
@@ -368,12 +442,22 @@ def _run_job_background(
         )
 
         job["output_pptx_path"] = str(out_pptx.resolve())
-        job["status"] = "completed"
-        job["progress"] = 100
-        job["message"] = f"총 {len(slides_data)}장 매직레이어 분리 및 PPTX 조립 완료!"
+        job["finished_at"] = time.time()
+        if cancelled:
+            unproc_cnt = max(0, int(job["total_slides"]) - len(processed_set))
+            job["status"] = "cancelled"
+            job["message"] = (
+                f"작업 중단됨 — {len(processed_set)}/{job['total_slides']}장 분리 저장 완료 "
+                f"(나머지 {unproc_cnt}장 원본 유지, 다운로드 가능)"
+            )
+        else:
+            job["status"] = "completed"
+            job["progress"] = 100
+            job["message"] = f"총 {len(processed_set)}/{job['total_slides']}장 매직레이어 분리 및 PPTX 조립 완료!"
         _save_job(job_id, job)
     except Exception as exc:
         job["status"] = "error"
+        job["finished_at"] = time.time()
         job["error"] = str(exc)
         job["message"] = f"처리 중 오류 발생: {exc}"
         _save_job(job_id, job)
@@ -399,16 +483,45 @@ async def api_process_job(job_id: str, req: ProcessJobRequest) -> dict[str, Any]
     }
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_cancel_job(job_id: str) -> dict[str, Any]:
+    job = _load_job(job_id)
+    if job.get("status") != "processing":
+        return {
+            "job_id": job_id,
+            "status": job.get("status"),
+            "message": "현재 진행 중인 작업이 없습니다.",
+        }
+    cancel_evt = _CANCEL_EVENTS.setdefault(job_id, threading.Event())
+    cancel_evt.set()
+    job["cancel_requested"] = True
+    job["message"] = "중단 요청됨 — 현재 슬라이드 처리 후 지금까지 분리된 상태로 저장합니다..."
+    _save_job(job_id, job)
+    return {
+        "job_id": job_id,
+        "status": "cancelling",
+        "message": job["message"],
+    }
+
+
 @app.get("/api/jobs/{job_id}/status")
 async def api_job_status(job_id: str) -> dict[str, Any]:
     job = _load_job(job_id)
+    started_at = job.get("started_at")
+    finished_at = job.get("finished_at")
+    if started_at:
+        elapsed_sec = max(0.0, float((finished_at or time.time()) - float(started_at)))
+    else:
+        elapsed_sec = 0.0
     return {
         "job_id": job["job_id"],
         "original_filename": job["original_filename"],
         "status": job["status"],
+        "cancel_requested": bool(job.get("cancel_requested", False)),
         "progress": job["progress"],
         "message": job["message"],
         "error": job.get("error"),
+        "elapsed_sec": round(elapsed_sec, 1),
         "total_slides": job["total_slides"],
         "processed_slides": job.get("processed_slides") or [],
         "font_mode": job.get("font_mode", "auto"),
@@ -452,41 +565,7 @@ async def api_export_pptx(job_id: str, req: ExportJobRequest) -> dict[str, Any]:
     job["font_mode"] = normalized_mode
 
     overrides = req.slide_overrides or {}
-    slides_data = []
-    for s_idx in sorted(int(i) for i in processed):
-        layer_json = layers_dir / f"slide_{s_idx:03d}" / "layer_data.json"
-        if not layer_json.exists():
-            continue
-        s_data = read_json(layer_json)
-        ov = overrides.get(str(s_idx)) or overrides.get(s_idx)
-        if isinstance(ov, dict):
-            if "include_background" in ov:
-                s_data["include_background"] = bool(ov["include_background"])
-            if "include_objects" in ov:
-                s_data["include_objects"] = bool(ov["include_objects"])
-            if "include_texts" in ov:
-                s_data["include_texts"] = bool(ov["include_texts"])
-            if "hidden_object_ids" in ov:
-                hidden_objs = set(ov["hidden_object_ids"] or [])
-                for obj in s_data.get("objects") or []:
-                    obj["visible"] = obj.get("id") not in hidden_objs
-            if "text_edits" in ov and isinstance(ov["text_edits"], dict):
-                for txt in s_data.get("texts") or []:
-                    tid = txt.get("id")
-                    if tid in ov["text_edits"]:
-                        edit = ov["text_edits"][tid]
-                        if "text" in edit:
-                            txt["text"] = str(edit["text"])
-                        if "font_size_pt" in edit:
-                            txt["font_size_pt"] = float(edit["font_size_pt"])
-                        if "visible" in edit:
-                            txt["visible"] = bool(edit["visible"])
-                        if "bold" in edit:
-                            txt["bold"] = bool(edit["bold"])
-                        if "font_name" in edit and edit["font_name"]:
-                            txt["font_name"] = str(edit["font_name"])
-                            txt["font_override"] = str(edit["font_name"])
-        slides_data.append(s_data)
+    slides_data = _build_mixed_slides_data(job, layers_dir, overrides=overrides)
 
     if not slides_data:
         raise HTTPException(status_code=400, detail="빌드할 슬라이드 레이어 데이터가 없습니다.")
