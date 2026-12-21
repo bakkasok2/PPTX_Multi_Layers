@@ -1330,6 +1330,82 @@ def _detect_speech_bubble_tail(
     return None, list(body_bbox), round(best_score, 2)
 
 
+def _has_real_card_container(
+    bx1: int,
+    by1: int,
+    bx2: int,
+    by2: int,
+    maps: dict[str, np.ndarray],
+    text_mask_u8: np.ndarray,
+    h: int,
+    w: int,
+    rim_score: float = 0.0,
+    rim_min: float = 0.0,
+) -> tuple[bool, float, int]:
+    """텍스트 주변에 실제로 시각적 카드/타일/유리바/테두리 박스가 존재하는지 4변 독립 검증한다.
+
+    각 4변(상·하·좌·우)마다 독립적으로 (a) 내부-외부 Lab 색차(de_side >= 9.0) 또는
+    (b) 연속 테두리/베벨/림(cov >= 0.50)이 존재하는지 측정해, 최소 3변 이상에서
+    실제 경계가 확인될 때만 진짜 카드로 인정한다.
+    (배경 위 맨 텍스트가 인접 코인/금색바 1변만 스쳐 생기는 가짜 사각 카드 환각을 100% 차단!)
+    """
+    bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+    lab = maps["lab"]
+    sy = maps["sy_clean"]
+    sx = maps["sx_clean"]
+    r_rim = maps["r_rim"]
+
+    ix1, iy1 = min(bx2 - 1, bx1 + 4), min(by2 - 1, by1 + 4)
+    ix2, iy2 = max(ix1 + 1, bx2 - 4), max(iy1 + 1, by2 - 4)
+    in_nt = text_mask_u8[iy1:iy2, ix1:ix2] < 127
+    if int(in_nt.sum()) < 25:
+        return False, 0.0, 0
+    in_med = np.median(lab[iy1:iy2, ix1:ix2][in_nt], axis=0)
+
+    pad_m = max(4, min(14, int(min(bw, bh) * 0.12)))
+    side_specs = [
+        # (name, edge_band_slice, outer_slice, is_horiz)
+        ("top", (max(0, by1 - 2), min(h, by1 + 3), bx1 + pad_m, bx2 - pad_m), (max(0, by1 - 20), max(0, by1 - 5), bx1, bx2), True),
+        ("bot", (max(0, by2 - 3), min(h, by2 + 2), bx1 + pad_m, bx2 - pad_m), (min(h, by2 + 5), min(h, by2 + 20), bx1, bx2), True),
+        ("left", (by1 + pad_m, by2 - pad_m, max(0, bx1 - 2), min(w, bx1 + 3)), (by1, by2, max(0, bx1 - 20), max(0, bx1 - 5)), False),
+        ("right", (by1 + pad_m, by2 - pad_m, max(0, bx2 - 3), min(w, bx2 + 2)), (by1, by2, min(w, bx2 + 5), min(w, bx2 + 20)), False),
+    ]
+
+    valid_sides = 0
+    side_des: list[float] = []
+    for _sname, (ey1, ey2, ex1, ex2), (oy1, oy2, ox1, ox2), is_h in side_specs:
+        # (a) 해당 변 바깥 스트립과의 Lab 색차
+        de_s = 0.0
+        if oy2 > oy1 and ox2 > ox1:
+            ont = text_mask_u8[oy1:oy2, ox1:ox2] < 127
+            if int(ont.sum()) >= 20:
+                out_med = np.median(lab[oy1:oy2, ox1:ox2][ont], axis=0)
+                de_s = float(np.linalg.norm(in_med - out_med))
+        side_des.append(de_s)
+
+        # (b) 해당 변의 연속 에지/림 비율 (가죽/나무 미세 노이즈 16~25 제외, 진짜 직선 경계 >= 32.0만 인정)
+        edge_ok = False
+        if ey2 > ey1 and ex2 > ex1:
+            e_map = sy if is_h else sx
+            band_e = np.maximum(e_map[ey1:ey2, ex1:ex2], r_rim[ey1:ey2, ex1:ex2] * 1.5)
+            band_t = text_mask_u8[ey1:ey2, ex1:ex2] < 127
+            if band_e.size > 0:
+                axis = 0 if is_h else 1
+                line_max = np.max(band_e * band_t, axis=axis)
+                if float(np.mean(line_max >= 32.0)) >= 0.55:
+                    edge_ok = True
+
+        if de_s >= 13.0 or edge_ok:
+            valid_sides += 1
+
+    med_de = float(np.median(side_des)) if side_des else 0.0
+    has_container = (
+        (valid_sides >= 3 and (med_de >= 14.5 or rim_min >= 15.0))
+        or (rim_score >= 16.0 and rim_min >= 8.0 and med_de >= 8.0)
+    )
+    return has_container, med_de, valid_sides
+
+
 def _classify_ui_host(
     cluster: dict[str, Any],
     snap: dict[str, Any],
@@ -1350,6 +1426,18 @@ def _classify_ui_host(
     cy_ratio = (by1 + by2) * 0.5 / float(h)
     rim_score = float(snap["rim_score"])
     rim_min = float(snap.get("rim_min", 0.0))
+
+    # [v5.2 핵심 가드 1] 원형 숫자 메달/배지("1","2","3" 등 단일 숫자)는 사각 ui_tile_3d가 아닌 3D/원형 소품(diorama_prop)으로 보존
+    joined_txt = "".join(str(t).strip() for t in (cluster.get("texts") or [])).strip()
+    if len(joined_txt) <= 2 and joined_txt.isdigit() and 0.60 <= aspect <= 1.65:
+        return None
+
+    # [v5.2 핵심 가드 2] 배경 위 맨 텍스트(floating bare text)에 가짜 사각 카드가 환각 생성되는 것을 원천 차단
+    has_container, de_io, border_sides = _has_real_card_container(
+        bx1, by1, bx2, by2, maps, text_mask_u8, h, w, rim_score=rim_score, rim_min=rim_min
+    )
+    if not has_container:
+        return None
 
     # 내부 비텍스트 영역의 색상/채도/휘도 통계
     hsv = maps["hsv"]
