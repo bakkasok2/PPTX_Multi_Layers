@@ -15,5 +15,5 @@ beautifulsoup4>=4.12.0
 fonttools>=4.47.0
 brotli>=1.1.0
 ultralytics>=8.1.0
-simple-lama-inpainting>=0.1.2
+# simple-lama-inpainting은 Pillow<10 제약 충돌 방지를 위해 별도 설치: pip install --no-deps simple-lama-inpainting
 pywin32>=306; sys_platform == "win32"
