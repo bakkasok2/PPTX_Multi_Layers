@@ -3136,6 +3136,9 @@ def _extract_scene_3d_objects_v5(
             _fa = int(_st15[_cid, cv2.CC_STAT_AREA])
             if _fw < 200 or _fh < 200 or not (0.35 <= (_fw / float(max(1, _fh))) <= 2.8):
                 continue
+            # 슬라이드 전체를 감싸는 외곽 장식 테두리(면적 >= 62%)는 카드가 아니라 배경 장식으로 보존
+            if (_fw * _fh) / img_area >= 0.62:
+                continue
             if (_fa / float(max(1, _fw * _fh))) > 0.35:
                 continue
             _cm = _lbl15 == _cid
@@ -5047,6 +5050,30 @@ def separate_slide_layers(
             solid_text_mask=solid_text_mask_3d,
             wm_mask=wm_mask,
         )
+
+        # [v5.2.7] 어두운 평면 배경(bg_L < 48)에서 밝은 인접 박스(크림색 다이어그램 등)의 흰색이
+        # 하단 텍스트 인페인팅 영역으로 번지는 현상(white bleed) 자동 정화!
+        if is_dark_flat_bg:
+            _cb_lab = cv2.cvtColor(clean_bg_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+            _dark_ref_l = float(np.median(_margin_l))
+            _bleed = (bg_remove_mask > 127) & (_cb_lab[:, :, 0] > (_dark_ref_l + 30.0))
+            if int(_bleed.sum()) >= 80:
+                from src.text_eraser import (
+                    _normalized_convolution as _nc_bg,
+                    _measure_high_freq_std as _mhf_bg,
+                    _generate_micro_grain as _gmg_bg,
+                )
+                _bleed_dil = cv2.dilate(_bleed.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 127
+                _valid_bg = (bg_remove_mask <= 127) & (_cb_lab[:, :, 0] <= (_dark_ref_l + 24.0))
+                if int(_valid_bg.sum()) >= 200:
+                    _sm_bg, _ = _nc_bg(clean_bg_rgb.astype(np.float32), _valid_bg, sigma=18.0)
+                    _sig_bg = _mhf_bg(clean_bg_rgb, _valid_bg, blur_sigma=2.5, min_std=0.5, max_std=4.0)
+                    _gr_bg = _gmg_bg((h, w), _sig_bg, seed=709, soften=True)
+                    _patch_bg = np.clip(_sm_bg + _gr_bg, 0.0, 255.0)
+                    _bl_bg = cv2.GaussianBlur(_bleed_dil.astype(np.float32), (11, 11), 0)[:, :, None]
+                    clean_bg_rgb = np.clip(
+                        _patch_bg * _bl_bg + clean_bg_rgb.astype(np.float32) * (1.0 - _bl_bg), 0, 255
+                    ).astype(np.uint8)
     else:
         obj_dil = cv2.dilate(all_objects_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45)), iterations=1)
         k_sh = np.zeros((15, 7), dtype=np.uint8)

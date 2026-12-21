@@ -1430,10 +1430,12 @@ def _has_real_card_container(
     de_valid_sides = sum(1 for d in side_des if d >= 13.0)
 
     med_de = float(np.median(side_des)) if side_des else 0.0
-    # 내부가 전역 배경과 거의 동일(de_global_bg < 8.5)하고 뚜렷한 사방 테두리(rim_min >= 8.0)도 없으며
-    # 색차 통과 변도 3개 미만이면 배경 위 맨 텍스트로 간주해 가짜 사각 카드 생성 차단!
-    if de_global_bg < 8.5 and rim_min < 8.0 and de_valid_sides < 3:
-        return False, med_de, valid_sides
+    # 내부가 전역 배경과 거의 동일(de_global_bg < 8.5)하고 색차 통과 변이 3개 미만인 경우:
+    # 슬라이드 외곽 테두리·인접 이미지 경계 3변만 스쳐 가짜 카드/유리바가 환각 생성되는 현상을 원천 차단!
+    # 진짜 닫힌 어두운 배너/프레임이라면 4변 모두가 연속 에지/림(valid_sides == 4)이어야만 통과시킨다.
+    if de_global_bg < 8.5 and de_valid_sides < 3:
+        if valid_sides < 4 or rim_min < 10.0:
+            return False, med_de, valid_sides
 
     has_container = (
         (valid_sides >= 3 and (med_de >= 14.5 or rim_min >= 15.0))
@@ -1526,8 +1528,8 @@ def _classify_ui_host(
     else:
         med_s, med_l, std_l = 40.0, 150.0, 20.0
 
-    # 1) ui_glass_bar: 상단(cy < 0.25H) 가로 반투명 유리 제목바 (w/h >= 2.2)
-    if cy_ratio < 0.25 and aspect >= 2.2 and (bw >= int(w * 0.24) or rim_score >= 6.0):
+    # 1) ui_glass_bar: 상단(cy < 0.25H) 가로 반투명 유리 제목바 (w/h >= 2.2, 어두운 배경 위 맨 텍스트 오탐 차단 위해 med_l >= 75)
+    if cy_ratio < 0.25 and aspect >= 2.2 and med_l >= 75.0 and (bw >= int(w * 0.24) or rim_score >= 6.0):
         return {
             "kind": "ui_glass_bar",
             "semantic_type": "ui_glass_bar",
@@ -2195,6 +2197,17 @@ def _detect_margin_ambient_props(
 ) -> list[dict[str, Any]]:
     """배경 유지 보호용 외곽 장식 소품(좌측 화분, 우상단 스탠드 램프, 우측 실타래/도구)을 탐지한다."""
     ambient: list[dict[str, Any]] = []
+    # [v5.2.7] 어두운 평면 인포그래픽 배경(L < 48)에는 3D 책상 스탠드 램프/화분이 존재하지 않으므로
+    # 우측 상단 밝은 다이어그램 박스가 스탠드 램프 전구(V >= 235)로 오인되어 L자로 잘리는 현상을 원천 차단!
+    lab_amb = maps["lab"]
+    _amb_m = np.concatenate(
+        [
+            lab_amb[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05), 0].ravel(),
+            lab_amb[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98), 0].ravel(),
+        ]
+    )
+    if _amb_m.size > 0 and float(np.median(_amb_m)) < 48.0:
+        return ambient
     hsv = maps["hsv"]
     edge_mag = np.hypot(maps["sx"], maps["sy"])
 

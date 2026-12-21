@@ -1154,6 +1154,10 @@ def _detect_tile_occlusion_and_amodal_restore(
 
     top_samples = roi_lab[sample_mask]
     top_med = np.median(top_samples, axis=0)
+    # [v5.2.7] 어두운 내부를 가진 금테 배너/카드(top_med_L < 55)는 외곽 금색 장식 테두리가
+    # 3D 가림 개체(occluder)로 오인되어 뭉개지는 것을 방지하기 위해 Amodal 가림 복원을 생략한다.
+    if float(top_med[0]) < 55.0:
+        return img_rgb, False
     top_de_all = np.linalg.norm(top_samples - top_med[None, :], axis=1)
     top_de_med = float(np.median(top_de_all))
     top_de_mad = float(np.median(np.abs(top_de_all - top_de_med))) + 1.5
