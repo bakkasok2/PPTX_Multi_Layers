@@ -1,0 +1,2709 @@
+"""PPTX Magic Layer v4.0 Scene Graph(장면 그래프) 구축 및 Amodal 박리 계획 엔진.
+
+슬라이드 이미지로부터 명시적 장면 그래프 G = (V, E)를 구축한다.
+- 노드(V):
+  - L0: background (순수 원목/리넨/크림 바닥)
+  - L1: base_surface (밝은 펼친 책 book_light, 어두운 차콜 책 book_dark, 표지 책 book_cover)
+  - L2: book_prop (책 위 대형 물리 소품 — 예: slide_015 좌측 대형 회중시계),
+        content_card / diagram_icon (후속 박리 단계용 표준 슬롯)
+  - L3: foreground_prop (우상단/좌상단 나뭇가지 botanical_branch, 좌하단 작은 회중시계 pocket_watch)
+  - L4: text (편집 가능 텍스트 레이어 메타)
+- 엣지(E):
+  - CONTAINS(parent, child): 책(L1)이 책 위 소품(L2)을 포함
+  - OCCLUDES(upper, lower, amodal_inpaint=True): 상위 개체가 하위 개체를 가림
+    (예: botanical_branch --OCCLUDES--> large_pocket_watch)
+  - ABOVE(upper, lower): 최종 PPTX Z-order 순서
+- 위상 정렬:
+  - OCCLUDES 엣지를 최우선 제약으로 Kahn 위상 정렬을 수행하여
+    '상위 가림 개체 선제거 -> LaMa Amodal 복원 -> 가려졌던 하위 개체 완전 추출'
+    실행 계획(peeling_order, amodal_targets)을 생성한다.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from typing import Any
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# 1. 기하 / 마스크 보조 유틸
+# =============================================================================
+
+
+def _bbox_xywh_to_xyxy(bbox: list[int]) -> tuple[int, int, int, int]:
+    """[x, y, w, h] 좌표를 (x1, y1, x2, y2)로 변환한다."""
+    x, y, w, h = bbox
+    return int(x), int(y), int(x + w), int(y + h)
+
+
+def _bbox_gap_distance(b1: list[int], b2: list[int]) -> float:
+    """두 [x, y, w, h] 바운딩 박스 사이의 최단 유클리드 거리를 반환한다(겹치면 0.0)."""
+    ax1, ay1, ax2, ay2 = _bbox_xywh_to_xyxy(b1)
+    bx1, by1, bx2, by2 = _bbox_xywh_to_xyxy(b2)
+    dx = max(0, max(ax1 - bx2, bx1 - ax2))
+    dy = max(0, max(ay1 - by2, by1 - ay2))
+    return float(np.hypot(dx, dy))
+
+
+def _bbox_intersects(b1: list[int], b2: list[int]) -> bool:
+    """두 [x, y, w, h] 바운딩 박스가 1px 이상 겹치는지 확인한다."""
+    ax1, ay1, ax2, ay2 = _bbox_xywh_to_xyxy(b1)
+    bx1, by1, bx2, by2 = _bbox_xywh_to_xyxy(b2)
+    return (min(ax2, bx2) > max(ax1, bx1)) and (min(ay2, by2) > max(ay1, by1))
+
+
+def _build_text_mask_from_items(
+    h: int,
+    w: int,
+    texts: list[dict[str, Any]] | None,
+    text_mask_u8: np.ndarray | None,
+) -> tuple[np.ndarray, bool]:
+    """입력 text_mask_u8 또는 texts 리스트로부터 (H, W) uint8 텍스트 마스크를 구성한다.
+
+    Returns:
+        (mask_u8, has_text_info): 텍스트 마스크와 텍스트 정보 제공 여부.
+    """
+    if text_mask_u8 is not None and text_mask_u8.shape[:2] == (h, w):
+        return (text_mask_u8 > 127).astype(np.uint8) * 255, True
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    if not texts:
+        return mask, False
+
+    for item in texts:
+        bbox = item.get("bbox")
+        if not bbox or len(bbox) < 4:
+            continue
+        x, y, bw, bh = [int(round(float(v))) for v in bbox[:4]]
+        x1 = max(0, x)
+        y1 = max(0, y)
+        x2 = min(w, x + max(1, bw))
+        y2 = min(h, y + max(1, bh))
+        if x2 > x1 and y2 > y1:
+            mask[y1:y2, x1:x2] = 255
+    return mask, True
+
+
+def _strict_green_foliage_mask(img_rgb: np.ndarray) -> np.ndarray:
+    """나무 책상/베이지 종이 오탐을 0%로 억제한 엄격 녹색 식물(잎/줄기) 마스크를 반환한다."""
+    hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
+    r = img_rgb[:, :, 0].astype(np.int16)
+    g = img_rgb[:, :, 1].astype(np.int16)
+    b = img_rgb[:, :, 2].astype(np.int16)
+    # 유칼립투스/녹색 식물 잎: H∈[32, 95], S>=22, V∈[30, 230], G > R, G > B + 6
+    return (
+        (hsv[:, :, 0] >= 32)
+        & (hsv[:, :, 0] <= 95)
+        & (hsv[:, :, 1] >= 22)
+        & (hsv[:, :, 2] >= 30)
+        & (hsv[:, :, 2] <= 230)
+        & (g > r)
+        & (g > b + 6)
+    )
+
+
+def _relaxed_green_foliage_mask(img_rgb: np.ndarray) -> np.ndarray:
+    """선택된 코너 내부에서 잎/줄기 전체 ROI 바운딩 박스를 잡기 위한 완화된 녹색 식물 마스크."""
+    hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
+    r = img_rgb[:, :, 0].astype(np.int16)
+    g = img_rgb[:, :, 1].astype(np.int16)
+    b = img_rgb[:, :, 2].astype(np.int16)
+    return (
+        (hsv[:, :, 0] >= 25)
+        & (hsv[:, :, 0] <= 95)
+        & (hsv[:, :, 1] >= 18)
+        & (hsv[:, :, 2] >= 28)
+        & (hsv[:, :, 2] <= 235)
+        & (g >= r - 4)
+        & (g > b + 4)
+    )
+
+
+# =============================================================================
+# 2. L1 책(Base Surface) 통일 정밀 탐지 (밝은 책 / 어두운 차콜 책 / 표지 책 / 3D 씬)
+# =============================================================================
+
+
+def _detect_book_surface(
+    img_rgb: np.ndarray,
+    text_mask_u8: np.ndarray,
+) -> dict[str, Any]:
+    """좌/우 외곽 배경 대비 색차(ΔE) + 4변 최외곽 직선 에지 프로파일로 책을 1px 정밀 탐지한다.
+
+    - slide_003/004/007 처럼 내부 그래프/박스가 많은 슬라이드에서도
+      바깥쪽(outermost)에서 안쪽으로 첫 연속 경계를 탐색하므로 내부 축소 버그가 원천 차단된다.
+    - slide_013 어두운 차콜 책(L < 75)도 배경 대비 ΔE + 4변 직선 에지로 동일하게 탐지한다.
+    - slide_001 표지 책(left_x == 0)은 좌측 외곽 종이색 일치 + 상단 수평선 연속성으로 분기한다.
+    - survival_v2_r5 3D 디오라마는 4변 직선 에지 강도 미달로 scene_3d로 정확히 분기한다.
+    """
+    h, w = img_rgb.shape[:2]
+
+    # 0) 중앙 저채도(무채색 종이) 비율 검사: 밝은 책/어두운 차콜 책/표지 책 모두 S<55 비율 >= 0.40,
+    #    반면 3D 디오라마(survival_v2_r5)는 유채색 매트/소품으로 S<55 비율 < 0.15
+    hsv_raw = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
+    low_sat_ratio = float(
+        (hsv_raw[int(h * 0.20) : int(h * 0.80), int(w * 0.20) : int(w * 0.80), 1] < 55).mean()
+    )
+    if low_sat_ratio < 0.38:
+        return {
+            "scene_type": "scene_3d",
+            "book_bbox": None,
+            "is_dark_book": False,
+            "paper_lab": None,
+        }
+
+    # 나무결/리넨 고주파 텍스처 억제를 위한 가벼운 가우시안 블러
+    blur = cv2.GaussianBlur(img_rgb, (5, 5), 1.2)
+    lab = cv2.cvtColor(blur, cv2.COLOR_RGB2LAB).astype(np.float32)
+    gray = cv2.cvtColor(blur, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    # 8px 간격 양측 색차(ΔE_step): 나무결 노이즈는 0에 가깝고, 책 외곽 경계만 뚜렷한 피크 형성
+    step = 8
+    de_v = np.zeros((h, w), dtype=np.float32)
+    de_v[step : h - step, :] = np.linalg.norm(lab[step * 2 :, :] - lab[: h - step * 2, :], axis=2)
+    de_h = np.zeros((h, w), dtype=np.float32)
+    de_h[:, step : w - step] = np.linalg.norm(lab[:, step * 2 :] - lab[:, : w - step * 2], axis=2)
+
+    # 1px 정밀 스냅용 방향성 Sobel (텍스트 영역은 소폭 억제하되 외곽 경계는 보존)
+    sy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    sx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    if text_mask_u8 is not None and int((text_mask_u8 > 127).sum()) > 0:
+        txt_dil = cv2.dilate(text_mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+        # 책 외곽(상/하/좌/우 바깥쪽 15%)은 텍스트 억제 대상에서 제외
+        inner_guard = np.zeros((h, w), dtype=bool)
+        inner_guard[int(h * 0.14) : int(h * 0.86), int(w * 0.16) : int(w * 0.84)] = True
+        excl = txt_dil & inner_guard
+        sy[excl] = 0.0
+        sx[excl] = 0.0
+
+    # --- 1) 상단 수평 경계 (y ∈ [18, 0.14H], 중앙 x ∈ [0.22W, 0.70W]) ---
+    xm1, xm2 = int(w * 0.22), int(w * 0.70)
+    ty_s, ty_e = 18, int(h * 0.14)
+    top_prof = np.median(de_v[ty_s:ty_e, xm1:xm2], axis=1)
+    top_cov = np.mean((de_v[ty_s:ty_e, xm1:xm2] > 14.0).astype(np.float32), axis=1)
+    top_sy_all = np.mean(sy[ty_s:ty_e, xm1:xm2], axis=1)
+    # 크림 배경 위 표지 책(slide_001)은 ΔE가 8~14로 부드럽지만 수평 직선 에지(sy)가 뚜렷함
+    t_idx = int(np.argmax(top_prof * (0.25 + top_cov) + top_sy_all * 0.5))
+    top_y_coarse = ty_s + t_idx
+    top_sy_med = float(
+        np.median(np.max(sy[max(0, top_y_coarse - 6) : min(h, top_y_coarse + 7), xm1:xm2], axis=0))
+    )
+    top_ok = (
+        ((float(top_prof[t_idx]) > 14.0) and (float(top_cov[t_idx]) > 0.50) and (top_sy_med >= 40.0))
+        or ((float(top_prof[t_idx]) > 7.0) and (top_sy_med >= 48.0))
+    )
+
+    if top_ok:
+        a, b = max(12, top_y_coarse - 9), min(ty_e + 8, top_y_coarse + 8)
+        top_sy_row = np.mean(sy[a:b, xm1:xm2], axis=1)
+        peak_val = float(top_sy_row.max())
+        outer_t = np.where(top_sy_row >= peak_val * 0.60)[0]
+        top_y = a + int(outer_t[0]) if len(outer_t) > 0 else (a + int(np.argmax(top_sy_row)))
+        top_y = max(10, top_y - 2)
+    else:
+        top_y = 0
+
+    # --- 2) 하단 수평 경계 (y ∈ [0.85H, H-10], 최외곽 연속 세그먼트의 최강 피크) ---
+    by_s, by_e = int(h * 0.85), h - 10
+    bot_prof = np.median(de_v[by_s:by_e, xm1:xm2], axis=1)
+    bot_cov = np.mean((de_v[by_s:by_e, xm1:xm2] > 14.0).astype(np.float32), axis=1)
+    bot_sy_all = np.mean(sy[by_s:by_e, xm1:xm2], axis=1)
+    b_cands = np.where((bot_prof > 14.0) & (bot_cov > 0.50))[0]
+    bot_ok = False
+    bot_y = h - 1
+    if len(b_cands) > 0:
+        # 연속 세그먼트로 분리 후 최외곽(아래쪽) 세그먼트부터 직선 강도 검증
+        splits_b = np.where(np.diff(b_cands) > 10)[0] + 1
+        b_segments = np.split(b_cands, splits_b)
+        b_score = bot_prof * bot_cov + bot_sy_all * 0.8
+        for seg in reversed(b_segments):
+            best_b = int(seg[int(np.argmax(b_score[seg]))])
+            bot_y_coarse = by_s + best_b
+            bot_sy_med = float(
+                np.median(np.max(sy[max(0, bot_y_coarse - 6) : min(h, bot_y_coarse + 7), xm1:xm2], axis=0))
+            )
+            if bot_sy_med >= 38.0:
+                bot_ok = True
+                a, b = max(by_s, bot_y_coarse - 8), min(h - 6, bot_y_coarse + 9)
+                bot_sy_row = np.mean(sy[a:b, xm1:xm2], axis=1)
+                bot_y = a + int(np.argmax(bot_sy_row))
+                bot_y = min(h - 4, bot_y + 4)
+                break
+
+    # --- 3) 우측 수직 경계 (x ∈ [0.78W, W-25], 최외곽 연속 세그먼트의 최강 피크) ---
+    ym1_r = max(top_y + 40, int(h * 0.35))  # 우상단 나뭇가지 간섭 배제
+    ym2_r = min(bot_y - 40, int(h * 0.88))
+    rx_s, rx_e = int(w * 0.78), w - 25
+    r_prof = np.median(de_h[ym1_r:ym2_r, rx_s:rx_e], axis=0)
+    r_cov = np.mean((de_h[ym1_r:ym2_r, rx_s:rx_e] > 12.0).astype(np.float32), axis=0)
+    r_sx_all = np.mean(sx[ym1_r:ym2_r, rx_s:rx_e], axis=0)
+    r_cands = np.where((r_prof > 12.0) & (r_cov > 0.55))[0]
+    right_ok = False
+    right_x = w - 1
+    if len(r_cands) > 0:
+        splits_r = np.where(np.diff(r_cands) > 10)[0] + 1
+        r_segments = np.split(r_cands, splits_r)
+        r_score = r_prof * r_cov + r_sx_all * 0.8
+        for seg in reversed(r_segments):
+            best_r = int(seg[int(np.argmax(r_score[seg]))])
+            rx_coarse = rx_s + best_r
+            r_sx_med = float(
+                np.median(np.max(sx[ym1_r:ym2_r, max(0, rx_coarse - 6) : min(w, rx_coarse + 7)], axis=1))
+            )
+            if r_sx_med >= 50.0:
+                a, b = max(rx_s, rx_coarse - 8), min(w - 6, rx_coarse + 10)
+                r_sx_col = np.mean(sx[ym1_r:ym2_r, a:b], axis=0)
+                right_x = a + int(np.argmax(r_sx_col))
+                right_x = min(w - 2, right_x + 4)
+                right_ok = True
+                break
+
+    # 상단/하단/우측 중 하나라도 직선 책 경계가 없으면 3D 씬으로 분기
+    if not (top_ok and bot_ok and right_ok):
+        return {
+            "scene_type": "scene_3d",
+            "book_bbox": None,
+            "is_dark_book": False,
+            "paper_lab": None,
+        }
+
+    # --- 4) 좌측 수직 경계 (x ∈ [25, 0.22W], 가장 바깥쪽 작은 x 우선 + 직선 강도 검증) ---
+    ym1_l = max(top_y + 40, int(h * 0.15))
+    ym2_l = min(bot_y - 120, int(h * 0.72))  # 좌하단 시계 간섭 배제
+    lx_s, lx_e = 25, int(w * 0.22)
+    l_prof = np.median(de_h[ym1_l:ym2_l, lx_s:lx_e], axis=0)
+    l_cov = np.mean((de_h[ym1_l:ym2_l, lx_s:lx_e] > 10.0).astype(np.float32), axis=0)
+    l_cands = np.where((l_prof > 10.0) & (l_cov > 0.55))[0]
+
+    # 좌측 외곽 vs 중앙 Lab 색차 계산 (표지 책 판별용)
+    bg_l_lab = np.median(lab[int(h * 0.15) : int(h * 0.65), : int(w * 0.085)].reshape(-1, 3), axis=0)
+    center_lab = np.median(lab[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)].reshape(-1, 3), axis=0)
+    de_center_left = float(np.linalg.norm(center_lab - bg_l_lab))
+
+    left_x = 0
+    for idx_l in range(len(l_cands)):
+        cx = lx_s + int(l_cands[idx_l])
+        l_sx_med = float(
+            np.median(np.max(sx[ym1_l:ym2_l, max(0, cx - 5) : min(w, cx + 6)], axis=1))
+        )
+        # 나무결/그림자 약한 에지(예: slide_010 x=51, sx=28) 차단!
+        if l_sx_med >= 55.0:
+            win_e = min(len(l_prof), int(l_cands[idx_l]) + 18)
+            lx_coarse = lx_s + int(l_cands[idx_l]) + int(np.argmax((l_prof * l_cov)[int(l_cands[idx_l]) : win_e]))
+            a, b = max(10, lx_coarse - 12), min(int(w * 0.24), lx_coarse + 8)
+            l_sx_col = np.mean(sx[ym1_l:ym2_l, a:b], axis=0)
+            peak_val = float(l_sx_col.max())
+            outer_l = np.where(l_sx_col >= peak_val * 0.50)[0]
+            cand_lx = a + int(outer_l[0]) if len(outer_l) > 0 else (a + int(np.argmax(l_sx_col)))
+            cand_lx = max(0, cand_lx - 4)
+
+            # 표지 책(slide_001) 판별: 좌측 외곽이 책 본체와 같은 종이색(dE < 8.5) AND 상단 수평선이 좌측 끝까지 연장
+            tb1, tb2 = max(0, top_y - 6), min(h, top_y + 10)
+            lt_sy_med = (
+                float(np.median(np.max(sy[tb1:tb2, 15 : max(17, cand_lx - 15)], axis=0)))
+                if cand_lx > 50
+                else 0.0
+            )
+            if de_center_left < 8.5 and lt_sy_med >= 30.0:
+                left_x = 0
+            else:
+                left_x = cand_lx
+            break
+
+    bw = int(right_x - left_x + 1)
+    bh = int(bot_y - top_y + 1)
+    area_ratio = (bw * bh) / float(h * w)
+    if area_ratio < 0.35 or area_ratio > 0.96:
+        return {
+            "scene_type": "scene_3d",
+            "book_bbox": None,
+            "is_dark_book": False,
+            "paper_lab": None,
+        }
+
+    # 책 내부 대표 종이색(Lab) 재계산 (텍스트 제외)
+    in_y1, in_y2 = min(h - 1, top_y + 25), max(top_y + 26, bot_y - 25)
+    in_x1, in_x2 = min(w - 1, left_x + 25), max(left_x + 26, right_x - 25)
+    in_non_txt = text_mask_u8[in_y1:in_y2, in_x1:in_x2] < 127
+    if int(in_non_txt.sum()) > 500:
+        paper_lab = np.median(lab[in_y1:in_y2, in_x1:in_x2][in_non_txt], axis=0)
+    else:
+        paper_lab = center_lab
+
+    # 책 내부 종이 균일도 & 3D 스튜디오 보케/스탠드 램프 가드:
+    # 실제 펼친 책/표지 책(book_light/book_dark/book_cover)은 내부 채도 중앙값이 낮고(<=36),
+    # 고채도(S>55) 픽셀 비율이 낮으며(<=0.24), 종이색 균일도(paper_lab 대비 ΔE<18)가 높다(>=0.46).
+    # 반면 3D 디오라마/폴라로이드 슬라이드(예: slide_011, slide_015)는 내부 고채도 미니어처 비율이
+    # 높고 종이 균일도가 현저히 낮으며, 우상단 스탠드 조명 광원 하이라이트(V>=245)를 가진다.
+    in_hsv = hsv_raw[in_y1:in_y2, in_x1:in_x2]
+    in_lab = lab[in_y1:in_y2, in_x1:in_x2]
+    de_paper = np.linalg.norm(in_lab - paper_lab[None, None, :], axis=2)
+    if int(in_non_txt.sum()) > 500:
+        in_s_vals = in_hsv[:, :, 1][in_non_txt]
+        in_med_s = float(np.median(in_s_vals))
+        in_high_sat_ratio = float((in_s_vals > 55).mean())
+        paper_uniformity = float((de_paper[in_non_txt] < 18.0).mean())
+    else:
+        in_med_s = float(np.median(in_hsv[:, :, 1]))
+        in_high_sat_ratio = float((in_hsv[:, :, 1] > 55).mean())
+        paper_uniformity = float((de_paper < 18.0).mean())
+
+    tr_lamp_px = int((hsv_raw[0 : int(h * 0.35), int(w * 0.72) : w, 2] >= 245).sum())
+    has_studio_lamp = tr_lamp_px >= max(1800, int(h * w * 0.0018))
+
+    if (
+        in_high_sat_ratio > 0.40
+        or in_med_s > 48.0
+        or paper_uniformity < 0.28
+        or (has_studio_lamp and (paper_uniformity < 0.42 or in_high_sat_ratio > 0.30))
+    ):
+        return {
+            "scene_type": "scene_3d",
+            "book_bbox": None,
+            "is_dark_book": False,
+            "paper_lab": None,
+        }
+
+    is_dark = bool(float(paper_lab[0]) < 85.0)
+    if left_x == 0:
+        scene_type = "book_cover"
+    elif is_dark:
+        scene_type = "book_dark"
+    else:
+        scene_type = "book_light"
+
+    return {
+        "scene_type": scene_type,
+        "book_bbox": [int(left_x), int(top_y), int(bw), int(bh)],
+        "is_dark_book": is_dark,
+        "paper_lab": [round(float(v), 2) for v in paper_lab.tolist()],
+    }
+
+
+# =============================================================================
+# 3. L3 전경 소품 탐지 (나뭇가지 코너 자동 판별 + 좌하단 작은 회중시계)
+# =============================================================================
+
+
+def _detect_botanical_branch(
+    img_rgb: np.ndarray,
+    book_bbox: list[int] | None,
+) -> dict[str, Any] | None:
+    """상단 좌/우 영역의 엄격 녹색 식물 밀도를 비교해 실제 나뭇가지 위치와 bbox를 판별한다.
+
+    - slide_001~014: corner="top_right"
+    - slide_015: corner="top_left" (우상단에 책 테두리 오탐 0건!)
+    - 녹색 식물이 없는 슬라이드: None
+    """
+    h, w = img_rgb.shape[:2]
+    strict_g = _strict_green_foliage_mask(img_rgb)
+
+    # 상단 0~30% 구간에서 좌상단(x: 0.15~0.58W) vs 우상단(x: 0.58~1.0W) 엄격 녹색 픽셀 밀도 비교
+    y_top_end = int(h * 0.30)
+    x_tl1, x_tl2 = int(w * 0.15), int(w * 0.58)
+    x_tr1, x_tr2 = int(w * 0.58), w
+
+    tl_px = int(strict_g[0:y_top_end, x_tl1:x_tl2].sum())
+    tr_px = int(strict_g[0:y_top_end, x_tr1:x_tr2].sum())
+
+    min_pixels = max(3500, int(h * w * 0.0033))
+    if max(tl_px, tr_px) < min_pixels:
+        return None
+
+    if tl_px > tr_px * 1.25:
+        corner = "top_left"
+        rx1, ry1, rx2, ry2 = int(w * 0.15), 0, int(w * 0.60), int(h * 0.44)
+    else:
+        corner = "top_right"
+        rx1, ry1, rx2, ry2 = int(w * 0.58), 0, w, int(h * 0.68)
+
+    # 선택된 코너 ROI 내에서 엄격 녹색 잎 연결 성분을 시드로 완화된 녹색/줄기 영역 통합
+    roi_strict = strict_g[ry1:ry2, rx1:rx2].astype(np.uint8) * 255
+    roi_strict = cv2.morphologyEx(
+        roi_strict, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    roi_strict = cv2.morphologyEx(
+        roi_strict, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    )
+
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(roi_strict, connectivity=8)
+    cand_mask = np.zeros_like(roi_strict)
+    for cid in range(1, num):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        cy = int(stats[cid, cv2.CC_STAT_TOP])
+        if area >= 250 and cy < int((ry2 - ry1) * 0.85):
+            cand_mask[labels == cid] = 255
+
+    # 상단/외곽 프레임과 연결된 메인 나뭇가지 클러스터만 채택 (책 내부 동떨어진 초록 아이콘 배제!)
+    bridged = cv2.dilate(cand_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65)))
+    b_num, b_labels, b_stats, _ = cv2.connectedComponentsWithStats(bridged, connectivity=8)
+    valid_mask = np.zeros_like(cand_mask)
+    rh, rw = cand_mask.shape[:2]
+    for bcid in range(1, b_num):
+        top_y_c = int(b_stats[bcid, cv2.CC_STAT_TOP])
+        right_x_c = int(b_stats[bcid, cv2.CC_STAT_LEFT] + b_stats[bcid, cv2.CC_STAT_WIDTH])
+        touches_border = (top_y_c <= 45) or (corner == "top_right" and right_x_c >= rw - 45)
+        if touches_border:
+            valid_mask[(b_labels == bcid) & (cand_mask > 0)] = 255
+
+    if int((valid_mask > 0).sum()) < min_pixels // 2:
+        return None
+
+    # 바운딩 박스 계산 + 줄기/잎 여백 패딩
+    ys, xs = np.where(valid_mask > 0)
+    pad_x, pad_y = 22, 20
+    bx1 = max(rx1, rx1 + int(xs.min()) - pad_x)
+    by1 = max(0, ry1 + int(ys.min()) - pad_y)
+    bx2 = min(w, rx1 + int(xs.max()) + 1 + pad_x)
+    by2 = min(h, ry1 + int(ys.max()) + 1 + pad_y)
+
+    # 상단 프레임 밖에서 내려오는 나뭇가지이므로 상단 25px 이내면 y=0에 스냅
+    if by1 <= 28:
+        by1 = 0
+    if corner == "top_right" and bx2 >= w - 28:
+        bx2 = w
+
+    return {
+        "id": "n_branch",
+        "kind": "foreground_prop",
+        "subtype": "botanical_branch",
+        "level": 3,
+        "corner": corner,
+        "bbox": [int(bx1), int(by1), int(bx2 - bx1), int(by2 - by1)],
+        "green_pixels": int(tl_px if corner == "top_left" else tr_px),
+    }
+
+
+def _detect_corner_watch(
+    img_rgb: np.ndarray,
+    scene_type: str,
+    book_bbox: list[int] | None,
+) -> dict[str, Any] | None:
+    """좌하단 작은 회중시계(pocket_watch) 노드를 탐지한다."""
+    if scene_type == "scene_3d" or book_bbox is None:
+        return None
+
+    h, w = img_rgb.shape[:2]
+    bx, by, bw, bh = book_bbox
+    lab = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+
+    if scene_type == "book_cover":
+        # 표지 책(slide_001)은 좌하단 종이 위에 시계가 놓여 있음
+        rx1, ry1, rx2, ry2 = int(w * 0.04), int(h * 0.54), int(w * 0.28), int(h * 0.94)
+        ref_lab = np.median(lab[int(h * 0.25) : int(h * 0.50), int(w * 0.05) : int(w * 0.25)].reshape(-1, 3), axis=0)
+    else:
+        # 펼친 책(slide_002~015): 좌하단 원목/리넨 외곽 (x < book_left + 75, y > 0.62H)
+        rx1, ry1, rx2, ry2 = 0, int(h * 0.62), min(int(w * 0.25), max(160, bx + 75)), h
+        ref_lab = np.median(lab[int(h * 0.18) : int(h * 0.55), : max(30, min(115, bx - 15))].reshape(-1, 3), axis=0)
+
+    roi_lab = lab[ry1:ry2, rx1:rx2]
+    roi_gray = gray[ry1:ry2, rx1:rx2]
+    de = np.linalg.norm(roi_lab - ref_lab[None, None, :], axis=2)
+    edges = cv2.Canny(roi_gray, 55, 160)
+
+    # 배경과 뚜렷한 색차(>20) 또는 강한 금속성 에지 덩어리
+    fg = ((de > 20.0) | (edges > 0)).astype(np.uint8) * 255
+    # 책 내부 영역(book_cover 제외)이 단순 종이색으로 딸려오는 것 방지
+    if scene_type != "book_cover" and bx > 20:
+        # 책 안쪽(bx + 10 이후)에서는 에지 밀도가 있는 체인/시계만 허용
+        book_in_x = max(0, (bx + 10) - rx1)
+        if book_in_x < fg.shape[1]:
+            edge_dil = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            fg[:, book_in_x:] = cv2.bitwise_and(fg[:, book_in_x:], edge_dil[:, book_in_x:])
+
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if num <= 1:
+        return None
+
+    best_idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = int(stats[best_idx, cv2.CC_STAT_AREA])
+    if area < 3500:
+        return None
+
+    comp = labels == best_idx
+    edge_density = float((edges[comp] > 0).mean())
+    if edge_density < 0.08:
+        return None
+
+    cx = rx1 + int(stats[best_idx, cv2.CC_STAT_LEFT])
+    cy = ry1 + int(stats[best_idx, cv2.CC_STAT_TOP])
+    cw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
+    ch = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
+
+    pad = 10
+    x1 = max(0, cx - pad)
+    y1 = max(0, cy - pad)
+    x2 = min(w, cx + cw + pad)
+    y2 = min(h, cy + ch + pad)
+
+    return {
+        "id": "n_watch_corner",
+        "kind": "foreground_prop",
+        "subtype": "pocket_watch",
+        "level": 3,
+        "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
+    }
+
+
+# =============================================================================
+# 4. L2 책 위 대형 소품(book_prop) 탐지 (예: slide_015 좌측 대형 회중시계)
+# =============================================================================
+
+
+def _detect_book_props(
+    img_rgb: np.ndarray,
+    scene_type: str,
+    book_bbox: list[int] | None,
+    paper_lab: list[float] | None,
+    text_mask_u8: np.ndarray,
+    has_text_info: bool,
+) -> list[dict[str, Any]]:
+    """펼친 책 좌/우 페이지 중 텍스트가 거의 없고 고대비 복합/금속성 대형 덩어리가 있으면 book_prop 노드로 탐지한다."""
+    if scene_type not in ("book_light", "book_dark") or book_bbox is None or paper_lab is None:
+        return []
+
+    h, w = img_rgb.shape[:2]
+    img_area = float(h * w)
+    bx, by, bw, bh = book_bbox
+
+    lab = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    p_lab = np.array(paper_lab, dtype=np.float32)
+    de = np.linalg.norm(lab - p_lab[None, None, :], axis=2)
+
+    # 나뭇가지 녹색 픽셀 제외 (나뭇가지가 책 위를 덮은 영역을 book_prop으로 오탐 방지)
+    green_mask = _relaxed_green_foliage_mask(img_rgb)
+    edges = cv2.Canny(gray, 50, 150)
+
+    mid_x = bx + bw // 2
+    pages = [
+        ("left", bx + 16, mid_x - 10),
+        ("right", mid_x + 10, bx + bw - 16),
+    ]
+
+    props: list[dict[str, Any]] = []
+    for side, x1, x2 in pages:
+        y1, y2 = by + 22, by + bh - 16
+        if x2 <= x1 + 40 or y2 <= y1 + 40:
+            continue
+
+        # 1) 페이지 텍스트 면적 비율 체크 (< 3.5%)
+        if has_text_info:
+            txt_ratio = float((text_mask_u8[y1:y2, x1:x2] > 127).mean())
+            if txt_ratio >= 0.035:
+                continue
+
+        # 2) 종이색 대비 고대비(ΔE > 22) 비텍스트·비녹색 전경 덩어리 추출
+        fg = (de[y1:y2, x1:x2] > 22.0) & (~green_mask[y1:y2, x1:x2]) & (text_mask_u8[y1:y2, x1:x2] < 127)
+        fg_u8 = fg.astype(np.uint8) * 255
+        fg_u8 = cv2.morphologyEx(
+            fg_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+        )
+        fg_u8 = cv2.morphologyEx(
+            fg_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        )
+
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
+        if num <= 1:
+            continue
+
+        best_idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        comp_area = float(stats[best_idx, cv2.CC_STAT_AREA])
+        area_ratio = comp_area / img_area
+
+        # 면적 기준: 전체 슬라이드 면적의 8% ~ 35% (텍스트 정보 미제공 시 11% 이상으로 보수적)
+        min_area_r = 0.08 if has_text_info else 0.11
+        if area_ratio < min_area_r or area_ratio > 0.35:
+            continue
+
+        comp_mask = labels == best_idx
+        edge_density = float((edges[y1:y2, x1:x2][comp_mask] > 0).mean())
+        gray_std = float(np.std(gray[y1:y2, x1:x2][comp_mask]))
+
+        # 단순 단색 카드/도형 배제: 고주파 디테일(edg >= 0.14) + 복합 명도 대비(std >= 48)
+        if edge_density < 0.14 or gray_std < 48.0:
+            continue
+
+        cx = x1 + int(stats[best_idx, cv2.CC_STAT_LEFT])
+        cy = y1 + int(stats[best_idx, cv2.CC_STAT_TOP])
+        cw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
+        ch = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
+
+        # 원형/금속성 회중시계 여부 판별 (종횡비 0.45~1.25 + 높은 내부 에지 밀도)
+        aspect = cw / max(1.0, float(ch))
+        is_watch_like = (0.45 <= aspect <= 1.25) and (edge_density >= 0.16)
+        subtype = "large_pocket_watch" if is_watch_like else "physical_prop"
+        node_id = "n_watch_large" if is_watch_like and len(props) == 0 else f"n_book_prop_{side}"
+
+        pad = 12
+        px1 = max(bx, cx - pad)
+        py1 = max(by, cy - pad)
+        px2 = min(bx + bw, cx + cw + pad)
+        py2 = min(by + bh, cy + ch + pad)
+
+        props.append(
+            {
+                "id": node_id,
+                "kind": "book_prop",
+                "subtype": subtype,
+                "level": 2,
+                "side": side,
+                "bbox": [int(px1), int(py1), int(px2 - px1), int(py2 - py1)],
+                "area_ratio": round(area_ratio, 4),
+                "edge_density": round(edge_density, 4),
+                "gray_std": round(gray_std, 2),
+            }
+        )
+
+    return props
+
+
+# =============================================================================
+# 5. 관계 엣지(CONTAINS, OCCLUDES, ABOVE) 구축 & 위상 정렬(peeling_order)
+# =============================================================================
+
+
+def compute_peeling_order(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    include_l2_slots: bool = True,
+) -> list[str]:
+    """OCCLUDES 엣지를 최우선 선행 제약으로 하는 Kahn 위상 정렬 박리 순서를 계산한다.
+
+    - OCCLUDES(A -> B): 반드시 A를 B보다 먼저 박리(A -> LaMa Amodal 복원 -> B).
+    - 동순위 노드 간에는 level 내림차순(L3 -> L2 -> L1 -> L0)으로 결정론적 정렬.
+    """
+    node_map: dict[str, dict[str, Any]] = {n["id"]: n for n in nodes}
+
+    # 책 모드에서 후속 L2 카드/도식 박리 슬롯을 포함해 전체 파이프라인 실행 계획 완성
+    all_ids = [n["id"] for n in nodes if n.get("level", 0) <= 3]
+    level_of: dict[str, int] = {n["id"]: int(n.get("level", 0)) for n in nodes}
+
+    if include_l2_slots and "n_book" in node_map:
+        for slot_id in ("n_cards", "n_diagrams"):
+            if slot_id not in all_ids:
+                all_ids.append(slot_id)
+                level_of[slot_id] = 2
+
+    # 유향 그래프(선행 -> 후행) 구축
+    adj: dict[str, set[str]] = defaultdict(set)
+    indeg: dict[str, int] = {nid: 0 for nid in all_ids}
+
+    def _add_dep(src: str, dst: str) -> None:
+        if src in indeg and dst in indeg and src != dst and dst not in adj[src]:
+            adj[src].add(dst)
+            indeg[dst] += 1
+
+    # 1) OCCLUDES 엣지: occluder가 항상 target보다 먼저 박리되어야 함
+    for e in edges:
+        if e.get("type") == "OCCLUDES":
+            _add_dep(str(e["src"]), str(e["dst"]))
+
+    # 2) 레벨 계층 제약: L3 -> L2 -> L1 -> L0
+    for u in all_ids:
+        for v in all_ids:
+            if level_of[u] > level_of[v]:
+                _add_dep(u, v)
+
+    # 동순위 결정론적 우선순위 (n_branch 최우선 -> n_watch_corner -> n_watch_large -> n_cards -> n_diagrams -> n_book -> n_bg)
+    tie_priority = {
+        "n_branch": 0,
+        "n_watch_corner": 1,
+        "n_watch_large": 2,
+        "n_cards": 3,
+        "n_diagrams": 4,
+        "n_book": 5,
+        "n_bg": 6,
+    }
+
+    ready = [nid for nid, deg in indeg.items() if deg == 0]
+    order: list[str] = []
+
+    while ready:
+        ready.sort(key=lambda nid: (-level_of.get(nid, 0), tie_priority.get(nid, 50), nid))
+        cur = ready.pop(0)
+        order.append(cur)
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+
+    # 사이클 안전 폴백 (발생 불가하지만 방어적 처리)
+    if len(order) < len(all_ids):
+        remaining = [nid for nid in all_ids if nid not in order]
+        remaining.sort(key=lambda nid: (-level_of.get(nid, 0), tie_priority.get(nid, 50), nid))
+        order.extend(remaining)
+
+    return order
+
+
+def _build_edges_and_plan(
+    nodes: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    """노드 간 CONTAINS / OCCLUDES / ABOVE 엣지 및 Amodal 실행 계획을 생성한다."""
+    edges: list[dict[str, Any]] = []
+    amodal_targets: list[dict[str, Any]] = []
+
+    by_id = {n["id"]: n for n in nodes}
+    n_book = by_id.get("n_book")
+    n_branch = by_id.get("n_branch")
+    n_watch_corner = by_id.get("n_watch_corner")
+    book_props = [n for n in nodes if n.get("kind") == "book_prop"]
+
+    # 1) CONTAINS: 책(n_book) -> 책 위 소품(book_prop)
+    if n_book is not None:
+        for prop in book_props:
+            edges.append({"type": "CONTAINS", "src": n_book["id"], "dst": prop["id"]})
+
+    # 2) OCCLUDES: 나뭇가지(n_branch) -> 책 위 대형 소품(book_prop) (겹치거나 25px 이내 근접 시!)
+    if n_branch is not None:
+        for prop in book_props:
+            gap = _bbox_gap_distance(n_branch["bbox"], prop["bbox"])
+            if gap <= 25.0:
+                edges.append(
+                    {
+                        "type": "OCCLUDES",
+                        "src": n_branch["id"],
+                        "dst": prop["id"],
+                        "amodal_inpaint": True,
+                        "gap_px": round(gap, 1),
+                    }
+                )
+                amodal_targets.append(
+                    {
+                        "occluder": n_branch["id"],
+                        "target": prop["id"],
+                        "target_subtype": prop.get("subtype", ""),
+                        "gap_px": round(gap, 1),
+                    }
+                )
+
+        # 나뭇가지 -> 책(n_book) 겹침
+        if n_book is not None and _bbox_intersects(n_branch["bbox"], n_book["bbox"]):
+            edges.append(
+                {
+                    "type": "OCCLUDES",
+                    "src": n_branch["id"],
+                    "dst": n_book["id"],
+                    "amodal_inpaint": True,
+                }
+            )
+
+    # 3) OCCLUDES: 좌하단 작은 회중시계 -> 책(n_book) 겹침
+    if n_watch_corner is not None and n_book is not None:
+        if _bbox_intersects(n_watch_corner["bbox"], n_book["bbox"]):
+            edges.append(
+                {
+                    "type": "OCCLUDES",
+                    "src": n_watch_corner["id"],
+                    "dst": n_book["id"],
+                    "amodal_inpaint": True,
+                }
+            )
+
+    # 4) ABOVE (Z-order): 상위 레벨 -> 인접 하위 레벨
+    level_nodes: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for n in nodes:
+        level_nodes[int(n.get("level", 0))].append(n)
+    sorted_levels = sorted(level_nodes.keys(), reverse=True)
+    for i in range(len(sorted_levels) - 1):
+        hi_lvl, lo_lvl = sorted_levels[i], sorted_levels[i + 1]
+        for u in level_nodes[hi_lvl]:
+            for v in level_nodes[lo_lvl]:
+                edges.append({"type": "ABOVE", "src": u["id"], "dst": v["id"]})
+
+    peeling_order = compute_peeling_order(nodes, edges, include_l2_slots=(n_book is not None))
+    return edges, peeling_order, amodal_targets
+
+
+# =============================================================================
+# 5-B. v5.0 3D 씬(scene_3d) Text-Anchored Semantic Scene Graph 엔진
+# =============================================================================
+
+
+def _compute_rim_and_edge_maps(
+    img_rgb: np.ndarray,
+    text_mask_u8: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """scene_3d UI 도형 경계 스냅용 방향성 Sobel, Lab 색차, 밝은 림(R_rim) 맵을 계산한다."""
+    h, w = img_rgb.shape[:2]
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    blur = cv2.GaussianBlur(img_rgb, (3, 3), 0.8)
+    lab = cv2.cvtColor(blur, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
+
+    sx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    sy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+
+    # 밝은 반투명 림 응답 R_rim: 국소 평균보다 밝은 얇은 테두리 + 높은 휘도
+    l_ch = lab[:, :, 0]
+    l_blur = cv2.GaussianBlur(l_ch, (15, 15), 4.0)
+    rim_pos = np.clip(l_ch - l_blur, 0.0, 60.0)
+    rim_bright = np.clip((l_ch - 140.0) / 80.0, 0.0, 1.0)
+    r_rim = rim_pos * (0.4 + 0.6 * rim_bright)
+
+    # 6px 양측 Lab 색차 스텝
+    step = 6
+    de_v = np.zeros((h, w), dtype=np.float32)
+    de_v[step : h - step, :] = np.linalg.norm(
+        lab[step * 2 :, :] - lab[: h - step * 2, :], axis=2
+    )
+    de_h = np.zeros((h, w), dtype=np.float32)
+    de_h[:, step : w - step] = np.linalg.norm(
+        lab[:, step * 2 :] - lab[:, : w - step * 2], axis=2
+    )
+
+    # 텍스트 내부 에지 억제 버전 (호스트 경계 탐색 시 텍스트 글자 획 간섭 방지)
+    sx_clean = sx.copy()
+    sy_clean = sy.copy()
+    if text_mask_u8 is not None and int((text_mask_u8 > 127).sum()) > 0:
+        t_dil = cv2.dilate(
+            text_mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        ) > 127
+        sx_clean[t_dil] = 0.0
+        sy_clean[t_dil] = 0.0
+
+    return {
+        "gray": gray,
+        "lab": lab,
+        "hsv": hsv,
+        "sx": sx,
+        "sy": sy,
+        "sx_clean": sx_clean,
+        "sy_clean": sy_clean,
+        "r_rim": r_rim,
+        "de_v": de_v,
+        "de_h": de_h,
+    }
+
+
+def _cluster_texts_for_scene_3d(
+    h: int,
+    w: int,
+    texts: list[dict[str, Any]] | None,
+    sy_clean: np.ndarray,
+) -> list[dict[str, Any]]:
+    """입력 텍스트 라인들을 공간 근접성 + 수평 경계선(강한 Sobel Y 차단) 기준으로 클러스터링한다."""
+    if not texts:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for idx, t in enumerate(texts):
+        bbox = t.get("bbox")
+        if not bbox or len(bbox) < 4:
+            continue
+        x, y, bw, bh = [int(round(float(v))) for v in bbox[:4]]
+        if bw <= 2 or bh <= 2:
+            continue
+        # 우하단 워터마크 영역 제외
+        if x > int(w * 0.86) and y > int(h * 0.91):
+            continue
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(w, x + bw), min(h, y + bh)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        items.append(
+            {
+                "idx": idx,
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "bw": x2 - x1,
+                "bh": y2 - y1,
+                "cx": 0.5 * (x1 + x2),
+                "cy": 0.5 * (y1 + y2),
+                "text": str(t.get("text") or ""),
+            }
+        )
+
+    n = len(items)
+    if n == 0:
+        return []
+
+    parent = list(range(n))
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        a = items[i]
+        for j in range(i + 1, n):
+            b = items[j]
+            # 수평 겹침 또는 중심 정렬 확인
+            ov_x1 = max(a["x1"], b["x1"])
+            ov_x2 = min(a["x2"], b["x2"])
+            ov_w = max(0, ov_x2 - ov_x1)
+            min_w = max(1, min(a["bw"], b["bw"]))
+            h_overlap = ov_w / float(min_w)
+            cx_diff = abs(a["cx"] - b["cx"])
+            if h_overlap < 0.22 and cx_diff > max(a["bw"], b["bw"]) * 0.42:
+                continue
+
+            # 계단식 말풍선(예: S->A->B) 오병합 차단 가드:
+            # 같은 문단/카드 내부 줄은 좌측/중앙/우측 중 하나로 정렬되거나 한쪽이 다른 쪽 x범위에 포함된다.
+            # 두 박스가 좌우로 뚜렷하게 어긋나(staggered) 돌출되면서 좌측/중심 오프셋이 모두 크면 분리한다.
+            left_diff = abs(a["x1"] - b["x1"])
+            staggered_right = (b["x1"] > a["x1"] + 40) and (b["x2"] > a["x2"] + 20)
+            staggered_left = (a["x1"] > b["x1"] + 40) and (a["x2"] > b["x2"] + 20)
+            if (staggered_right or staggered_left) and left_diff > 45 and cx_diff > 45:
+                continue
+
+            # 수직 간격 검사
+            v_gap = max(0, max(a["y1"] - b["y2"], b["y1"] - a["y2"]))
+            # 같은 줄이거나 매우 가까운 줄
+            min_h = max(12, min(a["bh"], b["bh"]))
+            max_v_gap = max(16, int(round(min_h * 0.85)))
+            if v_gap > max_v_gap:
+                continue
+
+            # 강한 수평 경계선(Sobel Y) 차단 검사 (서로 다른 카드/타일 병합 방지)
+            if v_gap >= 5:
+                top_item, bot_item = (a, b) if a["y1"] <= b["y1"] else (b, a)
+                gy1 = max(0, top_item["y2"] - 1)
+                gy2 = min(h, bot_item["y1"] + 1)
+                gx1 = max(0, min(top_item["x1"], bot_item["x1"]))
+                gx2 = min(w, max(top_item["x2"], bot_item["x2"]))
+                if gy2 > gy1 and gx2 > gx1 + 10:
+                    band_sy = sy_clean[gy1:gy2, gx1:gx2]
+                    row_med = np.median(band_sy, axis=1)
+                    row_cov = np.mean((band_sy > 32.0).astype(np.float32), axis=1)
+                    if float(np.max(row_med)) >= 36.0 and float(np.max(row_cov)) >= 0.48:
+                        continue
+
+            _union(i, j)
+
+    groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for i, item in enumerate(items):
+        groups[_find(i)].append(item)
+
+    clusters: list[dict[str, Any]] = []
+    for members in groups.values():
+        x1 = min(m["x1"] for m in members)
+        y1 = min(m["y1"] for m in members)
+        x2 = max(m["x2"] for m in members)
+        y2 = max(m["y2"] for m in members)
+        text_indices = sorted(m["idx"] for m in members)
+        clusters.append(
+            {
+                "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
+                "x1": int(x1),
+                "y1": int(y1),
+                "x2": int(x2),
+                "y2": int(y2),
+                "cx": 0.5 * (x1 + x2),
+                "cy": 0.5 * (y1 + y2),
+                "text_indices": text_indices,
+                "text_preview": " / ".join(m["text"].replace("\n", " ") for m in members)[:80],
+            }
+        )
+
+    # 결정론적 정렬 (위->아래, 좌->우)
+    clusters.sort(key=lambda c: (c["y1"] // 25, c["x1"]))
+    return clusters
+
+
+def _snap_rect_edge_1d(
+    profile: np.ndarray,
+    cov: np.ndarray,
+    prefer_outer: bool = False,
+    first_strong: bool = True,
+    min_score: float = 18.0,
+) -> tuple[int | None, float]:
+    """1D 경계 프로파일(텍스트에서 바깥 방향 인덱스 0..N-1)에서 최적 경계 오프셋과 점수를 반환한다.
+
+    - prefer_outer=True: 최외곽 유리 림(2중 테두리)까지 확장 스냅.
+    - first_strong=True: 텍스트 바로 바깥쪽의 첫 번째 강한 연속 경계 피크에서 정지
+      (인접 타일이나 배경 물체로 넘어가는 오버슈트 원천 차단).
+    """
+    if profile.size == 0:
+        return None, 0.0
+    score = profile * (0.35 + 0.65 * cov)
+    best_val = float(np.max(score))
+    if best_val < min_score:
+        return None, best_val
+
+    if prefer_outer:
+        cands = np.where((score >= max(min_score, best_val * 0.45)) & (cov >= 0.40))[0]
+        if len(cands) > 0:
+            return int(cands[-1]), float(score[cands[-1]])
+        idx = int(np.argmax(score))
+        return idx, float(score[idx])
+
+    if first_strong:
+        # 강한 연속 경계 후보들을 연속 세그먼트로 분리해 가장 안쪽(첫 번째) 세그먼트의 피크 선택
+        thr = max(min_score * 2.2, best_val * 0.42)
+        strong = np.where((score >= thr) & (cov >= 0.42))[0]
+        if len(strong) > 0:
+            splits = np.where(np.diff(strong) > 6)[0] + 1
+            first_seg = np.split(strong, splits)[0]
+            best_in_seg = int(first_seg[int(np.argmax(score[first_seg]))])
+            return best_in_seg, float(score[best_in_seg])
+
+    idx = int(np.argmax(score))
+    return idx, float(score[idx])
+
+
+def _snap_host_rect_around_cluster(
+    cluster: dict[str, Any],
+    maps: dict[str, np.ndarray],
+    h: int,
+    w: int,
+) -> dict[str, Any]:
+    """텍스트 클러스터 바깥쪽으로 방향성 Sobel + R_rim + Lab ΔE를 이용해 호스트 사각 경계를 스냅한다."""
+    tx1, ty1, tx2, ty2 = cluster["x1"], cluster["y1"], cluster["x2"], cluster["y2"]
+    tw, th = max(1, tx2 - tx1), max(1, ty2 - ty1)
+    cy_ratio = cluster["cy"] / float(h)
+
+    sy = maps["sy_clean"]
+    sx = maps["sx_clean"]
+    r_rim = maps["r_rim"]
+    de_v = maps["de_v"]
+    de_h = maps["de_h"]
+
+    # 상단 제목바 / 하단 리본 후보는 좌우 여백 탐색 범위를 넉넉히 허용
+    is_top_band = cy_ratio < 0.25
+    is_bot_band = cy_ratio > 0.78 and tw >= int(w * 0.30)
+    if is_top_band:
+        max_up = min(ty1, max(44, int(h * 0.075)))
+        max_dn = min(h - ty2, max(44, int(h * 0.075)))
+        max_lr = min(int(w * 0.12), max(85, int(tw * 0.24)))
+    elif is_bot_band:
+        max_up = min(ty1, max(36, int(h * 0.06)))
+        max_dn = min(h - ty2, max(40, int(h * 0.065)))
+        max_lr = min(int(w * 0.14), max(100, int(tw * 0.25)))
+    else:
+        max_up = min(ty1, max(28, min(52, int(th * 0.72))))
+        max_dn = min(h - ty2, max(34, min(60, int(th * 0.85))))
+        max_lr = min(int(w * 0.085), max(48, min(95, int(tw * 0.36))))
+
+    # 1) 상단 경계 탐색 (ty1 - 4 에서 위로)
+    top_s = max(0, ty1 - max_up)
+    top_e = max(top_s + 1, ty1 - 3)
+    top_sy = sy[top_s:top_e, tx1:tx2]
+    top_rim = r_rim[top_s:top_e, tx1:tx2]
+    top_de = de_v[top_s:top_e, tx1:tx2]
+    top_comb = (top_sy * 0.75 + top_rim * 1.65 + top_de * 0.85)[::-1]
+    top_prof = np.median(top_comb, axis=1)
+    top_cov = np.mean((top_comb > 20.0).astype(np.float32), axis=1)
+    t_off, t_sc = _snap_rect_edge_1d(
+        top_prof, top_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=14.0
+    )
+    y1 = (top_e - 1 - t_off) if t_off is not None else max(0, ty1 - max(12, int(th * 0.25)))
+
+    # 2) 하단 경계 탐색 (ty2 + 3 에서 아래로)
+    bot_s = min(h - 1, ty2 + 3)
+    bot_e = min(h, ty2 + max_dn)
+    bot_sy = sy[bot_s:bot_e, tx1:tx2]
+    bot_rim = r_rim[bot_s:bot_e, tx1:tx2]
+    bot_de = de_v[bot_s:bot_e, tx1:tx2]
+    bot_comb = bot_sy * 0.75 + bot_rim * 1.65 + bot_de * 0.85
+    bot_prof = np.median(bot_comb, axis=1)
+    bot_cov = np.mean((bot_comb > 20.0).astype(np.float32), axis=1)
+    b_off, b_sc = _snap_rect_edge_1d(
+        bot_prof, bot_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=14.0
+    )
+    y2 = (bot_s + b_off) if b_off is not None else min(h, ty2 + max(14, int(th * 0.28)))
+
+    # 좌우 탐색에 사용할 수직 구간 (확정된 y1..y2 내부)
+    vy1 = min(h - 2, max(y1 + 4, ty1 - 4))
+    vy2 = max(vy1 + 4, min(y2 - 4, ty2 + 4))
+
+    # 3) 좌측 경계 탐색 (tx1 - 3 에서 왼쪽으로)
+    left_s = max(0, tx1 - max_lr)
+    left_e = max(left_s + 1, tx1 - 3)
+    left_sx = sx[vy1:vy2, left_s:left_e]
+    left_rim = r_rim[vy1:vy2, left_s:left_e]
+    left_de = de_h[vy1:vy2, left_s:left_e]
+    left_comb = (left_sx * 0.75 + left_rim * 1.65 + left_de * 0.85)[:, ::-1]
+    left_prof = np.median(left_comb, axis=0)
+    left_cov = np.mean((left_comb > 18.0).astype(np.float32), axis=0)
+    l_off, l_sc = _snap_rect_edge_1d(
+        left_prof, left_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=12.0
+    )
+    x1 = (left_e - 1 - l_off) if l_off is not None else max(0, tx1 - max(18, int(tw * 0.12)))
+
+    # 4) 우측 경계 탐색 (tx2 + 3 에서 오른쪽으로)
+    right_s = min(w - 1, tx2 + 3)
+    right_e = min(w, tx2 + max_lr)
+    right_sx = sx[vy1:vy2, right_s:right_e]
+    right_rim = r_rim[vy1:vy2, right_s:right_e]
+    right_de = de_h[vy1:vy2, right_s:right_e]
+    right_comb = right_sx * 0.75 + right_rim * 1.65 + right_de * 0.85
+    right_prof = np.median(right_comb, axis=0)
+    right_cov = np.mean((right_comb > 18.0).astype(np.float32), axis=0)
+    r_off, r_sc = _snap_rect_edge_1d(
+        right_prof, right_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=12.0
+    )
+    x2 = (right_s + r_off) if r_off is not None else min(w, tx2 + max(18, int(tw * 0.12)))
+
+    # 테두리 림 응답 점수 계산 (상/하/좌/우 5px 띠의 최대 R_rim 중앙값)
+    rim_vals: list[float] = []
+    if y1 + 3 < h and x2 > x1 + 8:
+        rim_vals.append(float(np.median(np.max(r_rim[max(0, y1 - 2) : min(h, y1 + 3), x1 + 4 : x2 - 4], axis=0))))
+    if y2 - 3 >= 0 and x2 > x1 + 8:
+        rim_vals.append(float(np.median(np.max(r_rim[max(0, y2 - 3) : min(h, y2 + 2), x1 + 4 : x2 - 4], axis=0))))
+    if x1 + 3 < w and y2 > y1 + 8:
+        rim_vals.append(float(np.median(np.max(r_rim[y1 + 4 : y2 - 4, max(0, x1 - 2) : min(w, x1 + 3)], axis=1))))
+    if x2 - 3 >= 0 and y2 > y1 + 8:
+        rim_vals.append(float(np.median(np.max(r_rim[y1 + 4 : y2 - 4, max(0, x2 - 3) : min(w, x2 + 2)], axis=1))))
+    rim_score = float(np.mean(rim_vals)) if rim_vals else 0.0
+    # 4변 중 꼬리 결손(Gap)이 있을 수 있는 1변을 제외한 상위 3변의 최소값
+    rim_top3_min = float(sorted(rim_vals)[1]) if len(rim_vals) == 4 else 0.0
+
+    # 최소 안전 패딩 보장
+    x1 = max(0, min(x1, tx1 - 6))
+    y1 = max(0, min(y1, ty1 - 6))
+    x2 = min(w, max(x2, tx2 + 6))
+    y2 = min(h, max(y2, ty2 + 6))
+
+    return {
+        "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
+        "x1": int(x1),
+        "y1": int(y1),
+        "x2": int(x2),
+        "y2": int(y2),
+        "edge_scores": {
+            "top": round(t_sc, 2),
+            "bottom": round(b_sc, 2),
+            "left": round(l_sc, 2),
+            "right": round(r_sc, 2),
+        },
+        "rim_score": round(rim_score, 2),
+        "rim_min": round(rim_top3_min, 2),
+    }
+
+
+def _detect_speech_bubble_tail(
+    body_bbox: list[int],
+    maps: dict[str, np.ndarray],
+    text_mask_u8: np.ndarray,
+    h: int,
+    w: int,
+) -> tuple[str | None, list[int], float]:
+    """본체 사각형 4변의 테두리 결손(Gap)과 외곽 삼각형 꼬리(pointer_dir)를 감지한다.
+
+    - 꼬리는 테두리 직선 구간에 국소 결손(Gap)을 만들며, 바깥으로 갈수록 폭이 좁아지는
+      V자 삼각형 형태(taper)를 띤다.
+    """
+    bx, by, bw, bh = body_bbox
+    bx1, by1, bx2, by2 = bx, by, bx + bw, by + bh
+    lab = maps["lab"]
+    r_rim = maps["r_rim"]
+    sx = maps["sx"]
+    sy = maps["sy"]
+
+    in_y1, in_y2 = min(h - 1, by1 + 6), max(by1 + 7, by2 - 6)
+    in_x1, in_x2 = min(w - 1, bx1 + 6), max(bx1 + 7, bx2 - 6)
+    roi_t = text_mask_u8[in_y1:in_y2, in_x1:in_x2] < 127
+    if int(roi_t.sum()) < 30:
+        return None, list(body_bbox), 0.0
+    body_lab = np.median(lab[in_y1:in_y2, in_x1:in_x2][roi_t], axis=0)
+
+    tail_len = 24
+    best_dir: str | None = None
+    best_score = 0.0
+    best_ext_bbox = list(body_bbox)
+
+    def _eval_side(direction: str) -> tuple[float, list[int]]:
+        if direction in ("bottom", "top"):
+            if direction == "bottom":
+                sy1, sy2 = min(h, by2 + 1), min(h, by2 + tail_len)
+                rim_y1, rim_y2 = max(0, by2 - 3), min(h, by2 + 3)
+            else:
+                sy1, sy2 = max(0, by1 - tail_len), max(0, by1 - 1)
+                rim_y1, rim_y2 = max(0, by1 - 3), min(h, by1 + 3)
+            sx1, sx2 = max(0, bx1 + 12), min(w, bx2 - 12)
+            if sy2 - sy1 < 8 or sx2 - sx1 < 30:
+                return 0.0, list(body_bbox)
+
+            band_lab = lab[sy1:sy2, sx1:sx2]
+            bg_band_lab = np.median(band_lab.reshape(-1, 3), axis=0)
+            de_body = np.linalg.norm(band_lab - body_lab[None, None, :], axis=2)
+            de_bg = np.linalg.norm(band_lab - bg_band_lab[None, None, :], axis=2)
+            tail_px = ((de_body < 34.0) & (de_bg > 11.0)).astype(np.uint8)
+            col_sum = np.sum(tail_px, axis=0)
+            active_cols = int((col_sum >= 3).sum())
+            if active_cols < 6 or active_cols > int((sx2 - sx1) * 0.36):
+                return 0.0, list(body_bbox)
+            peak_h = int(np.max(col_sum))
+            if peak_h < 6:
+                return 0.0, list(body_bbox)
+            pk_x = int(np.argmax(col_sum))
+
+            # 삼각형 테이퍼링 검증: 본체에 가까운 쪽 폭 > 바깥쪽 폭
+            near_rows = tail_px[:4, :] if direction == "bottom" else tail_px[-4:, :]
+            far_rows = tail_px[min(peak_h - 1, 8) : min(tail_px.shape[0], 14), :] if direction == "bottom" else tail_px[max(0, tail_px.shape[0] - 14) : max(1, tail_px.shape[0] - 8), :]
+            w_near = float(np.mean(np.sum(near_rows, axis=1))) if near_rows.size else 0.0
+            w_far = float(np.mean(np.sum(far_rows, axis=1))) if far_rows.size else 0.0
+            taper_bonus = 18.0 if (w_near >= 6.0 and w_near > w_far * 1.15) else 0.0
+
+            # 테두리 결손(Gap) 검증: 꼬리 밑변 위치에서 본체 림이 뚜렷하게 끊어짐
+            rim_line = np.max(r_rim[rim_y1:rim_y2, sx1:sx2], axis=0)
+            rim_med = float(np.median(rim_line))
+            local_rim = float(np.min(rim_line[max(0, pk_x - 8) : min(len(rim_line), pk_x + 9)]))
+            gap_bonus = 24.0 if (rim_med >= 8.0 and local_rim < rim_med * 0.65) else 0.0
+
+            ex1, ex2 = max(0, sx1 + pk_x - 16), min(w, sx1 + pk_x + 17)
+            diag_edge = float(np.mean(sx[sy1:sy2, ex1:ex2]))
+            # 말풍선 꼬리는 주로 bottom/left/right 방향(top 방향은 배경 오브젝트 오탐 억제 위해 약간 페널티)
+            dir_bias = -12.0 if direction == "top" else 0.0
+            sc = peak_h * 1.2 + diag_edge * 0.30 + taper_bonus + gap_bonus + dir_bias
+            if direction == "bottom":
+                ext_y2 = min(h, by2 + min(tail_len, peak_h + 6))
+                return sc, [bx1, by1, bx2 - bx1, ext_y2 - by1]
+            ext_y1 = max(0, by1 - min(tail_len, peak_h + 6))
+            return sc, [bx1, ext_y1, bx2 - bx1, by2 - ext_y1]
+
+        # left / right
+        if direction == "left":
+            sx1, sx2 = max(0, bx1 - tail_len), max(0, bx1 - 1)
+            rim_x1, rim_x2 = max(0, bx1 - 3), min(w, bx1 + 3)
+        else:
+            sx1, sx2 = min(w, bx2 + 1), min(w, bx2 + tail_len)
+            rim_x1, rim_x2 = max(0, bx2 - 3), min(w, bx2 + 3)
+        sy1, sy2 = max(0, by1 + 8), min(h, by2 - 8)
+        if sx2 - sx1 < 8 or sy2 - sy1 < 24:
+            return 0.0, list(body_bbox)
+
+        band_lab = lab[sy1:sy2, sx1:sx2]
+        bg_band_lab = np.median(band_lab.reshape(-1, 3), axis=0)
+        de_body = np.linalg.norm(band_lab - body_lab[None, None, :], axis=2)
+        de_bg = np.linalg.norm(band_lab - bg_band_lab[None, None, :], axis=2)
+        tail_px = ((de_body < 34.0) & (de_bg > 11.0)).astype(np.uint8)
+        row_sum = np.sum(tail_px, axis=1)
+        active_rows = int((row_sum >= 3).sum())
+        if active_rows < 6 or active_rows > int((sy2 - sy1) * 0.46):
+            return 0.0, list(body_bbox)
+        peak_w = int(np.max(row_sum))
+        if peak_w < 6:
+            return 0.0, list(body_bbox)
+        pk_y = int(np.argmax(row_sum))
+
+        near_cols = tail_px[:, -4:] if direction == "left" else tail_px[:, :4]
+        far_cols = tail_px[:, max(0, tail_px.shape[1] - 14) : max(1, tail_px.shape[1] - 8)] if direction == "left" else tail_px[:, min(peak_w - 1, 8) : min(tail_px.shape[1], 14)]
+        h_near = float(np.mean(np.sum(near_cols, axis=0))) if near_cols.size else 0.0
+        h_far = float(np.mean(np.sum(far_cols, axis=0))) if far_cols.size else 0.0
+        taper_bonus = 18.0 if (h_near >= 6.0 and h_near > h_far * 1.15) else 0.0
+
+        rim_line = np.max(r_rim[sy1:sy2, rim_x1:rim_x2], axis=1)
+        rim_med = float(np.median(rim_line))
+        local_rim = float(np.min(rim_line[max(0, pk_y - 8) : min(len(rim_line), pk_y + 9)]))
+        gap_bonus = 24.0 if (rim_med >= 8.0 and local_rim < rim_med * 0.65) else 0.0
+
+        ey1, ey2 = max(0, sy1 + pk_y - 16), min(h, sy1 + pk_y + 17)
+        diag_edge = float(np.mean(sy[ey1:ey2, sx1:sx2]))
+        sc = peak_w * 1.2 + diag_edge * 0.30 + taper_bonus + gap_bonus
+        if direction == "left":
+            ext_x1 = max(0, bx1 - min(tail_len, peak_w + 6))
+            return sc, [ext_x1, by1, bx2 - ext_x1, by2 - by1]
+        ext_x2 = min(w, bx2 + min(tail_len, peak_w + 6))
+        return sc, [bx1, by1, ext_x2 - bx1, by2 - by1]
+
+    for d in ("bottom", "left", "right", "top"):
+        sc, ext_box = _eval_side(d)
+        if sc > best_score:
+            best_score = sc
+            best_dir = d
+            best_ext_bbox = ext_box
+
+    if best_score >= 22.0 and best_dir is not None:
+        return best_dir, best_ext_bbox, round(best_score, 2)
+    return None, list(body_bbox), round(best_score, 2)
+
+
+def _classify_ui_host(
+    cluster: dict[str, Any],
+    snap: dict[str, Any],
+    maps: dict[str, np.ndarray],
+    text_mask_u8: np.ndarray,
+    h: int,
+    w: int,
+) -> dict[str, Any] | None:
+    """스냅된 호스트 박스를 4종 UI 도형(ui_glass_bar, ui_ribbon, ui_speech_bubble, ui_tile_3d) 중 하나로 분류한다."""
+    bx, by, bw, bh = snap["bbox"]
+    bx1, by1, bx2, by2 = bx, by, bx + bw, by + bh
+    area_ratio = (bw * bh) / float(h * w)
+    if area_ratio < 0.0025:
+        return None
+
+    aspect = bw / max(1.0, float(bh))
+    cx_ratio = (bx1 + bx2) * 0.5 / float(w)
+    cy_ratio = (by1 + by2) * 0.5 / float(h)
+    rim_score = float(snap["rim_score"])
+    rim_min = float(snap.get("rim_min", 0.0))
+
+    # 내부 비텍스트 영역의 색상/채도/휘도 통계
+    hsv = maps["hsv"]
+    lab = maps["lab"]
+    roi_t = text_mask_u8[by1:by2, bx1:bx2] < 127
+    if int(roi_t.sum()) >= 30:
+        med_s = float(np.median(hsv[by1:by2, bx1:bx2, 1][roi_t]))
+        med_l = float(np.median(lab[by1:by2, bx1:bx2, 0][roi_t]))
+        std_l = float(np.std(lab[by1:by2, bx1:bx2, 0][roi_t]))
+    else:
+        med_s, med_l, std_l = 40.0, 150.0, 20.0
+
+    # 1) ui_glass_bar: 상단(cy < 0.25H) 가로 반투명 유리 제목바 (w/h >= 2.2)
+    if cy_ratio < 0.25 and aspect >= 2.2 and (bw >= int(w * 0.24) or rim_score >= 6.0):
+        return {
+            "kind": "ui_glass_bar",
+            "semantic_type": "ui_glass_bar",
+            "level": 3,
+            "bbox": [bx, by, bw, bh],
+            "attrs": {
+                "text_indices": cluster["text_indices"],
+                "material": "frosted_glass",
+                "grid_group": None,
+                "pointer_dir": None,
+                "rim_score": rim_score,
+            },
+        }
+
+    # 2) ui_ribbon: 하단(cy > 0.72H) 중앙 가로 저채도 종이 리본/배너 (w/h >= 2.5, 폭 >= 0.36W)
+    if (
+        cy_ratio > 0.72
+        and aspect >= 2.5
+        and bw >= int(w * 0.36)
+        and abs(cx_ratio - 0.50) < 0.16
+        and med_s < 85.0
+        and med_l > 120.0
+    ):
+        # 좌우 끝단 톱니/배너 여유 탐색 확장
+        rx1, rx2 = bx1, bx2
+        de_h = maps["de_h"]
+        for dx in range(1, min(42, bx1)):
+            if float(np.median(de_h[by1 + 6 : by2 - 6, bx1 - dx])) > 14.0:
+                rx1 = bx1 - dx
+        for dx in range(1, min(42, w - bx2)):
+            if float(np.median(de_h[by1 + 6 : by2 - 6, bx2 + dx - 1])) > 14.0:
+                rx2 = bx2 + dx
+        return {
+            "kind": "ui_ribbon",
+            "semantic_type": "ui_ribbon",
+            "level": 3,
+            "bbox": [int(rx1), int(by1), int(rx2 - rx1), int(by2 - by1)],
+            "attrs": {
+                "text_indices": cluster["text_indices"],
+                "material": "paper_ribbon",
+                "grid_group": None,
+                "pointer_dir": None,
+                "med_sat": round(med_s, 1),
+                "med_L": round(med_l, 1),
+            },
+        }
+
+    # 3) ui_speech_bubble: 4변 균일 밝은 유리 림 + 저채도 반투명 본체
+    #    (밝은 스탠드 조명 인근 백색 반투명 말풍선은 본체 휘도가 매우 높아(med_l >= 195)
+    #     림 대비가 다소 완만할 수 있으므로 완화된 림 기준을 병행한다.)
+    is_frosted_body = (
+        (
+            rim_score >= 19.5
+            and rim_min >= 12.0
+            and med_s < 75.0
+            and med_l >= 120.0
+            and bh >= 58
+        )
+        or (
+            rim_score >= 15.5
+            and rim_min >= 6.0
+            and med_s < 75.0
+            and med_l >= 195.0
+            and bh >= 58
+        )
+    )
+    if is_frosted_body:
+        tail_dir, ext_bbox, tail_score = _detect_speech_bubble_tail(
+            [bx, by, bw, bh], maps, text_mask_u8, h, w
+        )
+        return {
+            "kind": "ui_speech_bubble",
+            "semantic_type": "ui_speech_bubble",
+            "level": 3,
+            "bbox": ext_bbox,
+            "attrs": {
+                "text_indices": cluster["text_indices"],
+                "material": "frosted_glass",
+                "grid_group": None,
+                "pointer_dir": tail_dir,
+                "body_bbox": [bx, by, bw, bh],
+                "rim_score": rim_score,
+                "rim_min": rim_min,
+                "tail_score": tail_score,
+            },
+        }
+
+    # 4) ui_tile_3d: 3D 입체 사각 타일 / 소형 라벨 타일
+    bevel_y2 = min(h, by2 + 6)
+    return {
+        "kind": "ui_tile_3d",
+        "semantic_type": "ui_tile_3d",
+        "level": 2,
+        "bbox": [int(bx1), int(by1), int(bx2 - bx1), int(bevel_y2 - by1)],
+        "attrs": {
+            "text_indices": cluster["text_indices"],
+            "material": "matte_tile",
+            "grid_group": None,
+            "pointer_dir": None,
+            "grid_row": None,
+            "grid_col": None,
+            "is_amodal_interpolated": False,
+            "med_sat": round(med_s, 1),
+            "med_L": round(med_l, 1),
+            "std_L": round(std_l, 1),
+        },
+    }
+
+
+def _align_tile_grids_and_amodal_restore(
+    tile_nodes: list[dict[str, Any]],
+    maps: dict[str, np.ndarray],
+    text_mask_u8: np.ndarray,
+    h: int,
+    w: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """ui_tile_3d 노드들을 동일 행/열 격자로 정합하고, 가려진 타일 bbox를 형제 타일 추세로 보간 복원한다.
+
+    Returns:
+        (grid_groups, grid_edges, occluded_tile_hints)
+    """
+    if len(tile_nodes) < 2:
+        return [], [], []
+
+    # 1) 행(row) 클러스터링: 중심 y 근접성 기준
+    sorted_by_y = sorted(tile_nodes, key=lambda n: n["bbox"][1] + n["bbox"][3] * 0.5)
+    rows: list[list[dict[str, Any]]] = []
+    for node in sorted_by_y:
+        cy = node["bbox"][1] + node["bbox"][3] * 0.5
+        bh = node["bbox"][3]
+        placed = False
+        for row in rows:
+            ref_cy = float(np.mean([r["bbox"][1] + r["bbox"][3] * 0.5 for r in row]))
+            ref_h = float(np.mean([r["bbox"][3] for r in row]))
+            if abs(cy - ref_cy) <= max(24.0, 0.58 * min(bh, ref_h)):
+                row.append(node)
+                placed = True
+                break
+        if not placed:
+            rows.append([node])
+
+    # 각 행 내부를 좌->우(x1) 정렬
+    for row in rows:
+        row.sort(key=lambda n: n["bbox"][0])
+
+    # 격자 조건: 2개 이상 행이 존재하거나 한 행에 2개 이상 타일이 존재
+    multi_rows = [r for r in rows if len(r) >= 2]
+    if not multi_rows and len(rows) < 2:
+        return [], [], []
+
+    # 열(col) 인덱스 부여: 가장 타일이 많은 행의 중심 x를 기준으로 열 매칭
+    max_cols = max(len(r) for r in rows)
+    ref_row = max(rows, key=len)
+    col_centers = [n["bbox"][0] + n["bbox"][2] * 0.5 for n in ref_row]
+
+    grid_edges: list[dict[str, Any]] = []
+    cols_map: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+    for r_idx, row in enumerate(rows):
+        used_cols: set[int] = set()
+        for c_pos, node in enumerate(row):
+            if len(row) == max_cols:
+                c_idx = c_pos
+            else:
+                ncx = node["bbox"][0] + node["bbox"][2] * 0.5
+                best_c = min(
+                    (c for c in range(max_cols) if c not in used_cols),
+                    key=lambda c: abs(ncx - col_centers[c]),
+                    default=c_pos,
+                )
+                c_idx = best_c
+            used_cols.add(c_idx)
+            node["attrs"]["grid_group"] = 0
+            node["attrs"]["grid_row"] = r_idx
+            node["attrs"]["grid_col"] = c_idx
+            cols_map[c_idx].append(node)
+
+    # 동일 행 인접 ALIGNED_GRID 엣지
+    for r_idx, row in enumerate(rows):
+        for i in range(len(row) - 1):
+            grid_edges.append(
+                {
+                    "type": "ALIGNED_GRID",
+                    "src": row[i]["id"],
+                    "dst": row[i + 1]["id"],
+                    "axis": "row",
+                    "row": r_idx,
+                }
+            )
+
+    # 동일 열 인접 ALIGNED_GRID 엣지
+    for c_idx, col_nodes in cols_map.items():
+        col_nodes.sort(key=lambda n: n["bbox"][1])
+        for i in range(len(col_nodes) - 1):
+            grid_edges.append(
+                {
+                    "type": "ALIGNED_GRID",
+                    "src": col_nodes[i]["id"],
+                    "dst": col_nodes[i + 1]["id"],
+                    "axis": "col",
+                    "col": c_idx,
+                }
+            )
+
+    # 2) 형제 타일 격자 정합 기반 가려진 타일 BBox 보간 복원 + 가림 힌트 생성
+    occluded_hints: list[dict[str, Any]] = []
+    lab = maps["lab"]
+
+    # 같은 행의 대표 높이/y1/y2로 행 정합 + 같은 열의 너비/우측 끝 추세 비교
+    for c_idx, col_nodes in cols_map.items():
+        if len(col_nodes) < 2:
+            continue
+        widths = [n["bbox"][2] for n in col_nodes]
+        heights = [n["bbox"][3] for n in col_nodes]
+        med_w = float(np.median(widths))
+        med_h = float(np.median(heights))
+
+        # 열 내 형제 타일들의 너비/높이 추세 비교 (좌측 소형 라벨 타일은 같은 열끼리만 비교!)
+        for node in col_nodes:
+            bx, by, bw, bh = node["bbox"]
+            bx1, by1, bx2, by2 = bx, by, bx + bw, by + bh
+
+            target_x1, target_x2 = bx1, bx2
+            target_y1, target_y2 = by1, by2
+            interpolated = False
+
+            # 같은 열 형제 높이 중앙값과 비교: 현재 높이가 82% 미만으로 축소되었을 때만 보간
+            if bh < med_h * 0.82:
+                diff_h = int(round(med_h - bh))
+                target_y2 = min(h, by2 + diff_h)
+                interpolated = True
+
+            # 같은 열 형제 너비 중앙값과 비교: 현재 너비가 86% 미만이면 원근 보간 확장
+            if bw < med_w * 0.86:
+                diff = int(round(med_w - bw))
+                sib_x1 = float(np.median([n["bbox"][0] for n in col_nodes if n["id"] != node["id"]]))
+                sib_x2 = float(np.median([n["bbox"][0] + n["bbox"][2] for n in col_nodes if n["id"] != node["id"]]))
+                if (sib_x2 - bx2) > (bx1 - sib_x1):
+                    target_x2 = min(w, bx2 + diff)
+                else:
+                    target_x1 = max(0, bx1 - diff)
+                interpolated = True
+
+            # 모서리 가림(Occlusion) 시각 검사:
+            # 둥근 코너/3D 베벨 그림자 오탐을 배제하기 위해 상단면 안쪽(6px inset) 4모서리에서
+            # 타일 중앙 대표색 대비 고대비(ΔE > 32) + 강한 에지(edge_mag > 35) 침범이 있는 경우만 판정
+            cx1, cy1 = bx1 + max(6, bw // 4), by1 + max(6, bh // 4)
+            cx2, cy2 = bx2 - max(6, bw // 4), by2 - max(10, bh // 3)
+            center_non_t = text_mask_u8[cy1:cy2, cx1:cx2] < 127
+            occluded_corners: list[str] = []
+            if int(center_non_t.sum()) >= 30 and bw >= 180:
+                tile_lab = np.median(lab[cy1:cy2, cx1:cx2][center_non_t], axis=0)
+                em_map = np.hypot(maps["sx"], maps["sy"])
+                cw_c = max(18, int(bw * 0.18))
+                ch_c = max(14, int(bh * 0.30))
+                inset = 6
+                corners = {
+                    "top_left": (bx1 + inset, by1 + inset, bx1 + inset + cw_c, by1 + inset + ch_c),
+                    "top_right": (bx2 - inset - cw_c, by1 + inset, bx2 - inset, by1 + inset + ch_c),
+                    "bottom_left": (bx1 + inset, by2 - 12 - ch_c, bx1 + inset + cw_c, by2 - 12),
+                    "bottom_right": (bx2 - inset - cw_c, by2 - 12 - ch_c, bx2 - inset, by2 - 12),
+                }
+                for cname, (ux1, uy1, ux2, uy2) in corners.items():
+                    ux1, uy1 = max(0, ux1), max(0, uy1)
+                    ux2, uy2 = min(w, ux2), min(h, uy2)
+                    if ux2 <= ux1 + 6 or uy2 <= uy1 + 6:
+                        continue
+                    c_non_t = text_mask_u8[uy1:uy2, ux1:ux2] < 127
+                    if int(c_non_t.sum()) < 25:
+                        continue
+                    c_de = np.linalg.norm(
+                        lab[uy1:uy2, ux1:ux2] - tile_lab[None, None, :], axis=2
+                    )
+                    c_em = em_map[uy1:uy2, ux1:ux2]
+                    intrusion_ratio = float(((c_de > 32.0) & (c_em > 28.0))[c_non_t].mean())
+                    if intrusion_ratio >= 0.14:
+                        occluded_corners.append(cname)
+
+            if interpolated:
+                node["bbox"] = [
+                    int(target_x1),
+                    int(target_y1),
+                    int(target_x2 - target_x1),
+                    int(target_y2 - target_y1),
+                ]
+                node["attrs"]["is_amodal_interpolated"] = True
+
+            if occluded_corners or interpolated:
+                node["attrs"]["occluded_corners"] = occluded_corners
+                occluded_hints.append(
+                    {
+                        "tile_id": node["id"],
+                        "occluded_corners": occluded_corners,
+                        "interpolated": interpolated,
+                    }
+                )
+
+    grid_groups = [
+        {
+            "id": 0,
+            "rows": len(rows),
+            "cols": max_cols,
+            "node_ids": [n["id"] for r in rows for n in r],
+        }
+    ]
+    return grid_groups, grid_edges, occluded_hints
+
+
+def _detect_connector_arrows(
+    tile_nodes: list[dict[str, Any]],
+    diorama_props: list[dict[str, Any]],
+    maps: dict[str, np.ndarray],
+    h: int,
+    w: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """인접 ui_tile_3d 쌍 또는 중앙 diorama_prop 쌍 사이의 화살표/연결 막대 노드를 탐지한다.
+
+    - Case 1: 동일 행(y-overlap >= 50%)의 인접 ui_tile_3d 쌍 사이 갭(40~160px+)에서 화살표 탐지.
+      동일 갭 열(column)에서 1개 이상의 화살표가 확정되고 나머지 행의 갭에도 유의미한
+      에지/색차가 존재하면 형제 화살표(sibling arrow)로 일관되게 등록한다.
+    - Case 2: 타일이 없는 3D 조형물(diorama_prop) 간 연결 막대 탐지.
+    """
+    connectors: list[dict[str, Any]] = []
+    conn_edges: list[dict[str, Any]] = []
+    lab = maps["lab"]
+    sx = maps["sx"]
+    sy = maps["sy"]
+    edge_mag = np.hypot(sx, sy)
+
+    # Case 1: 동일 행의 인접 ui_tile_3d 쌍 사이 수평 갭(예: slide_003 중앙 화살표 3개)
+    by_row: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for n in tile_nodes:
+        r = n["attrs"].get("grid_row")
+        if r is not None:
+            by_row[int(r)].append(n)
+
+    max_gap_w = max(160, int(w * 0.16))
+    # 동일 갭 열(col_pair)별 1차 탐지 결과 및 미탐지 후보 보관
+    col_detected: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    col_missed: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+
+    for r_idx in sorted(by_row.keys()):
+        row = sorted(by_row[r_idx], key=lambda n: n["bbox"][0])
+        for i in range(len(row) - 1):
+            a, b = row[i], row[i + 1]
+            ax1, ay1, ax2, ay2 = _bbox_xywh_to_xyxy(a["bbox"])
+            bx1, by1, bx2, by2 = _bbox_xywh_to_xyxy(b["bbox"])
+
+            # 동일 행 y-overlap >= 50% 검증
+            ov_y = max(0, min(ay2, by2) - max(ay1, by1))
+            min_h = max(1, min(ay2 - ay1, by2 - by1))
+            if (ov_y / float(min_h)) < 0.50:
+                continue
+
+            gap_w = bx1 - ax2
+            if gap_w < 40 or gap_w > max_gap_w:
+                continue
+
+            # 두 타일의 수직 교집합 구간을 우선 사용해 인접 행 경계선/홈 침범 방지
+            iy1 = max(ay1, by1)
+            iy2 = min(ay2, by2)
+            if (iy2 - iy1) >= 24:
+                gy1 = max(0, iy1 + 4)
+                gy2 = min(h, iy2 - 4)
+            else:
+                gy1 = max(0, min(ay1, by1) + 4)
+                gy2 = min(h, max(ay2, by2) - 4)
+            gx1 = max(0, ax2 + 2)
+            gx2 = min(w, bx1 - 2)
+            if gy2 <= gy1 + 14 or gx2 <= gx1 + 16:
+                continue
+
+            col_a = a["attrs"].get("grid_col")
+            col_b = b["attrs"].get("grid_col")
+            if col_a is not None and col_b is not None:
+                col_key = (int(col_a), int(col_b))
+            else:
+                col_key = (int(round((ax2 + bx1) * 0.5 / 80.0)), -1)
+
+            # 열별(column-wise) 상/하단 가장자리 색을 배경 기준색으로 삼아
+            # 좌/우 재질이 다른 바닥(예: 콘크리트|원목 경계)에서도 중앙 화살표만 정확히 분리
+            roi_lab = lab[gy1:gy2, gx1:gx2]
+            roi_em = edge_mag[gy1:gy2, gx1:gx2]
+            gh = gy2 - gy1
+            gw = gx2 - gx1
+            band_h = max(3, min(8, gh // 6))
+            col_top_ref = np.median(roi_lab[:band_h, :, :], axis=0)   # (gw, 3)
+            col_bot_ref = np.median(roi_lab[-band_h:, :, :], axis=0)  # (gw, 3)
+            de_top = np.linalg.norm(roi_lab - col_top_ref[None, :, :], axis=2)
+            de_bot = np.linalg.norm(roi_lab - col_bot_ref[None, :, :], axis=2)
+            de_bg = np.minimum(de_top, de_bot)
+
+            fg = ((de_bg > 15.0) | ((roi_em > 48.0) & (de_bg > 7.0))).astype(np.uint8) * 255
+            # 수평 화살표 본체를 연결하되 위/아래 수평 홈 선과의 수직 결합을 억제하는 (7, 5) 커널
+            fg = cv2.morphologyEx(
+                fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 5))
+            )
+            fg = cv2.morphologyEx(
+                fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            )
+
+            num, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+
+            # 중앙 수직 대역에 걸쳐 있고 수평으로 긴(arrow 형태) 최대 성분 선택
+            best_cid = -1
+            best_area = 0
+            for cid in range(1, num):
+                area = int(stats[cid, cv2.CC_STAT_AREA])
+                cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+                ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+                ctop = int(stats[cid, cv2.CC_STAT_TOP])
+                ccy = ctop + ch * 0.5
+                # 화살표는 갭 중앙부에 위치하며, 갭 너비의 45% 이상을 가로지름 (세로로 바닥을 뚫지 않음)
+                if (
+                    area >= 400
+                    and cw >= int(gw * 0.45)
+                    and ch >= 14
+                    and ch <= int(gh * 0.94)
+                    and (gh * 0.22 <= ccy <= gh * 0.78)
+                ):
+                    if area > best_area:
+                        best_area = area
+                        best_cid = cid
+
+            detected_bbox: list[int] | None = None
+            if best_cid >= 0:
+                # 에지 밀도 및 수평성(가로/세로 비율) 검증 (단순 세로 바닥 경계선 오탐 차단)
+                comp = labels == best_cid
+                comp_w = int(stats[best_cid, cv2.CC_STAT_WIDTH])
+                comp_h = int(stats[best_cid, cv2.CC_STAT_HEIGHT])
+                if (comp_w / max(1.0, float(comp_h))) >= 0.75 and float(
+                    (roi_em[comp] > 28.0).mean()
+                ) >= 0.14:
+                    cx1 = gx1 + int(stats[best_cid, cv2.CC_STAT_LEFT])
+                    cy1 = gy1 + int(stats[best_cid, cv2.CC_STAT_TOP])
+                    cw = int(stats[best_cid, cv2.CC_STAT_WIDTH])
+                    ch = int(stats[best_cid, cv2.CC_STAT_HEIGHT])
+                    pad = 4
+                    nx1, ny1 = max(0, cx1 - pad), max(0, cy1 - pad)
+                    nx2, ny2 = min(w, cx1 + cw + pad), min(h, cy1 + ch + pad)
+                    detected_bbox = [int(nx1), int(ny1), int(nx2 - nx1), int(ny2 - ny1)]
+
+            if detected_bbox is not None:
+                col_detected[col_key].append(
+                    {
+                        "row": r_idx,
+                        "a": a,
+                        "b": b,
+                        "bbox": detected_bbox,
+                        "gx1": gx1,
+                        "gy1": gy1,
+                        "gx2": gx2,
+                        "gy2": gy2,
+                        "sibling_inferred": False,
+                    }
+                )
+            else:
+                col_missed[col_key].append(
+                    {
+                        "row": r_idx,
+                        "a": a,
+                        "b": b,
+                        "ax2": ax2,
+                        "bx1": bx1,
+                        "gx1": gx1,
+                        "gy1": gy1,
+                        "gx2": gx2,
+                        "gy2": gy2,
+                        "gap_w": gap_w,
+                        "de_bg": de_bg,
+                        "roi_em": roi_em,
+                        "fg": fg,
+                    }
+                )
+
+    # 2차: 동일 갭 열(column)에서 1개 이상의 화살표가 확정되었을 때,
+    # 나머지 행의 갭에도 유의미한 에지/색차가 존재하면 형제 화살표로 일관되게 등록
+    all_row_arrows: list[dict[str, Any]] = []
+    for col_key, det_list in col_detected.items():
+        all_row_arrows.extend(det_list)
+        missed_list = col_missed.get(col_key, [])
+        if not det_list or not missed_list:
+            continue
+
+        ref_x1 = int(round(float(np.median([d["bbox"][0] for d in det_list]))))
+        ref_x2 = int(round(float(np.median([d["bbox"][0] + d["bbox"][2] for d in det_list]))))
+        ref_h = int(round(float(np.median([d["bbox"][3] for d in det_list]))))
+        ref_rel_cy = float(
+            np.median(
+                [
+                    (d["bbox"][1] + d["bbox"][3] * 0.5 - d["gy1"])
+                    / max(1.0, float(d["gy2"] - d["gy1"]))
+                    for d in det_list
+                ]
+            )
+        )
+
+        for m in missed_list:
+            gx1, gy1, gx2, gy2 = m["gx1"], m["gy1"], m["gx2"], m["gy2"]
+            gh = gy2 - gy1
+            de_bg = m["de_bg"]
+            roi_em = m["roi_em"]
+
+            # 중앙 수직 대역(상/하 12% 제외)에서 유의미한 에지/색차 존재 검증
+            my1 = max(0, int(gh * 0.12))
+            my2 = min(gh, max(my1 + 8, int(gh * 0.88)))
+            mid_em = roi_em[my1:my2, :]
+            mid_de = de_bg[my1:my2, :]
+            em_ratio = float((mid_em > 28.0).mean()) if mid_em.size > 0 else 0.0
+            de_p85 = float(np.percentile(mid_de, 85)) if mid_de.size > 0 else 0.0
+            de_max = float(mid_de.max()) if mid_de.size > 0 else 0.0
+
+            if em_ratio < 0.14 or (de_p85 < 12.0 and de_max < 22.0):
+                continue
+
+            # 수평 범위: 현재 갭과 형제 화살표 x 범위를 정합 (좌측 타일 과도 침범 제한)
+            max_left_ext = max(48, int(m["gap_w"] * 0.70))
+            nx1 = max(0, max(m["ax2"] - max_left_ext, min(m["ax2"] - 2, ref_x1)))
+            nx2 = min(w, min(m["bx1"] + 20, max(m["bx1"] + 2, ref_x2)))
+            if nx2 <= nx1 + 24:
+                nx1, nx2 = max(0, gx1 - 4), min(w, gx2 + 4)
+
+            # 수직 범위: 현재 갭 중앙부 fg 활성 행 우선, 과확장 시 형제 높이/상대중심으로 스냅
+            fg_mid = m["fg"][my1:my2, :]
+            row_fg_cov = np.mean(fg_mid > 0, axis=1) if fg_mid.size > 0 else np.array([])
+            active_rows = np.where(row_fg_cov >= 0.35)[0]
+            est_h = max(24, min(gh, ref_h))
+            if len(active_rows) >= 10:
+                ry_a = gy1 + my1 + int(active_rows[0])
+                ry_b = gy1 + my1 + int(active_rows[-1]) + 1
+                act_h = ry_b - ry_a
+                if 20 <= act_h <= int(gh * 0.88):
+                    ny1 = max(0, ry_a - 4)
+                    ny2 = min(h, ry_b + 4)
+                else:
+                    mid_y = gy1 + ref_rel_cy * gh
+                    ny1 = max(0, int(round(mid_y - est_h * 0.5)))
+                    ny2 = min(h, int(round(mid_y + est_h * 0.5)))
+            else:
+                mid_y = gy1 + ref_rel_cy * gh
+                ny1 = max(0, int(round(mid_y - est_h * 0.5)))
+                ny2 = min(h, int(round(mid_y + est_h * 0.5)))
+
+            all_row_arrows.append(
+                {
+                    "row": m["row"],
+                    "a": m["a"],
+                    "b": m["b"],
+                    "bbox": [int(nx1), int(ny1), int(nx2 - nx1), int(ny2 - ny1)],
+                    "sibling_inferred": True,
+                }
+            )
+
+    # 행 순서 -> 좌->우 순서로 결정론적 정렬 후 노드 및 CONNECTS 엣지 등록
+    all_row_arrows.sort(key=lambda d: (d["row"], d["bbox"][0]))
+    for item in all_row_arrows:
+        a, b = item["a"], item["b"]
+        cid_str = f"n_connector_arrow_{len(connectors)}"
+        attrs: dict[str, Any] = {
+            "subtype": "arrow",
+            "direction": "right",
+            "src_node": a["id"],
+            "dst_node": b["id"],
+        }
+        if item.get("sibling_inferred"):
+            attrs["sibling_inferred"] = True
+        connectors.append(
+            {
+                "id": cid_str,
+                "kind": "connector_arrow",
+                "semantic_type": "connector_arrow",
+                "level": 2,
+                "bbox": item["bbox"],
+                "attrs": attrs,
+            }
+        )
+        conn_edges.append(
+            {
+                "type": "CONNECTS",
+                "src": cid_str,
+                "dst": a["id"],
+                "role": "from",
+            }
+        )
+        conn_edges.append(
+            {
+                "type": "CONNECTS",
+                "src": cid_str,
+                "dst": b["id"],
+                "role": "to",
+            }
+        )
+
+    # Case 2: 타일이 없는 3D 조형물(diorama_prop) 간 연결 막대 (예: slide_006 황동 막대)
+    if not connectors and len(diorama_props) >= 2:
+        for i in range(len(diorama_props)):
+            for j in range(i + 1, len(diorama_props)):
+                pa, pb = diorama_props[i], diorama_props[j]
+                gap = _bbox_gap_distance(pa["bbox"], pb["bbox"])
+                if gap > int(w * 0.14):
+                    continue
+                ax1, ay1, ax2, ay2 = _bbox_xywh_to_xyxy(pa["bbox"])
+                bx1, by1, bx2, by2 = _bbox_xywh_to_xyxy(pb["bbox"])
+                acx, acy = (ax1 + ax2) * 0.5, (ay1 + ay2) * 0.5
+                bcx, bcy = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+                # 두 조형물 중심을 잇는 중간 띠 영역 검사
+                mx1 = int(max(0, min(acx, bcx) + abs(bcx - acx) * 0.25))
+                mx2 = int(min(w, max(acx, bcx) - abs(bcx - acx) * 0.25))
+                my1 = int(max(0, min(acy, bcy) - 22))
+                my2 = int(min(h, max(acy, bcy) + 22))
+                if mx2 <= mx1 + 20 or my2 <= my1 + 14:
+                    continue
+                roi_em = edge_mag[my1:my2, mx1:mx2]
+                if float((roi_em > 45.0).mean()) >= 0.12:
+                    cid_str = f"n_connector_arrow_{len(connectors)}"
+                    connectors.append(
+                        {
+                            "id": cid_str,
+                            "kind": "connector_arrow",
+                            "semantic_type": "connector_arrow",
+                            "level": 2,
+                            "bbox": [mx1, my1, mx2 - mx1, my2 - my1],
+                            "attrs": {
+                                "subtype": "rod",
+                                "direction": "diagonal",
+                                "src_node": pa["id"],
+                                "dst_node": pb["id"],
+                            },
+                        }
+                    )
+                    conn_edges.append(
+                        {"type": "CONNECTS", "src": cid_str, "dst": pa["id"], "role": "from"}
+                    )
+                    conn_edges.append(
+                        {"type": "CONNECTS", "src": cid_str, "dst": pb["id"], "role": "to"}
+                    )
+
+    return connectors, conn_edges
+
+
+def _detect_margin_ambient_props(
+    img_rgb: np.ndarray,
+    maps: dict[str, np.ndarray],
+    h: int,
+    w: int,
+) -> list[dict[str, Any]]:
+    """배경 유지 보호용 외곽 장식 소품(좌측 화분, 우상단 스탠드 램프, 우측 실타래/도구)을 탐지한다."""
+    ambient: list[dict[str, Any]] = []
+    hsv = maps["hsv"]
+    edge_mag = np.hypot(maps["sx"], maps["sy"])
+
+    # 1) 좌측 외곽 화분/식물 (x < 0.15W, y ∈ [0.15H, 0.72H])
+    green = _relaxed_green_foliage_mask(img_rgb)
+    lx2 = int(w * 0.15)
+    ly1, ly2 = int(h * 0.14), int(h * 0.74)
+    left_g = green[ly1:ly2, 0:lx2]
+    if int(left_g.sum()) >= max(800, int(h * w * 0.0008)):
+        ys, xs = np.where(left_g)
+        ax1 = 0
+        ay1 = max(0, ly1 + int(ys.min()) - 12)
+        ax2 = min(int(w * 0.16), int(xs.max()) + 24)
+        ay2 = min(int(h * 0.80), ly1 + int(ys.max()) + 85)  # 화분 본체까지 포함
+        ambient.append(
+            {
+                "id": "n_ambient_left",
+                "kind": "margin_ambient_prop",
+                "semantic_type": "margin_ambient_prop",
+                "level": 3,
+                "bbox": [int(ax1), int(ay1), int(ax2 - ax1), int(ay2 - ay1)],
+                "attrs": {"region": "left_plants", "keep_in_bg": True},
+            }
+        )
+
+    # 2) 우상단 스탠드 램프 (x > 0.74W, y < 0.45H): 강한 조명 전구(V > 235) + 램프 갓
+    rx1, ry2 = int(w * 0.74), int(h * 0.45)
+    bright_bulb = hsv[0:ry2, rx1:w, 2] >= 235
+    if int(bright_bulb.sum()) >= max(600, int(h * w * 0.0006)):
+        ambient.append(
+            {
+                "id": "n_ambient_top_right",
+                "kind": "margin_ambient_prop",
+                "semantic_type": "margin_ambient_prop",
+                "level": 3,
+                "bbox": [int(rx1), 0, int(w - rx1), int(ry2)],
+                "attrs": {"region": "top_right_lamp", "keep_in_bg": True},
+            }
+        )
+
+    # 3) 우측 하단 실타래/도구 (x > 0.86W, y ∈ [0.46H, 0.92H])
+    tx1, ty1, ty2 = int(w * 0.86), int(h * 0.46), int(h * 0.92)
+    tool_em = edge_mag[ty1:ty2, tx1:w]
+    if float((tool_em > 35.0).mean()) >= 0.14:
+        ambient.append(
+            {
+                "id": "n_ambient_right",
+                "kind": "margin_ambient_prop",
+                "semantic_type": "margin_ambient_prop",
+                "level": 3,
+                "bbox": [int(tx1), int(ty1), int(w - tx1), int(ty2 - ty1)],
+                "attrs": {"region": "right_tools", "keep_in_bg": True},
+            }
+        )
+
+    return ambient
+
+
+def _detect_diorama_base_and_props(
+    img_rgb: np.ndarray,
+    maps: dict[str, np.ndarray],
+    ui_nodes: list[dict[str, Any]],
+    ambient_nodes: list[dict[str, Any]],
+    fastsam_raw: Any,
+    isnet_prob: np.ndarray | None,
+    h: int,
+    w: int,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """중앙 받침 판(diorama_base) 및 3D 조형물(diorama_prop) 노드를 탐지한다."""
+    tile_nodes = [n for n in ui_nodes if n["kind"] == "ui_tile_3d"]
+    diorama_base: dict[str, Any] | None = None
+
+    # 1) diorama_base: 3D 타일 그리드가 존재하면 타일 군집을 받치는 중앙 판(콘크리트/원목)을 스냅
+    if len(tile_nodes) >= 2:
+        tx1 = min(n["bbox"][0] for n in tile_nodes)
+        ty1 = min(n["bbox"][1] for n in tile_nodes)
+        tx2 = max(n["bbox"][0] + n["bbox"][2] for n in tile_nodes)
+        ty2 = max(n["bbox"][1] + n["bbox"][3] for n in tile_nodes)
+        # 받침 판은 타일 군집보다 좌/우/상/하로 여유를 가짐
+        bx1 = max(int(w * 0.05), tx1 - int(w * 0.045))
+        by1 = max(int(h * 0.28), ty1 - int(h * 0.06))
+        bx2 = min(int(w * 0.94), tx2 + int(w * 0.045))
+        by2 = min(int(h * 0.93), ty2 + int(h * 0.09))
+        diorama_base = {
+            "id": "n_diorama_base",
+            "kind": "diorama_base",
+            "semantic_type": "diorama_base",
+            "level": 1,
+            "bbox": [int(bx1), int(by1), int(bx2 - bx1), int(by2 - by1)],
+            "attrs": {"material": "base_slab", "contains_tiles": len(tile_nodes)},
+        }
+
+    # 2) diorama_prop: UI 및 외곽 장식 소품을 제외한 중앙 3D 조형물 탐지
+    excl_mask = np.zeros((h, w), dtype=bool)
+    for n in ui_nodes:
+        # ui_tile_3d는 가림 소품이 모서리에 올라올 수 있으므로,
+        # 비-타일 UI(glass_bar, speech_bubble, ribbon)만 완전 마스킹하고 타일은 85% 내부만 마스킹
+        x1, y1, x2, y2 = _bbox_xywh_to_xyxy(n["bbox"])
+        if n["kind"] == "ui_tile_3d":
+            px = max(4, (x2 - x1) // 10)
+            py = max(4, (y2 - y1) // 6)
+            excl_mask[min(h, y1 + py) : max(0, y2 - py), min(w, x1 + px) : max(0, x2 - px)] = True
+        else:
+            excl_mask[max(0, y1) : min(h, y2), max(0, x1) : min(w, x2)] = True
+    for n in ambient_nodes:
+        x1, y1, x2, y2 = _bbox_xywh_to_xyxy(n["bbox"])
+        excl_mask[max(0, y1) : min(h, y2), max(0, x1) : min(w, x2)] = True
+
+    props: list[dict[str, Any]] = []
+    # 중앙 작업 대역
+    cx1, cy1, cx2, cy2 = int(w * 0.14), int(h * 0.16), int(w * 0.88), int(h * 0.86)
+
+    if isnet_prob is not None and isnet_prob.shape[:2] == (h, w):
+        fg_bin = (isnet_prob > 0.45) & (~excl_mask)
+    else:
+        # 자체 Lab 대비 + 에지 밀도 기반 중앙 3D 조형물 마스크
+        lab = maps["lab"]
+        edge_mag = np.hypot(maps["sx"], maps["sy"])
+        # 책상 배경 기준색(좌하단/하단 중앙)
+        bg_sample = lab[int(h * 0.88) : int(h * 0.96), int(w * 0.15) : int(w * 0.85)].reshape(-1, 3)
+        bg_lab = np.median(bg_sample, axis=0)
+        de_bg = np.linalg.norm(lab - bg_lab[None, None, :], axis=2)
+        fg_bin = ((de_bg > 22.0) & (edge_mag > 28.0)) & (~excl_mask)
+
+    fg_u8 = np.zeros((h, w), dtype=np.uint8)
+    fg_u8[cy1:cy2, cx1:cx2] = (fg_bin[cy1:cy2, cx1:cx2]).astype(np.uint8) * 255
+    fg_u8 = cv2.morphologyEx(
+        fg_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+    )
+    fg_u8 = cv2.morphologyEx(
+        fg_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    )
+
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
+    img_area = float(h * w)
+    for cid in range(1, num):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        area_r = area / img_area
+        if area_r < 0.008 or area_r > 0.35:
+            continue
+        px = int(stats[cid, cv2.CC_STAT_LEFT])
+        py = int(stats[cid, cv2.CC_STAT_TOP])
+        pw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        ph = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        props.append(
+            {
+                "id": f"n_diorama_prop_{len(props)}",
+                "kind": "diorama_prop",
+                "semantic_type": "diorama_prop",
+                "level": 2,
+                "bbox": [px, py, pw, ph],
+                "attrs": {"area_ratio": round(area_r, 4)},
+            }
+        )
+
+    # 크기 내림차순 후 최대 8개 유지 (결정론적 정렬)
+    props.sort(key=lambda n: -n["attrs"]["area_ratio"])
+    props = props[:8]
+    for idx, p in enumerate(props):
+        p["id"] = f"n_diorama_prop_{idx}"
+
+    return diorama_base, props
+
+
+def _compute_scene_3d_peeling_order(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+) -> list[str]:
+    """scene_3d용 Kahn 위상 정렬 박리 순서를 계산한다 (margin_ambient_prop는 배경 보호로 제외)."""
+    peelable = [
+        n
+        for n in nodes
+        if int(n.get("level", 0)) <= 3 and n.get("kind") != "margin_ambient_prop"
+    ]
+    all_ids = [n["id"] for n in peelable]
+    level_of = {n["id"]: int(n.get("level", 0)) for n in peelable}
+    kind_of = {n["id"]: str(n.get("kind", "")) for n in peelable}
+
+    adj: dict[str, set[str]] = defaultdict(set)
+    indeg: dict[str, int] = {nid: 0 for nid in all_ids}
+
+    def _add_dep(src: str, dst: str) -> None:
+        if src in indeg and dst in indeg and src != dst and dst not in adj[src]:
+            adj[src].add(dst)
+            indeg[dst] += 1
+
+    # 1) OCCLUDES 엣지 최우선 제약
+    for e in edges:
+        if e.get("type") == "OCCLUDES":
+            _add_dep(str(e["src"]), str(e["dst"]))
+
+    # 2) 레벨 계층 제약: L3 -> L2 -> L1 -> L0
+    for u in all_ids:
+        for v in all_ids:
+            if level_of[u] > level_of[v]:
+                _add_dep(u, v)
+
+    kind_priority = {
+        "ui_speech_bubble": 0,
+        "ui_ribbon": 1,
+        "ui_glass_bar": 2,
+        "diorama_prop": 3,
+        "connector_arrow": 4,
+        "ui_tile_3d": 5,
+        "diorama_base": 6,
+        "environment_bg": 7,
+    }
+
+    ready = [nid for nid, deg in indeg.items() if deg == 0]
+    order: list[str] = []
+    while ready:
+        ready.sort(
+            key=lambda nid: (
+                -level_of.get(nid, 0),
+                kind_priority.get(kind_of.get(nid, ""), 50),
+                nid,
+            )
+        )
+        cur = ready.pop(0)
+        order.append(cur)
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+
+    if len(order) < len(all_ids):
+        rem = [nid for nid in all_ids if nid not in order]
+        rem.sort(
+            key=lambda nid: (
+                -level_of.get(nid, 0),
+                kind_priority.get(kind_of.get(nid, ""), 50),
+                nid,
+            )
+        )
+        order.extend(rem)
+
+    return order
+
+
+def _merge_speech_bubble_headers(
+    ui_nodes: list[dict[str, Any]],
+    text_cluster_nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    maps: dict[str, np.ndarray],
+    text_mask_u8: np.ndarray,
+    h: int,
+    w: int,
+) -> list[dict[str, Any]]:
+    """동일 ui_speech_bubble 사각 프레임 내부에 수직으로 바로 붙어 있는(갭 < 18px)
+    상단 소제목 헤더 띠와 하단 본문 말풍선을 하나의 ui_speech_bubble 노드로 병합한다.
+    """
+    bubbles = [n for n in ui_nodes if n["kind"] == "ui_speech_bubble"]
+    if not bubbles:
+        return ui_nodes
+
+    removed_to_target: dict[str, str] = {}
+
+    for b_node in bubbles:
+        if b_node["id"] in removed_to_target:
+            continue
+        b_body = b_node["attrs"].get("body_bbox") or b_node["bbox"]
+        bx1, by1, bx2, by2 = _bbox_xywh_to_xyxy(b_body)
+        bw = max(1, bx2 - bx1)
+        b_cy = 0.5 * (by1 + by2)
+
+        for h_node in ui_nodes:
+            hid = h_node["id"]
+            if hid == b_node["id"] or hid in removed_to_target:
+                continue
+            if h_node["kind"] not in ("ui_glass_bar", "ui_tile_3d", "ui_speech_bubble"):
+                continue
+
+            h_box = h_node["attrs"].get("body_bbox") or h_node["bbox"]
+            hx1, hy1, hx2, hy2 = _bbox_xywh_to_xyxy(h_box)
+            hw = max(1, hx2 - hx1)
+            h_cy = 0.5 * (hy1 + hy2)
+
+            # 슬라이드 최상단 대제목바는 절대 병합하지 않는다
+            if hy1 < int(h * 0.14) and hw > int(w * 0.35):
+                continue
+
+            # H가 B 바로 위에 위치하고 수직 갭 < 18px (겹침 포함)
+            if h_cy >= b_cy or hy1 >= by1 + 25:
+                continue
+            v_gap = by1 - hy2
+            if v_gap >= 18:
+                continue
+
+            # 동일 사각 프레임 좌우 정렬 검증
+            ov_x = max(0, min(hx2, bx2) - max(hx1, bx1))
+            h_ov_ratio = ov_x / float(max(1, min(hw, bw)))
+            if h_ov_ratio < 0.72:
+                continue
+            same_frame_lr = (abs(hx1 - bx1) <= 32 and abs(hx2 - bx2) <= 32) or (
+                hx1 >= bx1 - 15 and hx2 <= bx2 + 15 and hw >= bw * 0.65
+            )
+            if not same_frame_lr:
+                continue
+
+            # 통합 본체 사각형으로 병합 후 말풍선 꼬리 재탐지
+            mx1, my1 = min(hx1, bx1), min(hy1, by1)
+            mx2, my2 = max(hx2, bx2), max(hy2, by2)
+            merged_body = [int(mx1), int(my1), int(mx2 - mx1), int(my2 - my1)]
+            tail_dir, ext_bbox, tail_score = _detect_speech_bubble_tail(
+                merged_body, maps, text_mask_u8, h, w
+            )
+
+            b_node["bbox"] = ext_bbox
+            b_node["attrs"]["body_bbox"] = merged_body
+            b_node["attrs"]["pointer_dir"] = tail_dir
+            b_node["attrs"]["tail_score"] = tail_score
+            b_node["attrs"]["text_indices"] = sorted(
+                set(
+                    list(b_node["attrs"].get("text_indices") or [])
+                    + list(h_node["attrs"].get("text_indices") or [])
+                )
+            )
+            removed_to_target[hid] = b_node["id"]
+            # 갱신된 본체 좌표 반영
+            bx1, by1, bx2, by2 = mx1, my1, mx2, my2
+            bw = max(1, bx2 - bx1)
+            b_cy = 0.5 * (by1 + by2)
+
+    if not removed_to_target:
+        return ui_nodes
+
+    # 제거된 헤더 노드를 가리키던 text_cluster 및 TEXT_HOSTED_BY 엣지를 병합 대상 말풍선으로 재연결
+    for tc in text_cluster_nodes:
+        host_id = tc.get("attrs", {}).get("host_node_id")
+        if host_id in removed_to_target:
+            tc["attrs"]["host_node_id"] = removed_to_target[host_id]
+    for e in edges:
+        if e.get("type") == "TEXT_HOSTED_BY" and e.get("dst") in removed_to_target:
+            e["dst"] = removed_to_target[e["dst"]]
+
+    return [n for n in ui_nodes if n["id"] not in removed_to_target]
+
+
+def _build_scene_3d_graph(
+    img_rgb: np.ndarray,
+    texts: list[dict[str, Any]] | None,
+    text_mask_u8: np.ndarray,
+    has_text_info: bool,
+    fastsam_raw: Any = None,
+    isnet_prob: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """scene_3d 전용 v5.0 Text-Anchored Semantic Scene Graph를 구축한다."""
+    h, w = img_rgb.shape[:2]
+    maps = _compute_rim_and_edge_maps(img_rgb, text_mask_u8)
+
+    # 0) L0 순수 배경 노드
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "n_bg",
+            "kind": "environment_bg",
+            "semantic_type": "environment_bg",
+            "level": 0,
+            "bbox": [0, 0, int(w), int(h)],
+            "attrs": {},
+        }
+    ]
+
+    # 1) 텍스트 클러스터링 + 호스트 UI 도형 4종 발견
+    clusters = _cluster_texts_for_scene_3d(h, w, texts, maps["sy_clean"]) if has_text_info else []
+    ui_nodes: list[dict[str, Any]] = []
+    text_cluster_nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+
+    kind_counters: dict[str, int] = defaultdict(int)
+    for c_idx, cluster in enumerate(clusters):
+        snap = _snap_host_rect_around_cluster(cluster, maps, h, w)
+        ui_info = _classify_ui_host(cluster, snap, maps, text_mask_u8, h, w)
+        tc_id = f"n_text_cluster_{c_idx}"
+        host_id: str | None = None
+
+        if ui_info is not None:
+            k = ui_info["kind"]
+            nid = f"n_{k}_{kind_counters[k]}"
+            kind_counters[k] += 1
+            ui_node = {
+                "id": nid,
+                "kind": k,
+                "semantic_type": ui_info["semantic_type"],
+                "level": ui_info["level"],
+                "bbox": ui_info["bbox"],
+                "attrs": ui_info["attrs"],
+            }
+            ui_nodes.append(ui_node)
+            host_id = nid
+            edges.append(
+                {
+                    "type": "TEXT_HOSTED_BY",
+                    "src": tc_id,
+                    "dst": nid,
+                    "text_indices": cluster["text_indices"],
+                }
+            )
+
+        text_cluster_nodes.append(
+            {
+                "id": tc_id,
+                "kind": "text_cluster",
+                "semantic_type": "text_cluster",
+                "level": 4,
+                "bbox": cluster["bbox"],
+                "attrs": {
+                    "text_indices": cluster["text_indices"],
+                    "host_node_id": host_id,
+                    "text_preview": cluster["text_preview"],
+                },
+            }
+        )
+
+    # 1-B) 동일 ui_speech_bubble 사각 프레임 내부 상단 헤더 띠 + 하단 본문 중복 분할 병합
+    ui_nodes = _merge_speech_bubble_headers(
+        ui_nodes, text_cluster_nodes, edges, maps, text_mask_u8, h, w
+    )
+
+    # 2) ui_tile_3d 격자 정합(ALIGNED_GRID) + 가려진 타일 bbox 보간 복원
+    tile_nodes = [n for n in ui_nodes if n["kind"] == "ui_tile_3d"]
+    grid_groups, grid_edges, occluded_tile_hints = _align_tile_grids_and_amodal_restore(
+        tile_nodes, maps, text_mask_u8, h, w
+    )
+    edges.extend(grid_edges)
+
+    # 3) 외곽 보호 소품(margin_ambient_prop) + 중앙 받침 판(diorama_base) + 3D 조형물(diorama_prop)
+    ambient_nodes = _detect_margin_ambient_props(img_rgb, maps, h, w)
+    diorama_base, diorama_props = _detect_diorama_base_and_props(
+        img_rgb, maps, ui_nodes, ambient_nodes, fastsam_raw, isnet_prob, h, w
+    )
+
+    # 4) 연결자(connector_arrow) 탐지 + CONNECTS 엣지
+    connector_nodes, conn_edges = _detect_connector_arrows(
+        tile_nodes, diorama_props, maps, h, w
+    )
+    edges.extend(conn_edges)
+
+    # 5) 전체 노드 조립
+    if diorama_base is not None:
+        nodes.append(diorama_base)
+    nodes.extend(diorama_props)
+    nodes.extend(ui_nodes)
+    nodes.extend(connector_nodes)
+    nodes.extend(ambient_nodes)
+    nodes.extend(text_cluster_nodes)
+
+    # 6) OCCLUDES 엣지 및 amodal_targets 생성
+    amodal_targets: list[dict[str, Any]] = []
+    by_id = {n["id"]: n for n in nodes}
+
+    # (a) 가려진 ui_tile_3d에 대해 겹치거나 근접한 diorama_prop -> OCCLUDES(amodal_inpaint=True)
+    for hint in occluded_tile_hints:
+        t_node = by_id.get(hint["tile_id"])
+        if t_node is None:
+            continue
+        matched_occluder = False
+        for prop in diorama_props:
+            gap = _bbox_gap_distance(prop["bbox"], t_node["bbox"])
+            if gap <= 18.0:
+                edges.append(
+                    {
+                        "type": "OCCLUDES",
+                        "src": prop["id"],
+                        "dst": t_node["id"],
+                        "amodal_inpaint": True,
+                        "gap_px": round(gap, 1),
+                        "occluded_corners": hint["occluded_corners"],
+                    }
+                )
+                amodal_targets.append(
+                    {
+                        "occluder": prop["id"],
+                        "target": t_node["id"],
+                        "target_subtype": "ui_tile_3d",
+                        "gap_px": round(gap, 1),
+                        "occluded_corners": hint["occluded_corners"],
+                    }
+                )
+                matched_occluder = True
+        if not matched_occluder and hint["occluded_corners"]:
+            # 인접 3D 소품이 작아 별도 diorama_prop에 잡히지 않은 경우에도 amodal 복원 타깃으로 등록
+            amodal_targets.append(
+                {
+                    "occluder": "foreground_3d_detail",
+                    "target": t_node["id"],
+                    "target_subtype": "ui_tile_3d",
+                    "gap_px": 0.0,
+                    "occluded_corners": hint["occluded_corners"],
+                }
+            )
+
+    # (b) 상위 레벨(L3 UI)이 하위 diorama_prop / diorama_base 와 겹치면 OCCLUDES 기록
+    l3_ui = [n for n in ui_nodes if n["level"] == 3]
+    for u in l3_ui:
+        for prop in diorama_props:
+            if _bbox_intersects(u["bbox"], prop["bbox"]):
+                edges.append(
+                    {
+                        "type": "OCCLUDES",
+                        "src": u["id"],
+                        "dst": prop["id"],
+                        "amodal_inpaint": True,
+                        "gap_px": 0.0,
+                    }
+                )
+                amodal_targets.append(
+                    {
+                        "occluder": u["id"],
+                        "target": prop["id"],
+                        "target_subtype": "diorama_prop",
+                        "gap_px": 0.0,
+                    }
+                )
+
+    # 7) ABOVE (Z-order): 상위 레벨 -> 인접 하위 레벨 (level <= 3, ambient 제외)
+    level_nodes: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for n in nodes:
+        if int(n.get("level", 0)) <= 3 and n.get("kind") != "margin_ambient_prop":
+            level_nodes[int(n.get("level", 0))].append(n)
+    sorted_levels = sorted(level_nodes.keys(), reverse=True)
+    for i in range(len(sorted_levels) - 1):
+        hi_lvl, lo_lvl = sorted_levels[i], sorted_levels[i + 1]
+        for u in level_nodes[hi_lvl]:
+            for v in level_nodes[lo_lvl]:
+                edges.append({"type": "ABOVE", "src": u["id"], "dst": v["id"]})
+
+    # 8) Kahn 위상 정렬 박리 순서
+    peeling_order = _compute_scene_3d_peeling_order(nodes, edges)
+
+    graph = {
+        "version": "5.0",
+        "image_size": [int(w), int(h)],
+        "theme_family": "scene_3d",
+        "scene_type": "scene_3d",
+        "book_bbox": None,
+        "is_dark_book": False,
+        "paper_lab": None,
+        "nodes": nodes,
+        "edges": edges,
+        "peeling_order": peeling_order,
+        "amodal_targets": amodal_targets,
+        "grid_groups": grid_groups,
+    }
+
+    logger.info(
+        "v5.0 Scene Graph(scene_3d) 구축 완료: nodes=%d (ui=%d, conn=%d, prop=%d, ambient=%d), amodal=%d",
+        len(nodes),
+        len(ui_nodes),
+        len(connector_nodes),
+        len(diorama_props),
+        len(ambient_nodes),
+        len(amodal_targets),
+    )
+    return graph
+
+
+# =============================================================================
+# 6. 공개 진입점 및 조회 헬퍼
+# =============================================================================
+
+
+def build_scene_graph(
+    img_rgb: np.ndarray,
+    texts: list[dict[str, Any]] | None = None,
+    text_mask_u8: np.ndarray | None = None,
+    *,
+    fastsam_raw: Any = None,
+    isnet_prob: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """슬라이드 이미지로부터 명시적 장면 그래프 G = (V, E)와 Amodal 박리 계획을 생성한다.
+
+    - book_light / book_dark / book_cover: 기존 v4.0 동작을 단 1줄 변경 없이 완전 격리 유지.
+    - scene_3d: v5.0 Text-Anchored Semantic Scene Graph 엔진으로 분기.
+
+    Args:
+        img_rgb: (H, W, 3) RGB uint8 슬라이드 이미지.
+        texts: OCR 텍스트 아이템 리스트 (각 항목에 'bbox': [x, y, w, h] 포함 가능).
+        text_mask_u8: (H, W) uint8 텍스트 마스크 (None이면 texts로부터 자동 생성).
+        fastsam_raw: (선택) scene_3d에서 전달되는 FastSAM raw 결과.
+        isnet_prob: (선택) scene_3d에서 전달되는 IS-Net 전경 확률 맵 (H, W).
+
+    Returns:
+        JSON 직렬화 가능한 scene_graph 딕셔너리.
+    """
+    h, w = img_rgb.shape[:2]
+    tmask, has_text_info = _build_text_mask_from_items(h, w, texts, text_mask_u8)
+
+    # 1) L1 책(Base Surface) 및 scene_type 탐지
+    book_info = _detect_book_surface(img_rgb, tmask)
+    scene_type: str = book_info["scene_type"]
+
+    # Hard Branch Isolation: scene_3d만 v5.0 분기, book_*는 v4.0 100% 무회귀 유지
+    if scene_type == "scene_3d":
+        return _build_scene_3d_graph(
+            img_rgb=img_rgb,
+            texts=texts,
+            text_mask_u8=tmask,
+            has_text_info=has_text_info,
+            fastsam_raw=fastsam_raw,
+            isnet_prob=isnet_prob,
+        )
+
+    book_bbox: list[int] | None = book_info["book_bbox"]
+    is_dark_book: bool = book_info["is_dark_book"]
+    paper_lab: list[float] | None = book_info["paper_lab"]
+
+    # 2) 노드 리스트 구성 (L0 -> L1 -> L2 -> L3)
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "n_bg",
+            "kind": "background",
+            "level": 0,
+            "bbox": [0, 0, int(w), int(h)],
+        }
+    ]
+
+    if book_bbox is not None:
+        nodes.append(
+            {
+                "id": "n_book",
+                "kind": "base_surface",
+                "subtype": scene_type,
+                "level": 1,
+                "bbox": book_bbox,
+                "is_dark": is_dark_book,
+            }
+        )
+
+    # 3) L2 책 위 대형 소품(book_prop) 탐지
+    book_props = _detect_book_props(
+        img_rgb=img_rgb,
+        scene_type=scene_type,
+        book_bbox=book_bbox,
+        paper_lab=paper_lab,
+        text_mask_u8=tmask,
+        has_text_info=has_text_info,
+    )
+    nodes.extend(book_props)
+
+    # 4) L3 전경 소품 탐지 (나뭇가지 + 좌하단 회중시계)
+    if scene_type != "scene_3d":
+        branch_node = _detect_botanical_branch(img_rgb, book_bbox)
+        if branch_node is not None:
+            nodes.append(branch_node)
+
+        watch_corner_node = _detect_corner_watch(img_rgb, scene_type, book_bbox)
+        if watch_corner_node is not None:
+            nodes.append(watch_corner_node)
+
+    # 5) 엣지 구축 + 위상 정렬 실행 계획 생성
+    edges, peeling_order, amodal_targets = _build_edges_and_plan(nodes)
+
+    graph = {
+        "version": "4.0",
+        "image_size": [int(w), int(h)],
+        "scene_type": scene_type,
+        "book_bbox": book_bbox,
+        "is_dark_book": is_dark_book,
+        "paper_lab": paper_lab,
+        "nodes": nodes,
+        "edges": edges,
+        "peeling_order": peeling_order,
+        "amodal_targets": amodal_targets,
+    }
+
+    logger.info(
+        "Scene Graph 구축 완료: scene_type=%s, book_bbox=%s, nodes=%d, amodal_targets=%d",
+        scene_type,
+        book_bbox,
+        len(nodes),
+        len(amodal_targets),
+    )
+    return graph
+
+
+def get_node(scene_graph: dict[str, Any], node_id: str) -> dict[str, Any] | None:
+    """scene_graph에서 특정 id의 노드를 반환한다."""
+    for n in scene_graph.get("nodes", []):
+        if n.get("id") == node_id:
+            return n
+    return None
+
+
+def get_nodes_by_kind(scene_graph: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """scene_graph에서 특정 kind의 노드 리스트를 반환한다."""
+    return [n for n in scene_graph.get("nodes", []) if n.get("kind") == kind]
+
+
+def get_occluders_for(scene_graph: dict[str, Any], target_id: str) -> list[str]:
+    """특정 target_id를 가리는(OCCLUDES) 모든 상위 occluder id 리스트를 반환한다."""
+    return [
+        str(e["src"])
+        for e in scene_graph.get("edges", [])
+        if e.get("type") == "OCCLUDES" and e.get("dst") == target_id
+    ]

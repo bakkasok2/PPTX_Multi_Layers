@@ -1,0 +1,1303 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PPTX Magic Layer Studio v5.1</title>
+  <style>
+    :root {
+      --bg-app: #0f1117;
+      --bg-panel: #171b24;
+      --bg-card: #1f2533;
+      --bg-hover: #272f40;
+      --border: #2c3548;
+      --text-main: #eef2ff;
+      --text-sub: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Malgun Gothic", "Pretendard", -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg-app);
+      color: var(--text-main);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    header {
+      height: 60px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.3px;
+    }
+    .brand-badge {
+      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+      color: #fff;
+      padding: 4px 8px;
+      border-radius: 7px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .file-pill {
+      font-size: 12px;
+      color: var(--text-sub);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 20px;
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button, select, input[type="text"], input[type="number"], textarea { font-family: inherit; }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-main);
+      padding: 7px 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-hover); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-success { background: var(--success); border-color: var(--success); color: #06281e; }
+    .btn-success:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+    select.scope-select {
+      background: var(--bg-card);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+    }
+
+    .progress-bar-wrap {
+      height: 30px;
+      background: #131720;
+      border-bottom: 1px solid var(--border);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-sub);
+      flex-shrink: 0;
+    }
+    .progress-track {
+      width: 220px;
+      height: 7px;
+      background: var(--bg-card);
+      border-radius: 99px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #6366f1, #10b981);
+      transition: width 0.25s ease;
+    }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 215px 1fr 355px;
+      min-height: 0;
+    }
+
+    .sidebar-left {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .panel-title {
+      padding: 12px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-sub);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .slide-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .slide-card {
+      background: var(--bg-card);
+      border: 2px solid transparent;
+      border-radius: 10px;
+      padding: 7px;
+      cursor: pointer;
+      transition: 0.15s ease;
+    }
+    .slide-card:hover { border-color: #475569; }
+    .slide-card.active { border-color: var(--accent); background: #232a3d; }
+    .slide-thumb {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      border-radius: 6px;
+      background: #0b0d12;
+      display: block;
+    }
+    .slide-card-meta {
+      margin-top: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--text-sub);
+    }
+    .badge {
+      padding: 2px 6px;
+      border-radius: 99px;
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-block;
+    }
+    .badge-done { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+    .badge-raw { background: rgba(148, 163, 184, 0.15); color: #94a3b8; }
+
+    /* 계층 및 서체 근거 배지 */
+    .tier-base { background: rgba(139, 92, 246, 0.22); color: #c4b5fd; }
+    .tier-diorama-base { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+    .tier-card { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
+    .tier-diorama-prop { background: rgba(236, 72, 153, 0.22); color: #f9a8d4; }
+    .tier-ui-card { background: rgba(14, 165, 233, 0.22); color: #7dd3fc; }
+    .tier-connector { background: rgba(234, 179, 8, 0.22); color: #fde047; }
+    .tier-icon { background: rgba(20, 184, 166, 0.22); color: #5eead4; }
+    .tier-prop { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+    .font-badge-title { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .font-badge-system { background: rgba(99, 102, 241, 0.22); color: #a5b4fc; }
+    .font-badge-noonnu { background: rgba(16, 185, 129, 0.22); color: #34d399; }
+
+    /* 중앙 스테이지 */
+    .stage-center {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: radial-gradient(circle at top, #171c28 0%, #0d1016 70%);
+    }
+    .stage-toolbar {
+      padding: 9px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(23, 27, 36, 0.92);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .preset-bar {
+      display: inline-flex;
+      background: #10141d;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .preset-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-sub);
+      padding: 5px 11px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: 0.15s ease;
+    }
+    .preset-btn:hover { color: var(--text-main); background: rgba(255,255,255,0.05); }
+    .preset-btn.active {
+      background: var(--accent);
+      color: #fff;
+      box-shadow: 0 2px 8px rgba(99, 102, 241, 0.35);
+    }
+    .toggle-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .toggle-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-sub);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-chip.on {
+      border-color: var(--accent);
+      background: rgba(99, 102, 241, 0.22);
+      color: #fff;
+    }
+    .stage-viewport {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      overflow: auto;
+      position: relative;
+    }
+    .drop-empty {
+      width: 540px;
+      max-width: 90%;
+      border: 2px dashed var(--border);
+      border-radius: 16px;
+      padding: 46px 28px;
+      text-align: center;
+      background: rgba(23, 27, 36, 0.65);
+      cursor: pointer;
+      transition: 0.2s ease;
+    }
+    .drop-empty:hover, .drop-empty.dragover {
+      border-color: var(--accent);
+      background: rgba(99, 102, 241, 0.1);
+    }
+    .drop-empty h2 { font-size: 18px; margin-bottom: 8px; }
+    .drop-empty p { font-size: 13px; color: var(--text-sub); line-height: 1.6; }
+
+    .canvas-frame {
+      position: relative;
+      width: min(100%, 960px);
+      aspect-ratio: 16 / 9;
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+      border: 1px solid var(--border);
+      background-image:
+        linear-gradient(45deg, #1b202c 25%, transparent 25%),
+        linear-gradient(-45deg, #1b202c 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #1b202c 75%),
+        linear-gradient(-45deg, transparent 75%, #1b202c 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+      background-color: #131722;
+      display: none;
+    }
+    .layer-bg, .layer-original {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: fill;
+      pointer-events: none;
+    }
+    .layer-obj {
+      position: absolute;
+      object-fit: fill;
+      transition: outline 0.12s ease;
+    }
+    .show-outlines .layer-obj { outline: 1.5px dashed rgba(16, 185, 129, 0.85); }
+    .layer-obj:hover { outline: 2px solid #34d399; cursor: pointer; }
+    .layer-text {
+      position: absolute;
+      white-space: pre-wrap;
+      word-break: keep-all;
+      line-height: 1.15;
+      overflow: visible;
+      cursor: pointer;
+      padding: 0;
+    }
+    .show-outlines .layer-text {
+      outline: 1.5px dashed rgba(99, 102, 241, 0.9);
+      background: rgba(99, 102, 241, 0.08);
+    }
+    .layer-text.selected {
+      outline: 2px solid #f59e0b !important;
+      background: rgba(245, 158, 11, 0.14);
+    }
+
+    /* 우측 패널 */
+    .sidebar-right {
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-btn {
+      padding: 12px;
+      background: transparent;
+      border: none;
+      color: var(--text-sub);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+    .tab-btn.active {
+      color: var(--text-main);
+      border-bottom-color: var(--accent);
+      background: rgba(99, 102, 241, 0.08);
+    }
+    .tab-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: none;
+    }
+    .tab-body.active { display: block; }
+
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 10px;
+      background: #10141d;
+      padding: 4px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+    }
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-sub);
+      padding: 7px 6px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .mode-btn.active { background: var(--accent); color: #fff; }
+    .mode-desc {
+      font-size: 11px;
+      color: #a5b4fc;
+      background: rgba(99, 102, 241, 0.1);
+      border: 1px solid rgba(99, 102, 241, 0.25);
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      line-height: 1.5;
+    }
+
+    .search-row { display: flex; gap: 6px; margin-bottom: 10px; }
+    .input {
+      width: 100%;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+    }
+    .font-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+      margin-bottom: 7px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .font-card.selected { border-color: var(--accent); background: #232a3d; }
+    .font-name { font-size: 13px; font-weight: 700; }
+    .font-sub { font-size: 11px; color: var(--text-sub); margin-top: 2px; }
+
+    .section-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-sub);
+      margin: 10px 0 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .inspector-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .obj-mini-thumb {
+      width: 36px;
+      height: 36px;
+      object-fit: contain;
+      background: #10131b;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .text-editor-box {
+      background: #131722;
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 12px;
+    }
+    .text-editor-box textarea {
+      width: 100%;
+      min-height: 60px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      resize: vertical;
+      margin-top: 6px;
+    }
+    .editor-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:12px;">
+      <div class="brand">
+        <span class="brand-badge">v5.1</span>
+        <span>PPTX Magic Layer Studio</span>
+      </div>
+      <div class="file-pill" id="filePill">업로드된 파일 없음</div>
+    </div>
+
+    <div class="header-actions">
+      <input type="file" id="fileInput" accept=".pptx" hidden />
+      <button class="btn" id="btnUpload">PPTX 업로드</button>
+      <select class="scope-select" id="scopeSelect" title="처리 범위">
+        <option value="all" selected>전체 슬라이드 분리</option>
+        <option value="current">현재 슬라이드만 분리</option>
+      </select>
+      <button class="btn btn-primary" id="btnProcess" disabled>매직레이어 분리 시작</button>
+      <button class="btn btn-success" id="btnDownload" disabled>PPTX 저장 &amp; 다운로드</button>
+    </div>
+  </header>
+
+  <div class="progress-bar-wrap">
+    <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+    <span id="statusText">PPTX 파일을 업로드하면 자동으로 슬라이드 이미지를 추출합니다.</span>
+  </div>
+
+  <main>
+    <!-- 좌측: 슬라이드 썸네일 -->
+    <aside class="sidebar-left">
+      <div class="panel-title">
+        <span>슬라이드 목록</span>
+        <span id="slideCountLabel">0장</span>
+      </div>
+      <div class="slide-list" id="slideList"></div>
+    </aside>
+
+    <!-- 중앙: 레이어 캔버스 -->
+    <section class="stage-center">
+      <div class="stage-toolbar">
+        <!-- 원클릭 단독 검수 프리셋 바 -->
+        <div class="preset-bar" id="presetBar">
+          <button class="preset-btn active" data-preset="all">전체 합성</button>
+          <button class="preset-btn" data-preset="bg_only">배경 단독</button>
+          <button class="preset-btn" data-preset="obj_only">개체 단독</button>
+          <button class="preset-btn" data-preset="txt_only">텍스트 단독</button>
+          <button class="preset-btn" data-preset="orig_only">원본 대조</button>
+        </div>
+
+        <div class="toggle-group">
+          <div class="toggle-chip on" id="chipBg">배경</div>
+          <div class="toggle-chip on" id="chipObj">개체</div>
+          <div class="toggle-chip on" id="chipTxt">텍스트</div>
+          <div class="toggle-chip on" id="chipOutlines">가이드선</div>
+        </div>
+      </div>
+
+      <div class="stage-viewport" id="stageViewport">
+        <div class="drop-empty" id="dropZone">
+          <h2>PPTX 파일을 드래그하거나 클릭해 업로드하세요</h2>
+          <p>
+            v2.0 Top-Down 역순 박리: 순수 배경(L0) · 계층형 비중복 개체(L1~L3) · 스마트 서체 텍스트(L4)<br />
+            제목=맑은 고딕 Bold · 고딕=맑은 고딕 · 명조/손글씨=눈누 무료 서체 자동 매칭 및 설치
+          </p>
+        </div>
+        <div class="canvas-frame show-outlines" id="canvasFrame"></div>
+      </div>
+    </section>
+
+    <!-- 우측: 서체 정책 & 레이어 인스펙터 -->
+    <aside class="sidebar-right">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="layers">레이어 &amp; 서체 검수</button>
+        <button class="tab-btn" data-tab="fonts">눈누 서체 설정</button>
+      </div>
+
+      <div class="tab-body active" id="tabLayers">
+        <div id="textEditorWrap"></div>
+        <div class="section-label">
+          <span>분리된 개체 (L1~L3 계층형 투명 PNG)</span>
+          <span id="objCountLabel">0개</span>
+        </div>
+        <div id="objectInspector"></div>
+
+        <div class="section-label">
+          <span>추출된 텍스트 (자동 서체 매칭 근거)</span>
+          <span id="txtCountLabel">0개</span>
+        </div>
+        <div id="textInspector"></div>
+      </div>
+
+      <div class="tab-body" id="tabFonts">
+        <div class="mode-switch">
+          <button class="mode-btn active" id="btnModeAuto">스마트 자동 매칭 (권장)</button>
+          <button class="mode-btn" id="btnModeOverride">특정 서체로 전체 통일</button>
+        </div>
+        <div class="mode-desc" id="fontModeDesc">
+          <b>스마트 자동 매칭 활성:</b> 제목은 <b>맑은 고딕 Bold</b>, 고딕 계열은 <b>맑은 고딕</b>, 명조·손글씨·장식체는 <b>눈누 유사서체</b>를 자동 설치·적용합니다.
+        </div>
+
+        <div class="search-row">
+          <input type="text" class="input" id="fontSearch" placeholder="눈누 서체 검색 (예: 마루부리, 프리텐다드, 지마켓)" />
+          <button class="btn btn-sm" id="btnSearchFont">검색</button>
+        </div>
+        <div id="fontList">로딩 중...</div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const TIER_RANK = {
+      base_surface: 1,
+      diorama_base: 1,
+      diorama_prop: 2,
+      content_card: 2,
+      ui_tile_3d: 3,
+      connector_arrow: 3,
+      diagram_icon: 3,
+      book_prop: 3,
+      ui_glass_bar: 4,
+      ui_ribbon: 4,
+      ui_speech_bubble: 4,
+      foreground_prop: 4,
+    };
+    const TIER_LABEL = {
+      base_surface: ["베이스", "tier-base"],
+      diorama_base: ["디오라마 베이스", "tier-diorama-base"],
+      diorama_prop: ["3D 오브젝트", "tier-diorama-prop"],
+      content_card: ["카드·배너", "tier-card"],
+      ui_tile_3d: ["3D 타일", "tier-ui-card"],
+      connector_arrow: ["연결자", "tier-connector"],
+      diagram_icon: ["도식·아이콘", "tier-icon"],
+      book_prop: ["북 소품", "tier-icon"],
+      ui_glass_bar: ["유리바", "tier-ui-card"],
+      ui_ribbon: ["종이 리본", "tier-ui-card"],
+      ui_speech_bubble: ["말풍선", "tier-ui-card"],
+      foreground_prop: ["전경 소품", "tier-prop"],
+    };
+
+    const state = {
+      jobId: null,
+      jobMeta: null,
+      currentSlide: 1,
+      layersCache: {},
+      overrides: {},
+      fontMode: "auto",           // "auto" | "override"
+      selectedFontId: "pretendard",
+      selectedFontFamily: null,
+      installedFonts: [],         // [{font_id, display_name, family_name}]
+      activePreset: "all",        // "all" | "bg_only" | "obj_only" | "txt_only" | "orig_only"
+      showOriginal: false,
+      showOutlines: true,
+      selectedTextId: null,
+      pollTimer: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function setStatus(pct, msg) {
+      $("progressFill").style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      $("statusText").textContent = msg;
+    }
+
+    function getSlideOverride(slideIdx) {
+      if (!state.overrides[slideIdx]) {
+        state.overrides[slideIdx] = {
+          include_background: true,
+          include_objects: true,
+          include_texts: true,
+          hidden_object_ids: [],
+          text_edits: {},
+        };
+      }
+      return state.overrides[slideIdx];
+    }
+
+    function getTierInfo(obj) {
+      const t = (obj.layer_tier || "").toLowerCase();
+      if (TIER_LABEL[t]) return { key: t, rank: TIER_RANK[t], label: TIER_LABEL[t][0], cls: TIER_LABEL[t][1] };
+      const z = Number(obj.z_index || 50);
+      if (obj.layer_level === 1 || z < 30) return { key: "base_surface", rank: 1, label: "베이스", cls: "tier-base" };
+      if (obj.layer_level === 3 || z >= 70) return { key: "foreground_prop", rank: 4, label: "전경 소품", cls: "tier-prop" };
+      return { key: "content_card", rank: 2, label: "카드·배너", cls: "tier-card" };
+    }
+
+    function getFontBadgeInfo(txt) {
+      if (txt.is_title || txt.role === "title") {
+        return { text: txt.font_reason || `${txt.font_name || "Malgun Gothic"} Bold [제목]`, cls: "font-badge-title" };
+      }
+      if (txt.font_source === "noonnu") {
+        return { text: txt.font_reason || `${txt.font_name} [눈누 매칭]`, cls: "font-badge-noonnu" };
+      }
+      return { text: txt.font_reason || `${txt.font_name || "Malgun Gothic"} [고딕 유사]`, cls: "font-badge-system" };
+    }
+
+    function updateFontModeUI() {
+      $("btnModeAuto").classList.toggle("active", state.fontMode === "auto");
+      $("btnModeOverride").classList.toggle("active", state.fontMode === "override");
+      if (state.fontMode === "auto") {
+        $("fontModeDesc").innerHTML =
+          `<b>스마트 자동 매칭 활성:</b> 제목은 <b>맑은 고딕 Bold</b>, 고딕 계열은 <b>맑은 고딕</b>, 명조·손글씨·장식체는 <b>눈누 유사서체</b>를 자동 설치·적용합니다.`;
+      } else {
+        $("fontModeDesc").innerHTML =
+          `<b>전체 통일 모드 활성:</b> 모든 텍스트에 <b>${state.selectedFontFamily || state.selectedFontId}</b> 서체를 일괄 적용합니다. 아래에서 원하는 서체를 선택하세요.`;
+      }
+    }
+
+    // 프리셋 뷰 전환
+    function applyViewPreset(preset) {
+      state.activePreset = preset;
+      const ov = getSlideOverride(state.currentSlide);
+      if (preset === "all") {
+        state.showOriginal = false;
+        ov.include_background = true;
+        ov.include_objects = true;
+        ov.include_texts = true;
+      } else if (preset === "bg_only") {
+        state.showOriginal = false;
+        ov.include_background = true;
+        ov.include_objects = false;
+        ov.include_texts = false;
+      } else if (preset === "obj_only") {
+        state.showOriginal = false;
+        ov.include_background = false;
+        ov.include_objects = true;
+        ov.include_texts = false;
+      } else if (preset === "txt_only") {
+        state.showOriginal = false;
+        ov.include_background = false;
+        ov.include_objects = false;
+        ov.include_texts = true;
+      } else if (preset === "orig_only") {
+        state.showOriginal = true;
+      }
+      syncPresetButtons();
+      renderCurrentStage();
+    }
+
+    function syncPresetButtons() {
+      const ov = getSlideOverride(state.currentSlide);
+      let detected = "custom";
+      if (state.showOriginal) detected = "orig_only";
+      else if (ov.include_background && ov.include_objects && ov.include_texts) detected = "all";
+      else if (ov.include_background && !ov.include_objects && !ov.include_texts) detected = "bg_only";
+      else if (!ov.include_background && ov.include_objects && !ov.include_texts) detected = "obj_only";
+      else if (!ov.include_background && !ov.include_objects && ov.include_texts) detected = "txt_only";
+      state.activePreset = detected;
+
+      document.querySelectorAll(".preset-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.preset === detected);
+      });
+    }
+
+    // 탭 전환
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-body").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        $(btn.dataset.tab === "fonts" ? "tabFonts" : "tabLayers").classList.add("active");
+      });
+    });
+
+    // 눈누 폰트 목록 로드
+    async function loadFonts(query = "") {
+      const box = $("fontList");
+      box.innerHTML = `<div style="font-size:12px;color:#94a3b8;">눈누 서체 목록을 불러오는 중...</div>`;
+      try {
+        const res = await fetch(`/api/fonts?query=${encodeURIComponent(query)}&limit=35`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "조회 실패");
+        const fonts = data.fonts || [];
+        if (!query) {
+          state.installedFonts = fonts.filter((f) => f.installed && f.family_name);
+        }
+        box.innerHTML = "";
+        fonts.forEach((f) => {
+          const isSel = state.fontMode === "override" && f.font_id === state.selectedFontId;
+          const card = document.createElement("div");
+          card.className = "font-card" + (isSel ? " selected" : "");
+          card.innerHTML = `
+            <div>
+              <div class="font-name">${f.display_name}</div>
+              <div class="font-sub">${f.family_name || f.font_id} · ${f.installed ? "Windows 설치됨" : "미설치"}</div>
+            </div>
+            <button class="btn btn-sm ${f.installed ? "" : "btn-primary"}">${f.installed ? "통일 적용" : "설치·적용"}</button>
+          `;
+          card.querySelector("button").addEventListener("click", () => installAndSelectFont(f));
+          box.appendChild(card);
+        });
+      } catch (err) {
+        box.innerHTML = `<div style="font-size:12px;color:#f87171;">폰트 로드 실패: ${err.message}</div>`;
+      }
+    }
+
+    async function installAndSelectFont(fontItem) {
+      setStatus(20, `'${fontItem.display_name}' 서체 다운로드 및 Windows 설치 중...`);
+      try {
+        const res = await fetch("/api/fonts/install", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ font_id: fontItem.font_id }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "설치 실패");
+        state.fontMode = "override";
+        state.selectedFontId = data.font.font_id;
+        state.selectedFontFamily = data.font.family_name;
+        updateFontModeUI();
+        setStatus(100, `서체 '${data.font.family_name}' Windows 설치 및 전체 통일 선택 완료!`);
+        await loadFonts($("fontSearch").value.trim());
+        renderCurrentStage();
+      } catch (err) {
+        setStatus(0, `서체 설치 오류: ${err.message}`);
+        alert(`서체 설치 실패: ${err.message}`);
+      }
+    }
+
+    // 파일 업로드
+    async function uploadFile(file) {
+      if (!file || !file.name.toLowerCase().endsWith(".pptx")) {
+        alert(".pptx 파일만 업로드할 수 있습니다.");
+        return;
+      }
+      setStatus(15, `'${file.name}' 업로드 및 슬라이드 고해상도 이미지 추출 중...`);
+      const formData = new FormData();
+      formData.append("file", file);
+      try {
+        const res = await fetch("/api/upload", { method: "POST", body: formData });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "업로드 실패");
+        state.jobId = data.job_id;
+        state.jobMeta = data;
+        state.layersCache = {};
+        state.overrides = {};
+        state.currentSlide = data.slides[0]?.slide_index || 1;
+        state.selectedTextId = null;
+
+        $("filePill").textContent = `${data.original_filename} (${data.total_slides}장)`;
+        $("btnProcess").disabled = false;
+        $("btnDownload").disabled = true;
+        $("dropZone").style.display = "none";
+        $("canvasFrame").style.display = "block";
+
+        renderSlideList();
+        renderCurrentStage();
+        setStatus(100, `슬라이드 ${data.total_slides}장 추출 완료! '매직레이어 분리 시작'을 누르세요.`);
+      } catch (err) {
+        setStatus(0, `업로드 오류: ${err.message}`);
+        alert(err.message);
+      }
+    }
+
+    function renderSlideList() {
+      const list = $("slideList");
+      list.innerHTML = "";
+      const slides = state.jobMeta?.slides || [];
+      const processed = new Set(state.jobMeta?.processed_slides || []);
+      $("slideCountLabel").textContent = `${slides.length}장`;
+
+      slides.forEach((s) => {
+        const card = document.createElement("div");
+        card.className = "slide-card" + (s.slide_index === state.currentSlide ? " active" : "");
+        const isDone = processed.has(s.slide_index);
+        card.innerHTML = `
+          <img class="slide-thumb" src="${s.image_url}" alt="Slide ${s.slide_index}" />
+          <div class="slide-card-meta">
+            <span>슬라이드 ${s.slide_index}</span>
+            <span class="badge ${isDone ? "badge-done" : "badge-raw"}">${isDone ? "분리완료" : "원본"}</span>
+          </div>
+        `;
+        card.addEventListener("click", async () => {
+          state.currentSlide = s.slide_index;
+          state.selectedTextId = null;
+          renderSlideList();
+          if (processed.has(s.slide_index) && !state.layersCache[s.slide_index]) {
+            await fetchSlideLayers(s.slide_index);
+          }
+          syncPresetButtons();
+          renderCurrentStage();
+        });
+        list.appendChild(card);
+      });
+    }
+
+    async function fetchSlideLayers(slideIdx) {
+      if (!state.jobId) return null;
+      const res = await fetch(`/api/jobs/${state.jobId}/slides/${slideIdx}/layers`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      state.layersCache[slideIdx] = data;
+      return data;
+    }
+
+    async function startProcessing() {
+      if (!state.jobId) return;
+      const scope = $("scopeSelect").value;
+      const slideIndices = scope === "current" ? [state.currentSlide] : null;
+      $("btnProcess").disabled = true;
+      setStatus(5, "v5.1 Semantic Scene Graph 매직레이어 분리 작업을 시작합니다...");
+
+      try {
+        const res = await fetch(`/api/jobs/${state.jobId}/process`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            font_mode: state.fontMode,
+            font_id: state.fontMode === "override" ? state.selectedFontId : null,
+            slide_indices: slideIndices,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "작업 시작 실패");
+        pollJobStatus();
+      } catch (err) {
+        $("btnProcess").disabled = false;
+        setStatus(0, `오류: ${err.message}`);
+        alert(err.message);
+      }
+    }
+
+    function pollJobStatus() {
+      if (state.pollTimer) clearInterval(state.pollTimer);
+      state.pollTimer = setInterval(async () => {
+        if (!state.jobId) return;
+        try {
+          const res = await fetch(`/api/jobs/${state.jobId}/status`);
+          const st = await res.json();
+          setStatus(st.progress || 0, st.message || "");
+          if (state.jobMeta) state.jobMeta.processed_slides = st.processed_slides || [];
+          renderSlideList();
+
+          if (st.status === "completed") {
+            clearInterval(state.pollTimer);
+            $("btnProcess").disabled = false;
+            $("btnDownload").disabled = !st.has_output;
+            if ((st.processed_slides || []).includes(state.currentSlide)) {
+              await fetchSlideLayers(state.currentSlide);
+              renderCurrentStage();
+            }
+            loadFonts();
+          } else if (st.status === "error") {
+            clearInterval(state.pollTimer);
+            $("btnProcess").disabled = false;
+            alert(`매직레이어 분리 중 오류: ${st.error || st.message}`);
+          }
+        } catch (err) {
+          console.error(err);
+        }
+      }, 1000);
+    }
+
+    // 캔버스 및 인스펙터 렌더링
+    function renderCurrentStage() {
+      const frame = $("canvasFrame");
+      if (!state.jobMeta) return;
+
+      const sMeta = state.jobMeta.slides.find((s) => s.slide_index === state.currentSlide);
+      if (!sMeta) return;
+
+      frame.style.aspectRatio = `${sMeta.width} / ${sMeta.height}`;
+      frame.classList.toggle("show-outlines", state.showOutlines);
+      frame.innerHTML = "";
+
+      const layerData = state.layersCache[state.currentSlide];
+      const ov = getSlideOverride(state.currentSlide);
+
+      $("chipBg").classList.toggle("on", ov.include_background && !state.showOriginal);
+      $("chipObj").classList.toggle("on", ov.include_objects && !state.showOriginal);
+      $("chipTxt").classList.toggle("on", ov.include_texts && !state.showOriginal);
+      $("chipOutlines").classList.toggle("on", state.showOutlines);
+
+      if (!layerData || state.showOriginal) {
+        const img = document.createElement("img");
+        img.className = "layer-original";
+        img.src = sMeta.image_url;
+        frame.appendChild(img);
+        renderInspectors(layerData);
+        return;
+      }
+
+      const imgW = layerData.image_width || sMeta.width;
+      const imgH = layerData.image_height || sMeta.height;
+      const hiddenObjs = new Set(ov.hidden_object_ids || []);
+
+      // 1. 순수 배경 레이어 (L0)
+      if (ov.include_background && layerData.background_url) {
+        const bg = document.createElement("img");
+        bg.className = "layer-bg";
+        bg.src = layerData.background_url;
+        bg.style.zIndex = 1;
+        frame.appendChild(bg);
+      }
+
+      // 2. 계층형 개체 레이어 (L1 -> L2 -> L3)
+      if (ov.include_objects) {
+        const objs = [...(layerData.objects || [])].sort((a, b) => {
+          const ta = getTierInfo(a).rank;
+          const tb = getTierInfo(b).rank;
+          if (ta !== tb) return ta - tb;
+          return (a.z_index || 10) - (b.z_index || 10);
+        });
+        objs.forEach((obj, idx) => {
+          if (hiddenObjs.has(obj.id) || !obj.image_url) return;
+          const [x, y, w, h] = obj.bbox;
+          const tier = getTierInfo(obj);
+          const el = document.createElement("img");
+          el.className = "layer-obj";
+          el.src = obj.image_url;
+          el.title = `[${tier.label}] ${obj.label || obj.id} (z:${obj.z_index})`;
+          el.style.left = `${(x / imgW) * 100}%`;
+          el.style.top = `${(y / imgH) * 100}%`;
+          el.style.width = `${(w / imgW) * 100}%`;
+          el.style.height = `${(h / imgH) * 100}%`;
+          el.style.zIndex = 10 + tier.rank * 100 + idx;
+          frame.appendChild(el);
+        });
+      }
+
+      // 3. 텍스트 레이어 (L4)
+      if (ov.include_texts) {
+        const frameWidthPx = frame.clientWidth || 880;
+        const slideWidthIn = state.jobMeta.slide_width_in || 17.78;
+        const pxPerPt = frameWidthPx / (slideWidthIn * 72.0);
+
+        (layerData.texts || []).forEach((txt) => {
+          const edit = ov.text_edits[txt.id] || {};
+          if (edit.visible === false) return;
+          const [x, y, w, h] = txt.bbox;
+          const textVal = edit.text !== undefined ? edit.text : txt.text;
+          const ptVal = edit.font_size_pt !== undefined ? edit.font_size_pt : txt.font_size_pt;
+          const boldVal = edit.bold !== undefined ? edit.bold : Boolean(txt.bold);
+          const fontVal = edit.font_name
+            || (state.fontMode === "override" && state.selectedFontFamily ? state.selectedFontFamily : null)
+            || txt.font_name
+            || "Malgun Gothic";
+
+          const el = document.createElement("div");
+          el.className = "layer-text" + (state.selectedTextId === txt.id ? " selected" : "");
+          el.textContent = textVal;
+          el.title = `${fontVal}${boldVal ? " Bold" : ""} (${ptVal}pt) — ${txt.font_reason || ""}`;
+          el.style.left = `${(x / imgW) * 100}%`;
+          el.style.top = `${(y / imgH) * 100}%`;
+          el.style.width = `${((w * 1.07) / imgW) * 100}%`;
+          el.style.minHeight = `${(h / imgH) * 100}%`;
+          el.style.fontSize = `${Math.max(8, ptVal * pxPerPt)}px`;
+          el.style.fontWeight = boldVal ? "700" : "400";
+          el.style.color = txt.color_hex || "#1a1a1a";
+          el.style.textAlign = txt.align || "left";
+          el.style.lineHeight = String(txt.line_spacing || 1.15);
+          el.style.fontFamily = `"${fontVal}", "Malgun Gothic", sans-serif`;
+          if (txt.rotation_deg && Math.abs(Number(txt.rotation_deg)) >= 1.5) {
+            el.style.transform = `rotate(${Number(txt.rotation_deg)}deg)`;
+            el.style.transformOrigin = "center center";
+          }
+          el.style.zIndex = 1000 + (txt.z_index || 100);
+          el.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            state.selectedTextId = txt.id;
+            document.querySelector('[data-tab="layers"]').click();
+            renderCurrentStage();
+          });
+          frame.appendChild(el);
+        });
+      }
+
+      renderInspectors(layerData);
+    }
+
+    function renderInspectors(layerData) {
+      const objBox = $("objectInspector");
+      const txtBox = $("textInspector");
+      const editorWrap = $("textEditorWrap");
+      objBox.innerHTML = "";
+      txtBox.innerHTML = "";
+      editorWrap.innerHTML = "";
+
+      if (!layerData) {
+        $("objCountLabel").textContent = "0개";
+        $("txtCountLabel").textContent = "0개";
+        objBox.innerHTML = `<div style="font-size:12px;color:#94a3b8;">아직 분리되지 않은 슬라이드입니다.</div>`;
+        return;
+      }
+
+      const ov = getSlideOverride(state.currentSlide);
+      const hiddenObjs = new Set(ov.hidden_object_ids || []);
+
+      // 계층형 개체 목록
+      const objs = [...(layerData.objects || [])].sort((a, b) => {
+        const ta = getTierInfo(a).rank;
+        const tb = getTierInfo(b).rank;
+        return ta !== tb ? ta - tb : (a.z_index || 10) - (b.z_index || 10);
+      });
+      $("objCountLabel").textContent = `${objs.length}개`;
+      objs.forEach((obj) => {
+        const isVis = !hiddenObjs.has(obj.id);
+        const tier = getTierInfo(obj);
+        const row = document.createElement("div");
+        row.className = "inspector-item";
+        row.innerHTML = `
+          <img class="obj-mini-thumb" src="${obj.image_url}" alt="${obj.id}" />
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;align-items:center;gap:5px;">
+              <span class="badge ${tier.cls}">${tier.label}</span>
+              <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${obj.label || obj.id}</span>
+            </div>
+            <div style="font-size:11px;color:#94a3b8;margin-top:2px;">z:${obj.z_index} · ${obj.bbox[2]}×${obj.bbox[3]}px</div>
+          </div>
+          <button class="btn btn-sm">${isVis ? "표시" : "숨김"}</button>
+        `;
+        row.querySelector("button").addEventListener("click", () => {
+          if (hiddenObjs.has(obj.id)) hiddenObjs.delete(obj.id);
+          else hiddenObjs.add(obj.id);
+          ov.hidden_object_ids = Array.from(hiddenObjs);
+          renderCurrentStage();
+        });
+        objBox.appendChild(row);
+      });
+
+      // 텍스트 목록 & 선택된 텍스트 개별 서체/Bold/크기 편집기
+      const texts = layerData.texts || [];
+      $("txtCountLabel").textContent = `${texts.length}개`;
+      const fontOptions = [
+        { label: "자동 매칭 유지", value: "" },
+        { label: "맑은 고딕 (Malgun Gothic)", value: "Malgun Gothic" },
+        ...state.installedFonts.map((f) => ({ label: `${f.display_name} (${f.family_name})`, value: f.family_name })),
+      ];
+
+      texts.forEach((txt) => {
+        const edit = ov.text_edits[txt.id] || {};
+        const curText = edit.text !== undefined ? edit.text : txt.text;
+        const curPt = edit.font_size_pt !== undefined ? edit.font_size_pt : txt.font_size_pt;
+        const curBold = edit.bold !== undefined ? edit.bold : Boolean(txt.bold);
+        const curFontEdit = edit.font_name || "";
+        const badge = getFontBadgeInfo(txt);
+
+        if (state.selectedTextId === txt.id) {
+          const optHtml = fontOptions
+            .map((o) => `<option value="${o.value}" ${o.value === curFontEdit ? "selected" : ""}>${o.label}</option>`)
+            .join("");
+          editorWrap.innerHTML = `
+            <div class="text-editor-box">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="font-size:12px;font-weight:700;color:#c7d2fe;">텍스트 편집 (${txt.id})</span>
+                <span class="badge ${badge.cls}">${badge.text}</span>
+              </div>
+              <textarea id="editTextVal">${curText}</textarea>
+              <div class="editor-row">
+                <label>서체:</label>
+                <select class="input" id="editFontVal" style="flex:1;">${optHtml}</select>
+              </div>
+              <div class="editor-row">
+                <label>크기(pt):</label>
+                <input type="number" step="0.5" min="4" max="140" class="input" id="editPtVal" value="${curPt}" style="width:76px;" />
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input type="checkbox" id="editBoldVal" ${curBold ? "checked" : ""} /> Bold
+                </label>
+                <button class="btn btn-sm btn-primary" id="btnApplyTextEdit" style="margin-left:auto;">적용</button>
+              </div>
+            </div>
+          `;
+          $("btnApplyTextEdit").addEventListener("click", () => {
+            const chosenFont = $("editFontVal").value;
+            ov.text_edits[txt.id] = {
+              ...(ov.text_edits[txt.id] || {}),
+              text: $("editTextVal").value,
+              font_size_pt: parseFloat($("editPtVal").value) || curPt,
+              bold: $("editBoldVal").checked,
+              font_name: chosenFont || undefined,
+            };
+            renderCurrentStage();
+          });
+        }
+
+        const row = document.createElement("div");
+        row.className = "inspector-item";
+        row.style.cursor = "pointer";
+        row.innerHTML = `
+          <div style="flex:1;min-width:0;">
+            <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${curText.replace(/\n/g, " ")}</div>
+            <div style="margin-top:3px;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <span class="badge ${badge.cls}">${curFontEdit || badge.text}</span>
+              <span style="font-size:10px;color:#94a3b8;">${curPt}pt · ${curBold ? "Bold" : "Regular"}</span>
+            </div>
+          </div>
+          <button class="btn btn-sm">${edit.visible === false ? "숨김" : "표시"}</button>
+        `;
+        row.addEventListener("click", (ev) => {
+          if (ev.target.tagName === "BUTTON") return;
+          state.selectedTextId = txt.id;
+          renderCurrentStage();
+        });
+        row.querySelector("button").addEventListener("click", () => {
+          const prev = ov.text_edits[txt.id]?.visible !== false;
+          ov.text_edits[txt.id] = { ...(ov.text_edits[txt.id] || {}), visible: !prev };
+          renderCurrentStage();
+        });
+        txtBox.appendChild(row);
+      });
+    }
+
+    async function exportAndDownload() {
+      if (!state.jobId) return;
+      setStatus(60, "편집 내용과 서체 설정을 반영해 계층형 PPTX를 조립하는 중...");
+      try {
+        const res = await fetch(`/api/jobs/${state.jobId}/export`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            font_mode: state.fontMode,
+            font_id: state.fontMode === "override" ? state.selectedFontId : null,
+            font_family_name: state.fontMode === "override" ? state.selectedFontFamily : null,
+            slide_overrides: state.overrides,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "PPTX 생성 실패");
+        setStatus(100, `PPTX 조립 완료! (${data.slide_count}장, 서체: ${data.font_family}) 다운로드를 시작합니다.`);
+        window.location.href = data.download_url;
+      } catch (err) {
+        setStatus(0, `내보내기 오류: ${err.message}`);
+        alert(err.message);
+      }
+    }
+
+    // 이벤트 바인딩
+    $("btnUpload").addEventListener("click", () => $("fileInput").click());
+    $("dropZone").addEventListener("click", () => $("fileInput").click());
+    $("fileInput").addEventListener("change", (e) => uploadFile(e.target.files[0]));
+    $("btnProcess").addEventListener("click", startProcessing);
+    $("btnDownload").addEventListener("click", exportAndDownload);
+    $("btnSearchFont").addEventListener("click", () => loadFonts($("fontSearch").value.trim()));
+    $("fontSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") loadFonts($("fontSearch").value.trim()); });
+
+    $("btnModeAuto").addEventListener("click", () => {
+      state.fontMode = "auto";
+      updateFontModeUI();
+      renderCurrentStage();
+    });
+    $("btnModeOverride").addEventListener("click", () => {
+      state.fontMode = "override";
+      updateFontModeUI();
+      renderCurrentStage();
+    });
+
+    document.querySelectorAll(".preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyViewPreset(btn.dataset.preset));
+    });
+
+    $("dropZone").addEventListener("dragover", (e) => { e.preventDefault(); $("dropZone").classList.add("dragover"); });
+    $("dropZone").addEventListener("dragleave", () => $("dropZone").classList.remove("dragover"));
+    $("dropZone").addEventListener("drop", (e) => {
+      e.preventDefault();
+      $("dropZone").classList.remove("dragover");
+      if (e.dataTransfer.files.length) uploadFile(e.dataTransfer.files[0]);
+    });
+
+    $("chipBg").addEventListener("click", () => {
+      state.showOriginal = false;
+      const ov = getSlideOverride(state.currentSlide);
+      ov.include_background = !ov.include_background;
+      syncPresetButtons();
+      renderCurrentStage();
+    });
+    $("chipObj").addEventListener("click", () => {
+      state.showOriginal = false;
+      const ov = getSlideOverride(state.currentSlide);
+      ov.include_objects = !ov.include_objects;
+      syncPresetButtons();
+      renderCurrentStage();
+    });
+    $("chipTxt").addEventListener("click", () => {
+      state.showOriginal = false;
+      const ov = getSlideOverride(state.currentSlide);
+      ov.include_texts = !ov.include_texts;
+      syncPresetButtons();
+      renderCurrentStage();
+    });
+    $("chipOutlines").addEventListener("click", () => {
+      state.showOutlines = !state.showOutlines;
+      renderCurrentStage();
+    });
+
+    window.addEventListener("resize", () => renderCurrentStage());
+    updateFontModeUI();
+    loadFonts();
+  </script>
+</body>
+</html>

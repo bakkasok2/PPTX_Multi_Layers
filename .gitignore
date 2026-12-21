@@ -1,0 +1,30 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Large AI model weights (auto-downloaded on first run)
+models/*.pt
+models/*.onnx
+models/*.pth
+models/*.tmp
+
+# Runtime workspaces & temporary outputs
+workspace/
+*.pptx
+!tests/**/*.pptx
+
+# Downloaded font binaries (auto-downloaded from noonnu.cc)
+fonts/*.ttf
+fonts/*.otf
+fonts/*.woff
+fonts/*.woff2
+fonts/catalog.json
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,1520 @@
+"""한글 고정밀 OCR(RapidOCR 한국어 ONNX + use_cls=False + 2-Pass), 스마트 서체 자동 매칭, 과잉 병합 차단 및 2-Tier 텍스트 마스크 생성 모듈."""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import requests
+from rapidocr_onnxruntime import RapidOCR
+
+from src.font_calibrator import calibrate_font_size_pt, extract_ink_mask_and_attributes
+from src.font_classifier import classify_text_style
+from src.font_manager import ensure_font_installed, get_system_malgun_font
+from src.korean_postcorrect import (
+    apply_korean_ocr_rules,
+    postcorrect_slide_textboxes,
+    recover_hanja_in_parentheses,
+)
+from src.utils import MODELS_DIR, imread_unicode, imwrite_unicode
+from src.win_ocr import recognize_crops_batch_winrt
+
+logger = logging.getLogger(__name__)
+
+KOREAN_REC_URL = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/korean/rec.onnx"
+KOREAN_DICT_URL = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/korean/dict.txt"
+KOREAN_REC_PATH = MODELS_DIR / "korean_rec.onnx"
+KOREAN_DICT_PATH = MODELS_DIR / "korean_dict.txt"
+
+_OCR_ENGINE: RapidOCR | None = None
+
+
+def _ensure_korean_ocr_models() -> tuple[Path | None, Path | None]:
+    """한국어 전용 PaddleOCR ONNX 인식 모델 및 사전을 models/ 폴더에 캐시."""
+    for url, dst in ((KOREAN_REC_URL, KOREAN_REC_PATH), (KOREAN_DICT_URL, KOREAN_DICT_PATH)):
+        if dst.exists() and dst.stat().st_size > 1024:
+            continue
+        try:
+            logger.info("한국어 OCR 모델 다운로드 중: %s -> %s", url, dst.name)
+            resp = requests.get(url, timeout=60, stream=True)
+            resp.raise_for_status()
+            tmp = dst.with_suffix(dst.suffix + ".tmp")
+            with open(tmp, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+            tmp.replace(dst)
+        except Exception as e:
+            logger.warning("한국어 OCR 모델 다운로드 실패 (%s): %s", url, e)
+            return None, None
+    return KOREAN_REC_PATH, KOREAN_DICT_PATH
+
+
+def get_ocr_engine() -> RapidOCR:
+    """한국어 모델이 적용된 RapidOCR 싱글톤 엔진 반환 (실패 시 기본 엔진 폴백)."""
+    global _OCR_ENGINE
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+
+    rec_path, dict_path = _ensure_korean_ocr_models()
+    if rec_path and dict_path and rec_path.exists() and dict_path.exists():
+        try:
+            _OCR_ENGINE = RapidOCR(
+                rec_model_path=str(rec_path),
+                rec_keys_path=str(dict_path),
+                use_cls=False,
+                det_box_thresh=0.35,
+                det_thresh=0.20,
+                det_unclip_ratio=1.65,
+            )
+            logger.info("RapidOCR 한국어 ONNX 모델 로드 완료 (use_cls=False).")
+            return _OCR_ENGINE
+        except Exception as e:
+            logger.warning("한국어 RapidOCR 초기화 실패, 기본 엔진 폴백: %s", e)
+
+    _OCR_ENGINE = RapidOCR(use_cls=False)
+    return _OCR_ENGINE
+
+
+def _hex_to_rgb(hex_str: str) -> np.ndarray:
+    s = hex_str.lstrip("#")
+    if len(s) != 6:
+        return np.array([34, 34, 34], dtype=np.float32)
+    return np.array([int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)], dtype=np.float32)
+
+
+def _color_distance(hex1: str, hex2: str) -> float:
+    return float(np.linalg.norm(_hex_to_rgb(hex1) - _hex_to_rgb(hex2)))
+
+
+def _has_korean(text: str) -> bool:
+    return any("\uac00" <= ch <= "\ud7a3" for ch in text)
+
+
+_KOREAN_PARTICLES_AFTER_QUOTE = (
+    "의", "를", "을", "은", "는", "이", "가", "에", "에서", "와", "과", "로", "으로", "도", "만", "까지", "부터"
+)
+
+
+def _postprocess_korean_spacing(text: str) -> str:
+    """OCR 결과에서 구두점/따옴표 쌍/구분자 뒤 띄어쓰기를 정밀 복원 (숫자 소수점/천단위/조사 예외 보호)."""
+    if not text:
+        return text
+    s = text.strip()
+
+    # 1. 구분자 '|' 앞뒤 공백 1칸
+    s = re.sub(r"\s*\|\s*", " | ", s)
+    # 2. '%' 뒤 한글/영문 (예: 60.2%소멸 -> 60.2% 소멸)
+    s = re.sub(r"%(?=[가-힣A-Za-z])", "% ", s)
+    # 3. 쉼표/콜론 뒤 공백 (숫자,숫자 천단위 예: 2,500 보호, 한글 뒤 쉼표+숫자 예: '인구,2,500' -> '인구, 2,500')
+    s = re.sub(r",(?=[가-힣A-Za-z])", ", ", s)
+    s = re.sub(r"(?<=[가-힣A-Za-z]),(?=[0-9])", ", ", s)
+    s = re.sub(r":(?=[가-힣A-Za-z0-9])", ": ", s)
+    # 4. 마침표 뒤 한글·영문 (숫자.숫자 소수점 0.490 보호)
+    s = re.sub(r"\.(?=[가-힣A-Za-z])", ". ", s)
+
+    # 5. 닫는 괄호 뒤 한글·영문 (한국어 조사 제외)
+    def _paren_space(m: re.Match) -> str:
+        tail = s[m.end():]
+        for p in _KOREAN_PARTICLES_AFTER_QUOTE:
+            if tail.startswith(p):
+                return ")"
+        return ") "
+    s = re.sub(r"\)(?=[가-힣A-Za-z])", _paren_space, s)
+
+    # 6. 유니코드 여는/닫는 따옴표 방향 보정
+    s = re.sub(r"([‘“])\s+", r"\1", s)
+    s = re.sub(r"(?<=[가-힣A-Za-z0-9])([‘“])", r" \1", s)
+    s = re.sub(r"\s+([’”])", r"\1", s)
+
+    def _close_uquote(m: re.Match) -> str:
+        q = m.group(1)
+        tail = s[m.end():]
+        for p in _KOREAN_PARTICLES_AFTER_QUOTE:
+            if tail.startswith(p):
+                return q
+        return q + " "
+    s = re.sub(r"([’”])(?=[가-힣A-Za-z])", _close_uquote, s)
+
+    # 7. ASCII 작은따옴표(') 쌍(Pair) 기반 열기/닫기 정확 구분 (역공백 버그 원천 차단)
+    for qch in ("'", '"'):
+        if qch not in s:
+            continue
+        positions = [i for i, ch in enumerate(s) if ch == qch]
+        if len(positions) >= 2 and len(positions) % 2 == 0:
+            out_parts: list[str] = []
+            prev = 0
+            for pair_idx, pos in enumerate(positions):
+                chunk = s[prev:pos]
+                is_open = (pair_idx % 2 == 0)
+                if is_open:
+                    # 여는 따옴표: 앞 글자와 붙어있으면 공백 추가
+                    if chunk and not chunk[-1].isspace() and chunk[-1] not in "([{\n":
+                        chunk = chunk + " "
+                    out_parts.append(chunk + qch)
+                else:
+                    # 닫는 따옴표: 내부 끝 공백 제거
+                    out_parts.append(chunk.rstrip() + qch)
+                prev = pos + 1
+            out_parts.append(s[prev:])
+            s = "".join(out_parts)
+            # 여는 따옴표 직후 불필요 공백 제거 & 닫는 따옴표 직후 조사 외 한글 공백 보장
+            # (짝수 쌍을 유니코드 임시 토큰으로 안전 처리)
+            tokens = s.split(qch)
+            rebuilt = [tokens[0]]
+            for ti in range(1, len(tokens)):
+                seg = tokens[ti]
+                if ti % 2 == 1:
+                    # 따옴표 내부 텍스트
+                    rebuilt.append(qch + seg.strip())
+                else:
+                    # 닫는 따옴표 이후 텍스트
+                    seg_l = seg.lstrip()
+                    need_sp = False
+                    if seg_l and (("\uac00" <= seg_l[0] <= "\ud7a3") or seg_l[0].isalpha()):
+                        if not any(seg_l.startswith(p) for p in _KOREAN_PARTICLES_AFTER_QUOTE):
+                            need_sp = True
+                    rebuilt.append(qch + (" " + seg_l if need_sp else seg_l))
+            s = "".join(rebuilt)
+
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
+
+
+def _make_deskewed_crop(img_bgr: np.ndarray, pts: np.ndarray, poly_w: float, poly_h: float) -> np.ndarray:
+    """4점 폴리곤을 여백 포함 수평 직사각형 BGR 이미지로 퍼스펙티브 워핑."""
+    pad_x = max(5, int(round(poly_h * 0.25)))
+    pad_y = max(4, int(round(poly_h * 0.22)))
+    uw = max(12, int(round(poly_w)) + pad_x * 2)
+    uh = max(10, int(round(poly_h)) + pad_y * 2)
+    dst_pts = np.array(
+        [
+            [pad_x, pad_y],
+            [pad_x + poly_w, pad_y],
+            [pad_x + poly_w, pad_y + poly_h],
+            [pad_x, pad_y + poly_h],
+        ],
+        dtype=np.float32,
+    )
+    M = cv2.getPerspectiveTransform(pts.astype(np.float32), dst_pts)
+    return cv2.warpPerspective(
+        img_bgr, M, (uw, uh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    )
+
+
+def _is_subsequence(short_s: str, long_s: str) -> bool:
+    """short_s의 모든 문자가 순서대로 long_s에 포함되는지 판별."""
+    it = iter(long_s)
+    return all(ch in it for ch in short_s)
+
+
+def _choose_best_ocr_text(
+    rapid_text: str,
+    rapid_score: float,
+    winrt_text: str,
+    poly_h: float = 999.0,
+) -> str:
+    """RapidOCR 결과와 Windows WinRT 한국어 OCR 결과를 엄격한 품질 게이트로 교차 평가.
+
+    원칙:
+    - RapidOCR 고신뢰도(>= 0.90) 줄은 이미 정확하므로 절대 WinRT로 파괴하지 않음
+      (단, 공백만 더 자연스럽거나 소형 한글(h < 28px)에서 빠진 1글자를 WinRT가 정확히 복원한 경우 예외 허용).
+    - RapidOCR 저신뢰도(< 0.90) 한글 줄에서만 WinRT가 잡음/숫자파괴/영문파괴/길이잘림 없이 깨끗할 때 교정 채택.
+    """
+    rt = (rapid_text or "").strip()
+    wt = (winrt_text or "").strip()
+    if not wt:
+        return rt
+
+    rt_compact = re.sub(r"\s+", "", rt)
+    wt_compact = re.sub(r"\s+", "", wt)
+    if not rt_compact or not wt_compact:
+        return rt
+
+    # 1. 길이 잘림 또는 과도한 환각 방지
+    len_ratio = len(wt_compact) / max(1, len(rt_compact))
+    if not (0.82 <= len_ratio <= 1.25):
+        return rt
+
+    # 2. 영문/숫자 전용 줄은 RapidOCR이 압도적으로 정확
+    rt_has_kr = _has_korean(rt)
+    wt_has_kr = _has_korean(wt)
+    if not rt_has_kr:
+        return rt
+
+    # 3. 공백만 다른 동일 문자열이면 띄어쓰기가 더 자연스러운 WinRT 채택 (예: 세컨드홈 -> 세컨드 홈)
+    if wt_compact == rt_compact:
+        return wt if len(wt) >= len(rt) else rt
+
+    # 4. RapidOCR 고신뢰도(>= 0.90)는 WinRT 오인식 역효과 원천 차단
+    #    단, 소형 한글(h < 28px)에서 RapidOCR이 1글자를 통째로 누락(예: vs조사망14.4 -> vs 조사망률 14.4)하거나
+    #    숫자 포함 소형 본문(sc < 0.955)에서 1글자만 오타(예: 형균 임금 -> 평균 임금)를 낸 경우 예외적으로 교차 검증 통과
+    small_kr_missing_char = (
+        poly_h < 28.0
+        and rapid_score < 0.975
+        and len(wt_compact) == len(rt_compact) + 1
+        and _is_subsequence(rt_compact, wt_compact)
+    )
+    small_kr_single_typo = (
+        poly_h < 26.0
+        and rapid_score < 0.955
+        and len(wt_compact) == len(rt_compact) >= 8
+        and any(c.isdigit() for c in rt_compact)
+        and sum(a != b for a, b in zip(rt_compact, wt_compact)) == 1
+    )
+    if rapid_score >= 0.90 and not (small_kr_missing_char or small_kr_single_typo):
+        return rt
+
+    # 5. WinRT 잡음(특수문자/비정상 한자) 검사
+    def _noise_count(s: str) -> int:
+        return sum(
+            1
+            for c in s
+            if not (
+                ("\uac00" <= c <= "\ud7a3")
+                or c.isalnum()
+                or c in ".,:%()[]'\"‘’“”·•-/+=~|?!& "
+            )
+        )
+
+    if _noise_count(wt) > _noise_count(rt):
+        return rt
+
+    # 6. 숫자/영문 대문자 보존 검사 (예: 3,200 -> 갱,200 / AI -> 시 / 1.85 -> 7.8581 차단)
+    rt_nums = re.findall(r"\d+(?:[.,]\d+)?", rt)
+    wt_nums = re.findall(r"\d+(?:[.,]\d+)?", wt)
+    if rt_nums and rt_nums != wt_nums:
+        return rt
+
+    rt_eng = re.findall(r"[A-Za-z]{2,}", rt)
+    wt_eng = re.findall(r"[A-Za-z]{2,}", wt)
+    if rt_eng and len(wt_eng) < len(rt_eng):
+        return rt
+
+    # 7. 한글 음절 비율이 RapidOCR 이상이고 잡음이 없을 때만 WinRT 교정 채택
+    rt_kr_ratio = sum("\uac00" <= c <= "\ud7a3" for c in rt_compact) / max(1, len(rt_compact))
+    wt_kr_ratio = sum("\uac00" <= c <= "\ud7a3" for c in wt_compact) / max(1, len(wt_compact))
+    if wt_has_kr and wt_kr_ratio >= rt_kr_ratio - 0.05:
+        return wt
+
+    return rt
+
+
+def _poly_to_bbox(poly: np.ndarray, img_w: int, img_h: int) -> list[int]:
+    xs = poly[:, 0]
+    ys = poly[:, 1]
+    x0 = int(max(0, math.floor(float(xs.min()))))
+    y0 = int(max(0, math.floor(float(ys.min()))))
+    x1 = int(min(img_w, math.ceil(float(xs.max()))))
+    y1 = int(min(img_h, math.ceil(float(ys.max()))))
+    return [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
+
+
+def _poly_iou_and_contain(poly1: np.ndarray, poly2: np.ndarray) -> tuple[float, float]:
+    """기울어진 텍스트도 오삭제 없이 정확히 중복 판별하기 위한 볼록 다각형 기반 IoU/포함률 계산."""
+    p1 = poly1.astype(np.float32)
+    p2 = poly2.astype(np.float32)
+    a1 = float(cv2.contourArea(p1))
+    a2 = float(cv2.contourArea(p2))
+    if a1 <= 1.0 or a2 <= 1.0:
+        return 0.0, 0.0
+    try:
+        inter, _ = cv2.intersectConvexConvex(p1, p2)
+    except Exception:
+        inter = 0.0
+    if inter <= 0.0:
+        return 0.0, 0.0
+    union = a1 + a2 - float(inter)
+    iou = float(inter) / union if union > 0 else 0.0
+    contain = float(inter) / min(a1, a2) if min(a1, a2) > 0 else 0.0
+    return iou, contain
+
+
+def _is_watermark(text: str, bbox: list[int], img_w: int, img_h: int) -> bool:
+    """우하단 NotebookLM 등 워터마크 여부 판별."""
+    t_low = text.lower().replace(" ", "")
+    x, y, w, h = bbox
+    if "notebooklm" in t_low or "notebook1m" in t_low:
+        return True
+    if x >= int(img_w * 0.86) and y >= int(img_h * 0.91) and h <= int(img_h * 0.06):
+        return True
+    return False
+
+
+_CLOCK_ROMAN_TOKENS = {
+    "I", "II", "III", "IIII", "IV", "V", "VI", "VII", "VIII", "IX",
+    "X", "XI", "XII", "XIII", "XL", "XLII", "IIA", "IIIA", "VIIA", "XIIA",
+}
+
+
+def _is_clock_roman_token(text: str) -> bool:
+    """시계 문자판 로마숫자(XII, XI, I~X, OCR 오인식 XlII/XLII 등) 토큰 여부 판별."""
+    if not text or _has_korean(text):
+        return False
+    cleaned = re.sub(r"[^0-9A-Za-z|¡]", "", text.strip())
+    if not cleaned or len(cleaned) > 6:
+        return False
+    # OCR 혼동 문자 정규화 (l, 1, |, ¡ -> I)
+    norm = (
+        cleaned.replace("l", "I")
+        .replace("1", "I")
+        .replace("|", "I")
+        .replace("¡", "I")
+        .upper()
+    )
+    if norm in _CLOCK_ROMAN_TOKENS:
+        return True
+    if re.fullmatch(r"[IVX]{1,4}", norm):
+        return True
+    return False
+
+
+def _is_inside_clock_dial(
+    img_bgr: np.ndarray | None,
+    feat: dict[str, Any],
+    img_w: int,
+    img_h: int,
+) -> bool:
+    """로마숫자 토큰이 회중시계 문자판(황동/금속 베젤 및 기어 고밀도 에지) 내부에 있는지 판별."""
+    cx = float(feat["cx"])
+    cy = float(feat["cy"])
+    poly_h = float(feat["poly_h"])
+
+    # 좌하단/코너 시계 영역 폴백
+    if cx < img_w * 0.25 and cy > img_h * 0.65:
+        return True
+    if img_bgr is None:
+        return False
+
+    r = max(int(round(poly_h * 3.5)), 95)
+    x0 = max(0, int(round(cx)) - r)
+    y0 = max(0, int(round(cy)) - r)
+    x1 = min(img_w, int(round(cx)) + r)
+    y1 = min(img_h, int(round(cy)) + r)
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return False
+
+    patch = img_bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    brass = (
+        (hsv[:, :, 0] >= 10)
+        & (hsv[:, :, 0] <= 36)
+        & (hsv[:, :, 1] >= 38)
+        & (hsv[:, :, 2] >= 35)
+        & (hsv[:, :, 2] <= 225)
+    )
+    brass_ratio = float(np.mean(brass))
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 60, 150)
+    edge_density = float(np.mean(edges > 0))
+
+    # 황동/금속 베젤+기어 특징이 뚜렷하면 시계 문자판 내부로 확정
+    if brass_ratio >= 0.08 and edge_density >= 0.07:
+        return True
+    if cx < img_w * 0.45 and (brass_ratio >= 0.06 or edge_density >= 0.11):
+        return True
+    return False
+
+
+def _is_non_text_noise(
+    feat: dict[str, Any],
+    img_w: int,
+    img_h: int,
+    img_bgr: np.ndarray | None = None,
+) -> bool:
+    """회중시계 다이얼 로마숫자/숫자, 모서리 소형 잡음, 아이콘/미니어처 소품 글자 등 비텍스트 제외 판별."""
+    text = feat["text"].strip()
+    cx = float(feat["cx"])
+    cy = float(feat["cy"])
+    poly_h = float(feat["poly_h"])
+    has_kr = _has_korean(text)
+
+    # 1. 좌하단 회중시계/장식 소품 영역 내 한글 없는 숫자/로마숫자/짧은 기호
+    if not has_kr and cx < img_w * 0.24 and cy > img_h * 0.70 and len(text) <= 5:
+        return True
+
+    # 2. 4개 코너 외곽(12% 이내)의 소형 비한글 잡음 (시계 다이얼, 나뭇잎 오검출 등)
+    in_corner_x = cx < img_w * 0.14 or cx > img_w * 0.86
+    in_corner_y = cy < img_h * 0.14 or cy > img_h * 0.86
+    if not has_kr and in_corner_x and in_corner_y and poly_h <= 22.0 and len(text) <= 4:
+        return True
+
+    # 3. 순수 기호/1글자 비한글 잡음 (단, 숫자/퍼센트 대형 지표는 보존)
+    alnum = re.sub(r"[^0-9A-Za-z가-힣]", "", text)
+    if not alnum:
+        return True
+    if not has_kr and len(alnum) <= 1 and poly_h <= 24.0:
+        return True
+
+    # 4. 미니어처 건물/아이콘/소품 위 고립 초소형 영문 장식 (예: SCHOOL, 여권 VISA)
+    if not has_kr and text.isupper() and len(text) <= 8 and poly_h <= 26.0 and text in {
+        "SCHOOL", "CAFE", "SHOP", "STORE", "BANK", "HOME", "PARK",
+        "VISA", "PASSPORT", "VIP", "EXIT", "OPEN", "TICKET", "HOTEL",
+    }:
+        return True
+
+    # 5. 대형/소형 회중시계 문자판 로마숫자 오탐 차단 (XII, XI, XLII, XlII, I~X 등)
+    if not has_kr and _is_clock_roman_token(text):
+        if _is_inside_clock_dial(img_bgr, feat, img_w, img_h):
+            return True
+
+    return False
+
+
+# 3D 디오라마 텍스처 유령 텍스트 필터링 시 보호할 일반 영문 약어/등급 화이트리스트
+_SHORT_ACRONYM_WHITELIST = frozenset(
+    {
+        "AI", "IT", "EU", "DRT", "LRT", "CAS", "R&D", "MOD", "S", "A", "B", "VISA",
+        "KR", "US", "UK", "JP", "CN", "TV", "KPI", "CEO", "GDP", "ROI", "ESG",
+        "ICT", "IOT", "B2B", "B2C", "M&A", "VS", "OK", "GRW", "LAG",
+    }
+)
+
+
+def _has_same_row_neighbor(
+    feat: dict[str, Any],
+    all_feats: list[dict[str, Any]],
+    ignore_tiny_digits: bool = False,
+) -> bool:
+    """같은 수평 행 주변에 유효한 이웃 텍스트가 존재하는지 판별."""
+    cx = float(feat["cx"])
+    cy = float(feat["cy"])
+    pw = float(feat["poly_w"])
+    ph = float(feat["poly_h"])
+    for other in all_feats:
+        if other is feat or float(other["score"]) < 0.45:
+            continue
+        if ignore_tiny_digits:
+            oc = re.sub(r"\s+", "", str(other["text"]).strip())
+            if float(other["poly_h"]) <= 14.0 and re.fullmatch(r"\d{1,2}", oc):
+                continue
+        oh = float(other["poly_h"])
+        h_ref = max(ph, oh, 8.0)
+        if abs(float(other["cy"]) - cy) > h_ref * 0.75:
+            continue
+        gap_x = abs(float(other["cx"]) - cx) - (pw + float(other["poly_w"])) * 0.5
+        if gap_x <= h_ref * 5.0:
+            return True
+    return False
+
+
+def _is_3d_prop_ghost_text(
+    feat: dict[str, Any],
+    all_feats: list[dict[str, Any]],
+) -> bool:
+    """3D 디오라마 소품(나무 자 눈금, 건물/배지 텍스처) 위 고립 유령 텍스트 오탐 차단.
+
+    - 규칙 1: poly_h <= 14px인 순수 2자리 이하 고립 숫자 (예: 바닥 나무 자 눈금 27, 28)
+    - 규칙 2: len <= 3, 한글 없음, 같은 행 이웃 없음, (score < 0.85 또는 poly_h < 22px)인
+              3D 텍스처 위 고립 영문/영숫자 오탐 (예: K41, HR). 단 일반 약어 화이트리스트 제외.
+    """
+    text = str(feat.get("text") or "").strip()
+    if not text or _has_korean(text):
+        return False
+
+    compact = re.sub(r"\s+", "", text)
+    if not compact:
+        return False
+
+    poly_h = float(feat["poly_h"])
+    score = float(feat["score"])
+
+    # 1. 초소형(<=14px) 순수 2자리 이하 고립 숫자 (자 눈금 등 — 같은 행의 초소형 눈금끼리는 이웃 제외)
+    if poly_h <= 14.0 and re.fullmatch(r"\d{1,2}", compact):
+        if not _has_same_row_neighbor(feat, all_feats, ignore_tiny_digits=True):
+            return True
+
+    # 2. 3D 텍스처 위 2~3글자 영문(+숫자) 고립 저신뢰/소형 오탐 (화이트리스트 제외)
+    if 2 <= len(compact) <= 3 and re.fullmatch(r"[A-Za-z0-9&]+", compact):
+        if any(ch.isalpha() for ch in compact):
+            if compact.upper() not in _SHORT_ACRONYM_WHITELIST:
+                if (score < 0.85 or poly_h < 22.0) and not _has_same_row_neighbor(
+                    feat, all_feats, ignore_tiny_digits=True
+                ):
+                    return True
+
+    return False
+
+
+def _is_icon_false_positive(
+    feat: dict[str, Any],
+    all_feats: list[dict[str, Any]],
+    img_bgr: np.ndarray,
+    img_w: int,
+    img_h: int,
+    edges_cache: np.ndarray | None = None,
+) -> bool:
+    """고채도 컬러 아이콘 또는 일러스트 선화 아이콘 내부의 고립 1~2글자 텍스트 오탐 차단.
+
+    정상 제목/단어/숫자·단위(%·원 등)/영문 대문자 로고(AI, IT, VISA 등)에는 영향이 없도록
+    (a) 길이 1~2자(숫자·단위·영문 대문자 약어 제외), (b) 소형(poly_h <= 30px),
+    (c) 같은 행에 동일 스타일(유사 색상·크기)의 이웃 텍스트가 없는 고립 박스,
+    (d) 배경이 고채도 컬러 아이콘이거나 주변 링 에지 밀도가 높은 선화 아이콘 내부일 때만 차단.
+    """
+    text = feat["text"].strip()
+    compact = re.sub(r"\s+", "", text)
+    if not (1 <= len(compact) <= 2):
+        return False
+
+    # 숫자/단위/%/통화/기호 포함 텍스트(예: 1위, 6%, +1 등)는 100% 보호
+    if any(ch.isdigit() or ch in "%원명개배년월일시분초$₩€+-=·•" for ch in compact):
+        return False
+
+    # 영문 대문자 약어/라벨(AI, IT, KR, US, VS 등) 보호
+    if compact.isupper() and compact.isalpha():
+        return False
+
+    poly_h = float(feat["poly_h"])
+    if poly_h > 30.0:
+        return False
+
+    # (b) 같은 행에 동일 스타일(유사 색상·유사 크기)의 다른 텍스트가 있으면 정상 본문의 일부로 보호
+    cx = float(feat["cx"])
+    cy = float(feat["cy"])
+    pw = float(feat["poly_w"])
+    col = feat["color_hex"]
+    for other in all_feats:
+        if other is feat or float(other["score"]) < 0.45:
+            continue
+        oh = float(other["poly_h"])
+        h_ref = max(poly_h, oh, 8.0)
+        if abs(float(other["cy"]) - cy) > h_ref * 0.75:
+            continue
+        gap_x = abs(float(other["cx"]) - cx) - (pw + float(other["poly_w"])) * 0.5
+        if gap_x > h_ref * 5.0:
+            continue
+        size_ratio = oh / max(1.0, poly_h)
+        if not (0.65 <= size_ratio <= 1.55):
+            continue
+        if _color_distance(other["color_hex"], col) < 70.0:
+            return False
+
+    bx, by, bw, bh = feat["bbox"]
+    pad = max(6, int(round(poly_h * 0.5)))
+    x0 = max(0, bx - pad)
+    y0 = max(0, by - pad)
+    x1 = min(img_w, bx + bw + pad)
+    y1 = min(img_h, by + bh + pad)
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return False
+
+    patch = img_bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+    sat_mean = float(np.mean(sat))
+    sat_p75 = float(np.percentile(sat, 75))
+    high_sat_ratio = float(np.mean(sat >= 70))
+    val_mean = float(np.mean(val))
+    score = float(feat["score"])
+
+    # (c-1) 고채도 컬러 아이콘 배지 내부 오탐 (예: 녹색/청색 원형·리본 아이콘 내부 '팁', 'nu')
+    if sat_mean >= 45.0 and sat_p75 >= 65.0 and high_sat_ratio >= 0.25:
+        if score < 0.85 or val_mean < 175.0:
+            return True
+
+    # (c-2) 일러스트 선화 아이콘 프레임 내부에 갇힌 소형 1~2자 오탐 (예: 영수증 아이콘 내부 '효게')
+    if poly_h <= 24.0:
+        if edges_cache is None:
+            gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+            edges_cache = cv2.Canny(gray, 50, 140)
+        m = max(14, int(round(bh * 1.6)))
+        rx0 = max(0, bx - m)
+        ry0 = max(0, by - m)
+        rx1 = min(img_w, bx + bw + m)
+        ry1 = min(img_h, by + bh + m)
+        ring_mask = np.ones((ry1 - ry0, rx1 - rx0), dtype=np.uint8)
+        ring_mask[
+            max(0, by - ry0):min(ry1 - ry0, by + bh - ry0),
+            max(0, bx - rx0):min(rx1 - rx0, bx + bw - rx0),
+        ] = 0
+        ring_edges = edges_cache[ry0:ry1, rx0:rx1][ring_mask > 0]
+        ring_edge_density = float(np.mean(ring_edges > 0)) if ring_edges.size > 0 else 0.0
+        if ring_edge_density >= 0.12:
+            return True
+
+    # (c-3) 극저신뢰도 고립 소형 1~2자 잡음
+    if score < 0.65 and poly_h <= 24.0:
+        return True
+
+    return False
+
+
+def _run_multipass_ocr(img_bgr: np.ndarray) -> list[dict[str, Any]]:
+    """1x 원본 + 2x 업스케일 2-Pass OCR(use_cls=False) 수행 후 볼록 다각형 NMS 병합 (score >= 0.25 유지)."""
+    engine = get_ocr_engine()
+    img_h, img_w = img_bgr.shape[:2]
+
+    raw_items: list[dict[str, Any]] = []
+
+    res1, _ = engine(img_bgr, use_cls=False)
+    if res1:
+        for poly, text, score in res1:
+            t = str(text or "").strip()
+            if not t:
+                continue
+            pts = np.array(poly, dtype=np.float32)
+            bbox = _poly_to_bbox(pts, img_w, img_h)
+            raw_items.append(
+                {
+                    "poly": pts,
+                    "bbox": bbox,
+                    "text": t,
+                    "score": float(score),
+                    "pass_scale": 1.0,
+                }
+            )
+
+    img_2x = cv2.resize(img_bgr, (img_w * 2, img_h * 2), interpolation=cv2.INTER_CUBIC)
+    res2, _ = engine(img_2x, use_cls=False)
+    if res2:
+        for poly, text, score in res2:
+            t = str(text or "").strip()
+            if not t:
+                continue
+            pts = np.array(poly, dtype=np.float32) / 2.0
+            bbox = _poly_to_bbox(pts, img_w, img_h)
+            raw_items.append(
+                {
+                    "poly": pts,
+                    "bbox": bbox,
+                    "text": t,
+                    "score": float(score),
+                    "pass_scale": 2.0,
+                }
+            )
+
+    def _rank_key(item: dict[str, Any]) -> float:
+        pts = item["poly"]
+        poly_h = float(np.linalg.norm(pts[3] - pts[0]))
+        bonus = 0.08 if (item["pass_scale"] > 1.5 and poly_h <= 26.0) else 0.0
+        korean_bonus = 0.06 if _has_korean(item["text"]) else 0.0
+        len_bonus = min(0.06, len(item["text"]) * 0.004)
+        return item["score"] + bonus + korean_bonus + len_bonus
+
+    raw_items.sort(key=_rank_key, reverse=True)
+    kept: list[dict[str, Any]] = []
+    for cand in raw_items:
+        # 2-Tier 마스크 커버리지를 위해 0.25 이상 모두 보존 (편집용 텍스트는 이후 0.45 필터)
+        if cand["score"] < 0.25:
+            continue
+        is_dup = False
+        for k in kept:
+            iou, contain = _poly_iou_and_contain(cand["poly"], k["poly"])
+            if iou >= 0.35 or contain >= 0.58:
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(cand)
+
+    return kept
+
+
+def _compute_poly_geometry(pts: np.ndarray) -> tuple[float, float, float, float, float]:
+    """4점 폴리곤에서 (cx, cy, poly_w, poly_h, angle_deg) 산출."""
+    top_vec = pts[1] - pts[0]
+    bot_vec = pts[2] - pts[3]
+    avg_vec = (top_vec + bot_vec) * 0.5
+    angle_deg = math.degrees(math.atan2(float(avg_vec[1]), float(avg_vec[0])))
+    poly_w = max(4.0, float((np.linalg.norm(top_vec) + np.linalg.norm(bot_vec)) * 0.5))
+    poly_h = max(4.0, float((np.linalg.norm(pts[3] - pts[0]) + np.linalg.norm(pts[2] - pts[1])) * 0.5))
+    cx = float(np.mean(pts[:, 0]))
+    cy = float(np.mean(pts[:, 1]))
+    return cx, cy, poly_w, poly_h, angle_deg
+
+
+def _extract_line_features(
+    img_bgr: np.ndarray,
+    item: dict[str, Any],
+    slide_height_in: float,
+    base_ttf_path: str,
+) -> dict[str, Any]:
+    """개별 OCR 검출 항목에서 기울기 보정 잉크 치수, 색상, Bold, 스트로크 마스크(2-Tier) 및 1차 폰트 크기 추출."""
+    img_h, img_w = img_bgr.shape[:2]
+    pts = item["poly"]
+    x, y, w, h = item["bbox"]
+    cx, cy, poly_w, poly_h, angle_deg = _compute_poly_geometry(pts)
+
+    pad_x = max(4, int(round(poly_h * 0.25)))
+    pad_y = max(4, int(round(poly_h * 0.25)))
+
+    if abs(angle_deg) >= 2.0:
+        uw = int(round(poly_w)) + pad_x * 2
+        uh = int(round(poly_h)) + pad_y * 2
+        dst_pts = np.array(
+            [
+                [pad_x, pad_y],
+                [pad_x + poly_w, pad_y],
+                [pad_x + poly_w, pad_y + poly_h],
+                [pad_x, pad_y + poly_h],
+            ],
+            dtype=np.float32,
+        )
+        M = cv2.getPerspectiveTransform(pts, dst_pts)
+        warped = cv2.warpPerspective(
+            img_bgr, M, (uw, uh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        )
+        attrs = extract_ink_mask_and_attributes(warped, inner_margin=(pad_y, pad_y, pad_x, pad_x))
+        ink_w = min(attrs["ink_w"], poly_w * 0.98)
+        ink_h = min(attrs["ink_h"], poly_h * 0.90)
+        ink_bbox = [
+            int(round(cx - ink_w * 0.5)),
+            int(round(cy - ink_h * 0.5)),
+            int(round(ink_w)),
+            int(round(ink_h)),
+        ]
+    else:
+        cx0 = max(0, x - pad_x)
+        cy0 = max(0, y - pad_y)
+        cx1 = min(img_w, x + w + pad_x)
+        cy1 = min(img_h, y + h + pad_y)
+        crop = img_bgr[cy0:cy1, cx0:cx1]
+        mt = y - cy0
+        mb = cy1 - (y + h)
+        ml = x - cx0
+        mr = cx1 - (x + w)
+        attrs = extract_ink_mask_and_attributes(crop, inner_margin=(mt, mb, ml, mr))
+        ink_w = min(attrs["ink_w"], poly_w * 0.98)
+        ink_h = min(attrs["ink_h"], poly_h * 0.90)
+        ix, iy, iw, ih = attrs["ink_bbox"]
+        ink_bbox = [cx0 + ix, cy0 + iy, iw, ih]
+
+    # 2-Tier 인페인팅용 스트로크 마스크 추출 (저임계 inpaint_mask + 줄 크기별 적응형 팽창)
+    mx0 = max(0, x - pad_x)
+    my0 = max(0, y - pad_y)
+    mx1 = min(img_w, x + w + pad_x)
+    my1 = min(img_h, y + h + pad_y)
+    mask_crop = img_bgr[my0:my1, mx0:mx1]
+    mask_attrs = extract_ink_mask_and_attributes(
+        mask_crop, inner_margin=(y - my0, my1 - (y + h), x - mx0, mx1 - (x + w))
+    )
+    local_mask = mask_attrs.get("inpaint_mask", mask_attrs["ink_mask"])
+    is_dark_bg = bool(mask_attrs.get("is_dark_bg", False))
+    poly_mask = np.zeros_like(local_mask)
+    shifted_poly = np.round(pts - np.array([mx0, my0], dtype=np.float32)).astype(np.int32)
+    cv2.fillPoly(poly_mask, [shifted_poly], 255)
+    poly_dil_sz = 9 if (is_dark_bg and poly_h > 28.0) else 7
+    poly_mask = cv2.dilate(
+        poly_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (poly_dil_sz, poly_dil_sz))
+    )
+    local_mask = cv2.bitwise_and(local_mask, poly_mask)
+
+    # 소형 텍스트(<=28px) 및 다크 배경 위 밝은/금색 텍스트는 7x7 팽창 + 클로징으로 잔상/엠보싱 그림자까지 100% 차단
+    if poly_h <= 28.0 or is_dark_bg:
+        k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        local_mask = cv2.dilate(local_mask, k7, iterations=1)
+        local_mask = cv2.morphologyEx(local_mask, cv2.MORPH_CLOSE, k7)
+    else:
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        local_mask = cv2.dilate(local_mask, k5, iterations=1)
+
+    text_str = _postprocess_korean_spacing(item["text"])
+    score_val = float(item["score"])
+
+    font_size_pt = calibrate_font_size_pt(
+        text=text_str,
+        ink_h_px=ink_h,
+        ink_w_px=ink_w,
+        slide_height_in=slide_height_in,
+        img_height_px=img_h,
+        font_ttf_path=base_ttf_path,
+        safety_factor=0.995,
+        is_bold=bool(attrs["bold"]),
+    )
+
+    return {
+        "text": text_str,
+        "poly": pts,
+        "bbox": [x, y, w, h],
+        "ink_bbox": ink_bbox,
+        "cx": cx,
+        "cy": cy,
+        "poly_w": poly_w,
+        "poly_h": poly_h,
+        "ink_w": ink_w,
+        "ink_h": ink_h,
+        "font_size_pt": font_size_pt,
+        "color_hex": attrs["color_hex"],
+        "bold": bool(attrs["bold"]),
+        "stroke_ratio": float(attrs.get("stroke_ratio", 0.0)),
+        "contrast_l": float(attrs.get("contrast_l", 180.0)),
+        "sub_mask": attrs.get("sub_mask"),
+        "angle_deg": round(angle_deg, 2),
+        "score": score_val,
+        "has_leading_bullet": False,
+        "mask_roi": (mx0, my0, mx1, my1),
+        "local_mask": local_mask,
+    }
+
+
+def _merge_same_line_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """동일 선상(회전 좌표계 포함)에서 분절 검출된 단어들을 하나의 줄(Line)로 병합."""
+    if not segments:
+        return []
+    segs = sorted(segments, key=lambda s: (s["cy"], s["cx"]))
+    used = [False] * len(segs)
+    lines: list[dict[str, Any]] = []
+
+    for i, base in enumerate(segs):
+        if used[i]:
+            continue
+        used[i] = True
+        group = [base]
+        changed = True
+        while changed:
+            changed = False
+            for j, cand in enumerate(segs):
+                if used[j]:
+                    continue
+                last = max(group, key=lambda g: g["cx"])
+                if abs(cand["angle_deg"] - last["angle_deg"]) > 6.0:
+                    continue
+                theta = math.radians((last["angle_deg"] + cand["angle_deg"]) * 0.5)
+                cos_t, sin_t = math.cos(theta), math.sin(theta)
+                dx = cand["cx"] - last["cx"]
+                dy = cand["cy"] - last["cy"]
+                local_dx = dx * cos_t + dy * sin_t
+                local_dy = -dx * sin_t + dy * cos_t
+                gap_x = local_dx - (last["poly_w"] + cand["poly_w"]) * 0.5
+                min_h = min(last["poly_h"], cand["poly_h"])
+                max_h = max(last["poly_h"], cand["poly_h"])
+                size_ratio = cand["font_size_pt"] / max(1.0, last["font_size_pt"])
+
+                if (
+                    abs(local_dy) <= min_h * 0.45
+                    and -min_h * 0.3 <= gap_x <= max_h * 1.4
+                    and 0.80 <= size_ratio <= 1.25
+                    and _color_distance(cand["color_hex"], last["color_hex"]) < 65.0
+                ):
+                    used[j] = True
+                    group.append(cand)
+                    changed = True
+
+        group.sort(key=lambda g: g["cx"])
+        if len(group) == 1:
+            lines.append(group[0])
+        else:
+            all_pts = np.vstack([g["poly"] for g in group])
+            avg_angle = float(np.mean([g["angle_deg"] for g in group]))
+            theta = math.radians(avg_angle)
+            cos_t, sin_t = math.cos(-theta), math.sin(-theta)
+            center = np.mean(all_pts, axis=0)
+            rel = all_pts - center
+            rx = rel[:, 0] * cos_t - rel[:, 1] * sin_t
+            ry = rel[:, 0] * sin_t + rel[:, 1] * cos_t
+            min_x, max_x = float(rx.min()), float(rx.max())
+            min_y, max_y = float(ry.min()), float(ry.max())
+            corners_local = np.array(
+                [[min_x, min_y], [max_x, min_y], [max_x, max_y], [min_x, max_y]], dtype=np.float32
+            )
+            cos_f, sin_f = math.cos(theta), math.sin(theta)
+            merged_poly = np.empty_like(corners_local)
+            merged_poly[:, 0] = corners_local[:, 0] * cos_f - corners_local[:, 1] * sin_f + center[0]
+            merged_poly[:, 1] = corners_local[:, 0] * sin_f + corners_local[:, 1] * cos_f + center[1]
+
+            x0 = int(min(g["bbox"][0] for g in group))
+            y0 = int(min(g["bbox"][1] for g in group))
+            x1 = int(max(g["bbox"][0] + g["bbox"][2] for g in group))
+            y1 = int(max(g["bbox"][1] + g["bbox"][3] for g in group))
+            cx, cy, pw, ph, ang = _compute_poly_geometry(merged_poly)
+            longest = max(group, key=lambda g: len(g["text"]))
+
+            lines.append(
+                {
+                    "text": " ".join(g["text"] for g in group),
+                    "poly": merged_poly,
+                    "bbox": [x0, y0, x1 - x0, y1 - y0],
+                    "ink_bbox": [
+                        int(round(cx - pw * 0.5)),
+                        int(round(cy - ph * 0.5)),
+                        int(round(pw)),
+                        int(round(ph)),
+                    ],
+                    "cx": cx,
+                    "cy": cy,
+                    "poly_w": pw,
+                    "poly_h": ph,
+                    "ink_w": float(pw),
+                    "ink_h": float(np.median([g["ink_h"] for g in group])),
+                    "font_size_pt": round(float(np.median([g["font_size_pt"] for g in group])), 1),
+                    "color_hex": longest["color_hex"],
+                    "bold": any(g["bold"] for g in group),
+                    "stroke_ratio": float(np.median([g["stroke_ratio"] for g in group])),
+                    "sub_mask": longest.get("sub_mask"),
+                    "angle_deg": round(ang, 2),
+                    "score": float(np.mean([g["score"] for g in group])),
+                }
+            )
+
+    return lines
+
+
+def _has_strong_separator_between(img_bgr: np.ndarray, b_top: list[int], b_bot: list[int]) -> bool:
+    """두 줄 사이에 카드 테두리 같은 강한 수평 경계선이 존재하는지 검사."""
+    x0 = max(b_top[0], b_bot[0])
+    x1 = min(b_top[0] + b_top[2], b_bot[0] + b_bot[2])
+    y0 = b_top[1] + b_top[3]
+    y1 = b_bot[1]
+    if x1 - x0 < 10 or y1 - y0 < 6:
+        return False
+    strip = img_bgr[y0:y1, x0:x1]
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    sobel_y = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    row_mean = np.mean(sobel_y, axis=1)
+    return bool(row_mean.size > 0 and float(row_mean.max()) > 55.0)
+
+
+def _compute_unrotated_block_bbox(cl: list[dict[str, Any]], rot_deg: float) -> tuple[list[int], list[int]]:
+    """회전된 문단의 중심점 기준 역회전 수평 bbox([x, y, w, h])와 ink_bbox를 계산."""
+    if abs(rot_deg) < 2.0:
+        x0 = min(c["bbox"][0] for c in cl)
+        y0 = min(c["bbox"][1] for c in cl)
+        x1 = max(c["bbox"][0] + c["bbox"][2] for c in cl)
+        y1 = max(c["bbox"][1] + c["bbox"][3] for c in cl)
+        ix0 = min(c["ink_bbox"][0] for c in cl)
+        iy0 = min(c["ink_bbox"][1] for c in cl)
+        ix1 = max(c["ink_bbox"][0] + c["ink_bbox"][2] for c in cl)
+        iy1 = max(c["ink_bbox"][1] + c["ink_bbox"][3] for c in cl)
+        return [int(x0), int(y0), int(x1 - x0), int(y1 - y0)], [int(ix0), int(iy0), int(ix1 - ix0), int(iy1 - iy0)]
+
+    all_pts = np.vstack([c["poly"] for c in cl])
+    pivot = np.mean(all_pts, axis=0)
+    theta = math.radians(rot_deg)
+    cos_b, sin_b = math.cos(-theta), math.sin(-theta)
+    rel = all_pts - pivot
+    rx = rel[:, 0] * cos_b - rel[:, 1] * sin_b
+    ry = rel[:, 0] * sin_b + rel[:, 1] * cos_b
+
+    min_x, max_x = float(rx.min()), float(rx.max())
+    min_y, max_y = float(ry.min()), float(ry.max())
+    local_cx = (min_x + max_x) * 0.5
+    local_cy = (min_y + max_y) * 0.5
+    unrot_w = max(8.0, max_x - min_x)
+    unrot_h = max(8.0, max_y - min_y)
+
+    cos_f, sin_f = math.cos(theta), math.sin(theta)
+    world_cx = local_cx * cos_f - local_cy * sin_f + float(pivot[0])
+    world_cy = local_cx * sin_f + local_cy * cos_f + float(pivot[1])
+
+    bbox = [
+        int(round(world_cx - unrot_w * 0.5)),
+        int(round(world_cy - unrot_h * 0.5)),
+        int(round(unrot_w)),
+        int(round(unrot_h)),
+    ]
+    return bbox, list(bbox)
+
+
+def _group_lines_to_clusters(
+    img_bgr: np.ndarray,
+    lines: list[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """4중 과잉 병합 차단 가드(순수 줄여백·Align-Lock·폭 급변·크기비율)를 적용한 문단 클러스터링."""
+    sorted_lines = sorted(lines, key=lambda ln: (ln["cy"], ln["cx"]))
+    clusters: list[list[dict[str, Any]]] = []
+
+    for ln in sorted_lines:
+        best_cluster_idx = -1
+        best_gap = 1e9
+
+        for idx, cl in enumerate(clusters):
+            last = cl[-1]
+            if abs(ln["angle_deg"] - last["angle_deg"]) > 7.5:
+                continue
+
+            avg_ang = (ln["angle_deg"] + last["angle_deg"]) * 0.5
+            theta = math.radians(avg_ang)
+            cos_t, sin_t = math.cos(theta), math.sin(theta)
+            dx = ln["cx"] - last["cx"]
+            dy = ln["cy"] - last["cy"]
+            local_dx = dx * cos_t + dy * sin_t
+            local_dy = -dx * sin_t + dy * cos_t
+
+            h_ref = max(float(ln["poly_h"]), float(last["poly_h"]), 8.0)
+            # [가드 1] 순수 줄 여백(gap_y) 엄격 제한: gap_y <= 0.62 * h_ref (아이콘 옆 독립 라벨 분리)
+            gap_y = local_dy - (ln["poly_h"] + last["poly_h"]) * 0.5
+            if local_dy < h_ref * 0.50 or gap_y > h_ref * 0.62:
+                continue
+
+            # [가드 2] Align-Lock: 좌측/중앙 정렬 축 일관성 검사 (우측 끝 우연 겹침 원천 차단)
+            min_w = min(ln["poly_w"], last["poly_w"])
+            max_w = max(ln["poly_w"], last["poly_w"])
+            center_diff = abs(local_dx)
+            left_diff = abs((local_dx - ln["poly_w"] * 0.5) - (-last["poly_w"] * 0.5))
+
+            if min(left_diff, center_diff) > max(h_ref * 1.1, min_w * 0.35):
+                continue
+
+            # 이미 2줄 이상 좌측 정렬이 확립된 클러스터(중앙 정렬 아님!)에 좌측이 크게 어긋나는 줄 진입 차단
+            # (중앙 정렬 문단의 짧은 마지막 줄 예: '정밀하게 재설계.'는 center_diff가 작으므로 정상 병합 허용)
+            if len(cl) >= 2:
+                cl_lefts = [
+                    (c["cx"] * cos_t + c["cy"] * sin_t) - c["poly_w"] * 0.5 for c in cl
+                ]
+                cl_centers = [c["cx"] * cos_t + c["cy"] * sin_t for c in cl]
+                if float(np.std(cl_lefts)) < 6.0 and float(np.std(cl_centers)) > 12.0:
+                    if left_diff > h_ref * 0.9 and center_diff > h_ref * 0.6:
+                        continue
+
+            # 수평 겹침 최소 조건
+            overlap_local_x = (ln["poly_w"] + last["poly_w"]) * 0.5 - abs(local_dx)
+            if overlap_local_x <= 0 and min(center_diff, left_diff) > h_ref * 1.0:
+                continue
+
+            # [가드 3] 폭 급변 가드 (짧은 라벨과 긴 캡션 결합 차단)
+            if (max_w / max(1.0, min_w)) > 2.4 and left_diff > h_ref * 0.7 and center_diff > h_ref * 0.7:
+                continue
+
+            # [가드 4] 폰트 크기 비율 엄격화 (0.88 ~ 1.14) + 윗줄 Bold/아랫줄 Regular 분리
+            size_ratio = ln["font_size_pt"] / max(1.0, last["font_size_pt"])
+            if not (0.88 <= size_ratio <= 1.14):
+                continue
+            if last["bold"] and not ln["bold"] and len(cl) == 1:
+                same_style_para = (
+                    0.93 <= size_ratio <= 1.07
+                    and _color_distance(ln["color_hex"], last["color_hex"]) < 25.0
+                    and gap_y <= h_ref * 0.35
+                )
+                if not same_style_para:
+                    continue
+
+            # 색상 유사성
+            if _color_distance(ln["color_hex"], last["color_hex"]) > 65.0:
+                continue
+
+            # 카드 경계선 여부
+            if abs(avg_ang) < 2.5 and _has_strong_separator_between(img_bgr, last["bbox"], ln["bbox"]):
+                continue
+
+            if local_dy < best_gap:
+                best_gap = local_dy
+                best_cluster_idx = idx
+
+        if best_cluster_idx >= 0:
+            clusters[best_cluster_idx].append(ln)
+        else:
+            clusters.append([ln])
+
+    # 후처리 분리: 3줄 이상 클러스터에서 첫 줄-둘째 줄 간격이 이후 줄간격 평균보다 1.28배 이상 크거나
+    # 첫 줄 크기가 둘째 줄보다 1.10배 이상 크면 첫 줄(카드 소제목, 예: '생활인구 등록제')을 독립 분리
+    refined_clusters: list[list[dict[str, Any]]] = []
+    for cl in clusters:
+        if len(cl) >= 3:
+            ang = float(np.mean([c["angle_deg"] for c in cl]))
+            th = math.radians(ang)
+            s_t, c_t = math.sin(th), math.cos(th)
+            cl_sorted = sorted(cl, key=lambda c: -c["cx"] * s_t + c["cy"] * c_t)
+            ys = [-c["cx"] * s_t + c["cy"] * c_t for c in cl_sorted]
+            steps = [b - a for a, b in zip(ys[:-1], ys[1:])]
+            first_step = steps[0]
+            rest_mean = float(np.mean(steps[1:])) if len(steps) > 1 else first_step
+            first_pt_ratio = cl_sorted[0]["font_size_pt"] / max(1.0, cl_sorted[1]["font_size_pt"])
+            if (rest_mean > 4.0 and first_step >= rest_mean * 1.28) or first_pt_ratio >= 1.10:
+                refined_clusters.append([cl_sorted[0]])
+                refined_clusters.append(cl_sorted[1:])
+                continue
+        refined_clusters.append(cl)
+
+    return refined_clusters
+
+
+def _is_numeric_kpi_text(text: str) -> bool:
+    """60.2%, 0.490, -27.3% 등 카드 대형 숫자 지표 여부 판별 (슬라이드 제목 오분류 방지)."""
+    clean = re.sub(r"\s+", "", text)
+    if not clean:
+        return False
+    num_chars = sum(1 for ch in clean if ch.isdigit() or ch in ".%+-~,/()")
+    return (num_chars / len(clean)) >= 0.70
+
+
+def _detect_title_flags(
+    clusters_meta: list[dict[str, Any]],
+    img_w: int,
+    img_h: int,
+) -> list[bool]:
+    """슬라이드 내 모든 텍스트 블록 중 실제 슬라이드 제목(title) 판별."""
+    if not clusters_meta:
+        return []
+
+    candidate_pts = [
+        m["init_pt"] for m in clusters_meta if not _is_numeric_kpi_text(m["text"])
+    ]
+    if not candidate_pts:
+        return [False] * len(clusters_meta)
+
+    max_pt = max(candidate_pts)
+    is_cover_slide = len(clusters_meta) <= 5
+    flags: list[bool] = []
+
+    for m in clusters_meta:
+        text = m["text"]
+        pt = m["init_pt"]
+        bw = m["bbox"][2]
+        cy = m["bbox"][1] + m["bbox"][3] * 0.5
+        if _is_numeric_kpi_text(text):
+            flags.append(False)
+            continue
+
+        is_largest = pt >= max_pt * 0.85 and pt >= 17.5
+        # 표지형 슬라이드(<=5블록)에서는 위치가 하단부라도 최대 폰트 대제목을 제목으로 인정
+        is_cover_main_title = is_cover_slide and (pt >= max_pt * 0.90) and (pt >= 18.0)
+        in_title_zone = (cy <= img_h * 0.42) or is_cover_main_title
+        # 최상단(26% 이내) 대형 헤드라인은 카드 내부 큰 제목보다 작더라도 슬라이드 제목으로 인정
+        is_top_banner_title = (cy <= img_h * 0.26) and (pt >= 15.0) and (bw >= img_w * 0.18)
+        flags.append(bool((is_largest and in_title_zone) or is_cover_main_title or is_top_banner_title))
+
+    return flags
+
+
+def extract_text_layers(
+    image_path: str,
+    slide_width_in: float,
+    slide_height_in: float,
+    font_ttf_path: str | None = None,
+    font_family_name: str | None = None,
+    output_mask_path: str | None = None,
+    font_mode: str = "auto",
+    force_font_id: str | None = None,
+) -> dict[str, Any]:
+    """슬라이드 이미지에서 한글/영문/숫자 텍스트 레이어(스마트 서체 자동 매칭 포함)와 2-Tier 텍스트 마스크 추출."""
+    img_bgr = imread_unicode(image_path)
+    img_h, img_w = img_bgr.shape[:2]
+    pt_per_px = (float(slide_height_in) * 72.0) / float(img_h)
+
+    # 1차 보정용 기준 TTF 결정
+    malgun_default = get_system_malgun_font(bold=False)
+    forced_font_info: dict[str, Any] | None = None
+    if force_font_id:
+        forced_font_info = ensure_font_installed(force_font_id, allow_fallback=True)
+        base_ttf = forced_font_info["ttf_path"]
+    elif font_mode != "auto" and font_ttf_path and Path(font_ttf_path).exists():
+        base_ttf = font_ttf_path
+    else:
+        base_ttf = malgun_default["ttf_path"]
+
+    raw_items = _run_multipass_ocr(img_bgr)
+    full_text_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    valid_segments: list[dict[str, Any]] = []
+
+    all_feats = [_extract_line_features(img_bgr, item, slide_height_in, base_ttf) for item in raw_items]
+    edges_cache = cv2.Canny(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), 50, 140)
+
+    for feat in all_feats:
+        # 비텍스트 소품/회중시계 로마숫자/고채도·선화 아이콘 오탐(예: VISA, XII, 팁, nu, 효게)은 삭제 마스크(text_mask)에서도 100% 보호
+        is_wm = _is_watermark(feat["text"], feat["bbox"], img_w, img_h)
+        is_noise = (
+            _is_non_text_noise(feat, img_w, img_h, img_bgr=img_bgr)
+            or _is_icon_false_positive(feat, all_feats, img_bgr, img_w, img_h, edges_cache=edges_cache)
+            or _is_3d_prop_ghost_text(feat, all_feats)
+        )
+        mx0, my0, mx1, my1 = feat.pop("mask_roi")
+        local_mask = feat.pop("local_mask")
+        if is_noise and not is_wm:
+            continue
+
+        # [Tier 1] 인페인팅용 스트로크 마스크에는 저신뢰도(>=0.25) 작은 글자·영문·워터마크·선두 불릿(•) 포함
+        if local_mask.shape == (my1 - my0, mx1 - mx0):
+            full_text_mask[my0:my1, mx0:mx1] = cv2.bitwise_or(
+                full_text_mask[my0:my1, mx0:mx1], local_mask
+            )
+
+        # 우하단 NotebookLM 등 워터마크인 경우 글자 좌측 로고 아이콘 + 반투명 배지까지 전체 마스크 확장
+        if is_wm:
+            wbx, wby, wbw, wbh = feat["bbox"]
+            wm_x0 = max(0, wbx - max(42, int(wbh * 2.6)) - 12)
+            wm_y0 = max(0, wby - max(10, int(wbh * 0.65)))
+            wm_x1 = min(img_w, wbx + wbw + 22)
+            wm_y1 = min(img_h, wby + wbh + max(10, int(wbh * 0.60)))
+            full_text_mask[wm_y0:wm_y1, wm_x0:wm_x1] = 255
+
+        # 선두 불릿(•/·) 잔상 방지 및 텍스트 보존: 수평 텍스트 줄 좌측 바깥에 텍스트와 유사한 색상의 소형 고립 점이 있으면 마스크 포함 + 플래그 기록
+        bx, by, bw_box, bh_box = feat["bbox"]
+        if abs(feat["angle_deg"]) < 2.5 and bh_box <= 40 and bx > 8:
+            bl_x0 = max(0, bx - max(10, int(bh_box * 1.15)))
+            bl_x1 = min(img_w, bx + 2)
+            bl_y0 = max(0, by)
+            bl_y1 = min(img_h, by + bh_box)
+            if bl_x1 - bl_x0 >= 6 and bl_y1 - bl_y0 >= 6:
+                bl_crop = img_bgr[bl_y0:bl_y1, bl_x0:bl_x1]
+                bl_attrs = extract_ink_mask_and_attributes(bl_crop, (1, 1, 1, 1))
+                bl_m = bl_attrs.get("sub_mask")
+                if bl_m is not None and _color_distance(bl_attrs["color_hex"], feat["color_hex"]) < 85.0:
+                    nl_b, _, st_b, _ = cv2.connectedComponentsWithStats((bl_m > 0).astype(np.uint8) * 255, 8)
+                    for bi in range(1, nl_b):
+                        bcw = int(st_b[bi, cv2.CC_STAT_WIDTH])
+                        bch = int(st_b[bi, cv2.CC_STAT_HEIGHT])
+                        barea = int(st_b[bi, cv2.CC_STAT_AREA])
+                        if 3 <= bcw <= int(bh_box * 0.45) and 3 <= bch <= int(bh_box * 0.45) and barea >= 6:
+                            bcx0 = bl_x0 + int(st_b[bi, cv2.CC_STAT_LEFT])
+                            bcy0 = bl_y0 + int(st_b[bi, cv2.CC_STAT_TOP])
+                            rel_cy = (int(st_b[bi, cv2.CC_STAT_TOP]) + bch * 0.5) / max(1.0, float(bl_y1 - bl_y0))
+                            if 0.28 <= rel_cy <= 0.72:
+                                feat["has_leading_bullet"] = True
+                                cv2.circle(
+                                    full_text_mask,
+                                    (bcx0 + bcw // 2, bcy0 + bch // 2),
+                                    max(4, max(bcw, bch) // 2 + 3),
+                                    255,
+                                    -1,
+                                )
+
+        # [Tier 2] 편집 가능 TextBox 레이어 필터링
+        if feat["score"] < 0.45:
+            continue
+        if is_wm:
+            continue
+
+        valid_segments.append(feat)
+
+    # [OCR-01] 슬라이드당 1회 Windows 내장 WinRT 한국어 OCR 배치 교차 재인식 (저신뢰도/소형 한글/공백 보정 대상)
+    winrt_indices: list[int] = []
+    winrt_crops: list[np.ndarray] = []
+    for si, seg in enumerate(valid_segments):
+        if _has_korean(seg["text"]) and (seg["score"] < 0.95 or seg["poly_h"] < 36.0):
+            winrt_indices.append(si)
+            winrt_crops.append(_make_deskewed_crop(img_bgr, seg["poly"], seg["poly_w"], seg["poly_h"]))
+
+    if winrt_crops:
+        winrt_texts = recognize_crops_batch_winrt(winrt_crops)
+        for si, wt in zip(winrt_indices, winrt_texts):
+            seg = valid_segments[si]
+            best_txt = _choose_best_ocr_text(seg["text"], seg["score"], wt, poly_h=float(seg["poly_h"]))
+            best_txt = _postprocess_korean_spacing(best_txt)
+            # 선두 불릿이 감지되었는데 텍스트에 누락된 경우 '• ' 보존
+            if seg.get("has_leading_bullet") and best_txt and best_txt[0] not in "•·▪-–—(":
+                best_txt = "• " + best_txt
+            seg["text"] = best_txt
+            seg["font_size_pt"] = calibrate_font_size_pt(
+                text=best_txt,
+                ink_h_px=seg["ink_h"],
+                ink_w_px=seg["ink_w"],
+                slide_height_in=slide_height_in,
+                img_height_px=img_h,
+                font_ttf_path=base_ttf,
+                safety_factor=0.995,
+                is_bold=seg["bold"],
+            )
+    else:
+        for seg in valid_segments:
+            if seg.get("has_leading_bullet") and seg["text"] and seg["text"][0] not in "•·▪-–—(":
+                seg["text"] = "• " + seg["text"]
+
+    # [v4.2 Stage A] 괄호 내 누락/깨진 한자(CJK/Hanja) 자동 복구
+    valid_segments = recover_hanja_in_parentheses(img_bgr, valid_segments)
+    for seg in valid_segments:
+        seg["text"] = apply_korean_ocr_rules(seg["text"], is_multiline=False)
+
+    saved_mask_path = ""
+    if output_mask_path:
+        saved_mask_path = imwrite_unicode(output_mask_path, full_text_mask)
+
+    lines = _merge_same_line_segments(valid_segments)
+    clusters = _group_lines_to_clusters(img_bgr, lines)
+
+    # 1차 클러스터 메타 구성 (제목 판별용)
+    clusters_meta: list[dict[str, Any]] = []
+    for cl in clusters:
+        raw_ang = float(np.mean([c["angle_deg"] for c in cl]))
+        rot_deg = round(raw_ang, 1) if abs(raw_ang) >= 2.0 else 0.0
+        theta = math.radians(rot_deg)
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        cl.sort(key=lambda c: -c["cx"] * sin_t + c["cy"] * cos_t)
+        bbox, ink_bbox = _compute_unrotated_block_bbox(cl, rot_deg)
+        init_pt = round(float(np.median([c["font_size_pt"] for c in cl])), 1)
+        clusters_meta.append(
+            {
+                "cl": cl,
+                "rotation_deg": rot_deg,
+                "bbox": bbox,
+                "ink_bbox": ink_bbox,
+                "text": "\n".join(c["text"] for c in cl),
+                "init_pt": init_pt,
+            }
+        )
+
+    title_flags = _detect_title_flags(clusters_meta, img_w, img_h)
+
+    # 최종 TextBox 생성 (스마트 서체 매칭 + 실제 결정 TTF 기준 폰트 크기 정밀 재보정)
+    textboxes: list[dict[str, Any]] = []
+    for idx, (meta, is_title) in enumerate(zip(clusters_meta, title_flags), start=1):
+        cl = meta["cl"]
+        rot_deg = meta["rotation_deg"]
+        bbox = meta["bbox"]
+        ink_bbox = meta["ink_bbox"]
+        theta = math.radians(rot_deg)
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+
+        bold_votes = sum(1 for c in cl if c["bold"])
+        est_bold = bold_votes >= math.ceil(len(cl) * 0.5)
+        rep_line = max(cl, key=lambda c: len(c["text"]))
+        rep_color = rep_line["color_hex"]
+        avg_ink_h = float(np.median([c["ink_h"] for c in cl]))
+        avg_stroke_ratio = float(np.median([c["stroke_ratio"] for c in cl]))
+        avg_contrast_l = float(np.median([float(c.get("contrast_l", 180.0)) for c in cl]))
+
+        # 역할(role) 추정
+        if is_title:
+            role_hint = "title"
+        elif avg_ink_h >= 22.0:
+            role_hint = "heading"
+        elif len(cl) == 1 and len(rep_line["text"]) <= 12:
+            role_hint = "label"
+        elif len(cl) <= 2 and any("(" in c["text"] for c in cl):
+            role_hint = "caption"
+        else:
+            role_hint = "body"
+
+        # 서체 결정 (auto vs 강제 지정)
+        if font_mode == "auto" and forced_font_info is None:
+            style_info = classify_text_style(
+                ink_mask=rep_line.get("sub_mask"),
+                ink_h=avg_ink_h,
+                is_title=is_title,
+                stroke_ratio=avg_stroke_ratio,
+                role_hint=role_hint,
+                is_bold_hint=est_bold,
+                contrast_l=avg_contrast_l,
+            )
+        else:
+            if forced_font_info is not None:
+                f_name = forced_font_info["family_name"]
+                f_ttf = forced_font_info["ttf_path"]
+                f_id = forced_font_info["font_id"]
+                f_src = "noonnu"
+                f_reason = f"사용자 지정 서체({f_name})"
+            else:
+                f_name = font_family_name or malgun_default["family_name"]
+                f_ttf = font_ttf_path or malgun_default["ttf_path"]
+                f_id = "custom"
+                f_src = "noonnu" if "malgun" not in f_name.lower() else "system"
+                f_reason = f"지정 서체({f_name})"
+            style_info = {
+                "role": role_hint,
+                "detected_style": "gothic",
+                "font_source": f_src,
+                "font_id": f_id,
+                "font_name": f_name,
+                "ttf_path": f_ttf,
+                "bold": True if is_title else est_bold,
+                "font_reason": f_reason,
+            }
+
+        final_ttf = style_info["ttf_path"]
+        final_font_name = style_info["font_name"]
+        final_bold = bool(style_info["bold"])
+
+        # 최종 결정된 실제 TTF 파일로 각 줄의 폰트 크기 정밀 재보정 (원본 1:1 근접 safety_factor=0.995)
+        recalibrated_lines: list[dict[str, Any]] = []
+        for c in cl:
+            re_pt = calibrate_font_size_pt(
+                text=c["text"],
+                ink_h_px=c["ink_h"],
+                ink_w_px=c["ink_w"],
+                slide_height_in=slide_height_in,
+                img_height_px=img_h,
+                font_ttf_path=final_ttf,
+                safety_factor=0.995,
+                is_bold=final_bold,
+            )
+            recalibrated_lines.append(
+                {
+                    "text": c["text"],
+                    "bbox": [int(v) for v in c["bbox"]],
+                    "font_size_pt": float(re_pt),
+                }
+            )
+
+        line_pts = [ln["font_size_pt"] for ln in recalibrated_lines]
+        if len(line_pts) == 1:
+            block_pt = line_pts[0]
+        else:
+            med_pt = float(np.median(line_pts))
+            longest_idx = max(range(len(recalibrated_lines)), key=lambda k: len(recalibrated_lines[k]["text"]))
+            block_pt = round(min(med_pt, recalibrated_lines[longest_idx]["font_size_pt"] * 1.02), 1)
+
+        # 정렬(left / center / right) 정밀 판정 ([ALIGN-01] 4종 규칙 적용)
+        cx_block = bbox[0] + bbox[2] * 0.5
+        if is_title and abs(cx_block - img_w * 0.5) < img_w * 0.08:
+            align = "center"
+        elif len(cl) >= 2:
+            local_cxs = [c["cx"] * cos_t + c["cy"] * sin_t for c in cl]
+            lefts = [lcx - c["poly_w"] * 0.5 for lcx, c in zip(local_cxs, cl)]
+            rights = [lcx + c["poly_w"] * 0.5 for lcx, c in zip(local_cxs, cl)]
+            std_l = float(np.std(lefts))
+            std_c = float(np.std(local_cxs))
+            std_r = float(np.std(rights))
+            # right 정렬은 명백한 우측 정렬일 때만 엄격 허용 (오판 차단)
+            if std_r < 4.0 and std_r < min(std_l, std_c) * 0.4:
+                align = "right"
+            elif std_l <= std_c:
+                align = "left"
+            else:
+                align = "center"
+        else:
+            # 단일 줄: 수직 인접 라벨과 좌측 X 일치 시 무조건 left, 카드 소제목/KPI/중앙 대칭 시 center
+            has_left_aligned_sibling = False
+            if style_info["role"] == "label":
+                for other_m in clusters_meta:
+                    if other_m is meta or len(other_m["cl"]) != 1:
+                        continue
+                    ox, oy, ow, oh = other_m["bbox"]
+                    if abs(ox - bbox[0]) < 10 and 15 <= abs(oy - bbox[1]) <= 160:
+                        has_left_aligned_sibling = True
+                        break
+            if has_left_aligned_sibling:
+                align = "left"
+            elif style_info["role"] in ("heading", "title") or _is_numeric_kpi_text(meta["text"]):
+                align = "center"
+            elif abs(cx_block - img_w * 0.5) < img_w * 0.08:
+                align = "center"
+            else:
+                align = "left"
+
+        # 줄간격 계산
+        if len(cl) >= 2:
+            local_cys = [-c["cx"] * sin_t + c["cy"] * cos_t for c in cl]
+            steps = [b - a for a, b in zip(local_cys[:-1], local_cys[1:]) if b > a]
+            font_px_equiv = max(4.0, block_pt / max(1e-6, pt_per_px))
+            raw_ls = ((float(np.mean(steps)) / font_px_equiv) * 0.80) if steps else 1.15
+            line_spacing = round(float(np.clip(raw_ls, 1.0, 1.38)), 2)
+        else:
+            line_spacing = 1.15
+
+        textboxes.append(
+            {
+                "id": f"txt_{idx:03d}",
+                "text": meta["text"],
+                "bbox": bbox,
+                "ink_bbox": ink_bbox,
+                "rotation_deg": rot_deg,
+                "is_title": bool(is_title),
+                "role": style_info["role"],
+                "detected_style": style_info["detected_style"],
+                "font_source": style_info["font_source"],
+                "font_id": style_info["font_id"],
+                "font_name": final_font_name,
+                "font_reason": style_info["font_reason"],
+                "font_size_pt": float(block_pt),
+                "bold": final_bold,
+                "color_hex": rep_color,
+                "align": align,
+                "line_spacing": line_spacing,
+                "lines": recalibrated_lines,
+                "z_index": 100 + idx,
+            }
+        )
+
+    # [v4.2 Stage C + 단일 슬라이드 Stage B] 멀티라인 한국어 규칙 교정 및 슬라이드 내 자가일관성 보정
+    textboxes = postcorrect_slide_textboxes(textboxes)
+
+    return {
+        "image_width": int(img_w),
+        "image_height": int(img_h),
+        "text_mask_path": saved_mask_path,
+        "texts": textboxes,
+    }
