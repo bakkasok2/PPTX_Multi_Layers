@@ -3500,7 +3500,9 @@ def _extract_scene_3d_objects_v5(
                 ys_u, xs_u = np.where(union_m)
                 uw = int(xs_u.max()) - int(xs_u.min()) + 1
                 uh = int(ys_u.max()) - int(ys_u.min()) + 1
-                max_uw = int(w * 0.74) if union_is_hero else int(w * 0.52)
+                # 수평 연속 구조물(예: 파이프라인 등 높이 <= 0.36H)은 전체 폭 병합 허용
+                is_horiz_band = (uh <= int(h * 0.36)) and (uw / float(max(1, uh)) >= 2.2)
+                max_uw = int(w * 0.96) if is_horiz_band else (int(w * 0.74) if union_is_hero else int(w * 0.52))
                 max_uh = int(h * 0.72) if union_is_hero else int(h * 0.62)
                 if uw > max_uw or uh > max_uh:
                     continue

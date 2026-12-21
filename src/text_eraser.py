@@ -206,11 +206,15 @@ def _refine_text_mask_to_strokes(
     if int(txt_in.sum()) < int(obj_b.sum()) * 0.22:
         return _dilate_bool(txt_in, max(5, dilate_ksize - 2)) & obj_b
 
+    # OCR 박스가 양끝 굵은 글자(예: "1.", ")")를 약간 빠뜨린 경우까지 포함해 내부 획 탐색 (카드 외곽 5px 테두리는 보호)
+    inner_safe = _erode_bool(obj_b, 5)
+    txt_search = txt_in | (_dilate_bool(txt_in, 13) & inner_safe)
+
     lab = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     l_ch = lab[:, :, 0]
 
-    # 형태학적 Close/Open으로 글자 획을 제거한 로컬 표면 밝기 추정 (커널 21x21)
-    k_morph = _ellipse_kernel(21)
+    # 형태학적 Close/Open으로 글자 획을 제거한 로컬 표면 밝기 추정 (굵은 22pt+ 볼드 획까지 덮는 커널 29x29)
+    k_morph = _ellipse_kernel(29)
     l_close = cv2.morphologyEx(l_ch, cv2.MORPH_CLOSE, k_morph)
     l_open = cv2.morphologyEx(l_ch, cv2.MORPH_OPEN, k_morph)
 
@@ -218,8 +222,8 @@ def _refine_text_mask_to_strokes(
     bright_diff = l_ch - l_open
 
     # 어두운 글씨 vs 밝은 글씨 중 우세한 쪽을 선택 (일반적으로 어두운 글씨가 주류)
-    dark_strokes = txt_in & (dark_diff > 10.5)
-    bright_strokes = txt_in & (bright_diff > 14.0)
+    dark_strokes = txt_search & (dark_diff > 10.5)
+    bright_strokes = txt_search & (bright_diff > 14.0)
 
     if int(dark_strokes.sum()) >= int(bright_strokes.sum()) * 0.7:
         strokes = dark_strokes
@@ -231,8 +235,8 @@ def _refine_text_mask_to_strokes(
     if stroke_ratio < 0.035:
         return txt_in
 
-    # 획 주변 안티앨리어싱/그림자까지 100% 감싸도록 패딩
-    refined = _dilate_bool(strokes, dilate_ksize) & _dilate_bool(txt_in, 5) & obj_b
+    # 획 주변 안티앨리어싱/그림자까지 100% 감싸도록 패딩 (내부 안전 영역 내 돌출 글자 포함)
+    refined = _dilate_bool(strokes, dilate_ksize) & (txt_search | _dilate_bool(txt_in, 7)) & obj_b
     return refined
 
 

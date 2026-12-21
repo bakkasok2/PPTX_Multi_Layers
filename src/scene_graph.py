@@ -1700,8 +1700,19 @@ def _align_tile_grids_and_amodal_restore(
     for c_idx, col_nodes in cols_map.items():
         if len(col_nodes) < 2:
             continue
+        # [v5.2.3] 실제로 같은 세로 격자 열을 이루는 타일끼리만 보간
+        # (상단 소형 명판 245px와 하단 전폭 배너 1093px가 같은 열로 묶여 과확장되는 버그 원천 차단)
         widths = [n["bbox"][2] for n in col_nodes]
         heights = [n["bbox"][3] for n in col_nodes]
+        if max(widths) > min(widths) * 1.95:
+            continue
+        ys_sorted = sorted(col_nodes, key=lambda n: n["bbox"][1])
+        max_v_gap = max(
+            ys_sorted[k + 1]["bbox"][1] - (ys_sorted[k]["bbox"][1] + ys_sorted[k]["bbox"][3])
+            for k in range(len(ys_sorted) - 1)
+        )
+        if max_v_gap > max(150, int(np.median(heights) * 2.4)):
+            continue
         med_w = float(np.median(widths))
         med_h = float(np.median(heights))
 
@@ -2087,7 +2098,8 @@ def _detect_connector_arrows(
             for j in range(i + 1, len(diorama_props)):
                 pa, pb = diorama_props[i], diorama_props[j]
                 gap = _bbox_gap_distance(pa["bbox"], pb["bbox"])
-                if gap > int(w * 0.14):
+                # 이미 맞닿은 연속 구조물(예: 수평 파이프 좌/우 조각)은 연결 막대로 자르지 않음
+                if gap < 24 or gap > int(w * 0.14):
                     continue
                 ax1, ay1, ax2, ay2 = _bbox_xywh_to_xyxy(pa["bbox"])
                 bx1, by1, bx2, by2 = _bbox_xywh_to_xyxy(pb["bbox"])
