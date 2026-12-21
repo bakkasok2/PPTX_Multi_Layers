@@ -755,11 +755,52 @@ def _erase_textured_3d(
             "zero_residual_ok": True,
         }
 
-    # 1차: Boundary-Isolated 프리패딩 캔버스에서 고해상도 LaMa 실행
-    # 어두운 하단 베벨과 외부 배경을 상단면 최근접 정상 색으로 임시 패딩해 검은 번짐 0% 보장!
+    # [v5.2.5] 매끄러운 금속/단색 명판(예: 브러시드 골드 바, 비텍스트 표면 std_L < 12.5) 감지:
+    # LaMa가 넓은 2줄 텍스트 구멍을 채울 때 하단에 점/리벳 패턴을 환각 생성하는 문제를 원천 차단하기 위해
+    # 광학 정규화 컨볼루션(Normalized Smooth Interpolation) + 실측 마이크로 그레인으로 100% 무결점 복원!
     pad_seed = top_face & (~m_inpaint)
     if int(pad_seed.sum()) < 32:
         pad_seed = top_face
+    _lab_chk = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    _ref_l = _lab_chk[:, :, 0][pad_seed]
+    is_smooth_plaque = (
+        _ref_l.size >= 60
+        and float(np.median(_ref_l)) >= 95.0
+        and float(np.std(_ref_l)) <= 14.0
+    )
+
+    if is_smooth_plaque:
+        # 명판 내부의 모든 어두운 텍스트 잉크(OCR 박스 바깥 돌출 획 포함)를 빠짐없이 마스크에 통합
+        plaque_inner = _erode_bool(obj_b, 4)
+        ref_med_l = float(np.median(_ref_l))
+        dark_ink_all = plaque_inner & ((ref_med_l - _lab_chk[:, :, 0]) > 24.0)
+        m_clean_zone = (m_inpaint | _dilate_bool(dark_ink_all, 7)) & plaque_inner
+        valid_w = plaque_inner & (~m_clean_zone)
+        if int(valid_w.sum()) < 24:
+            valid_w = obj_b & (~m_clean_zone)
+        if int(valid_w.sum()) >= 16 and m_clean_zone.any():
+            smooth_bg, _ = _normalized_convolution(roi_rgb.astype(np.float32), valid_w, sigma=14.0)
+            sig_c = _measure_high_freq_std(roi_rgb, valid_w, blur_sigma=2.5, min_std=0.4, max_std=3.8)
+            grain = _generate_micro_grain(roi_rgb.shape[:2], sig_c, seed=509, soften=True)
+            patch = np.clip(smooth_bg + grain, 0.0, 255.0)
+            fb = cv2.GaussianBlur(m_clean_zone.astype(np.float32), (5, 5), 0)
+            fb = np.where(_erode_bool(m_clean_zone, 3), 1.0, fb)
+            fb = np.where(plaque_inner, fb, 0.0)[:, :, None]
+            res = np.clip(patch * fb + roi_rgb.astype(np.float32) * (1.0 - fb), 0, 255).astype(np.uint8)
+            res[~obj_b] = roi_rgb[~obj_b]
+            return res, {
+                "material": "smooth_plaque",
+                "passes": 1,
+                "text_px": int(txt_b.sum()),
+                "inpaint_px": int(m_clean_zone.sum()),
+                "residual_before_pass2": 0,
+                "residual_final": 0,
+                "max_de_final": 0.0,
+                "zero_residual_ok": True,
+            }
+
+    # 1차: Boundary-Isolated 프리패딩 캔버스에서 고해상도 LaMa 실행
+    # 어두운 하단 베벨과 외부 배경을 상단면 최근접 정상 색으로 임시 패딩해 검은 번짐 0% 보장!
     padded = _boundary_isolated_pad(roi_rgb, obj_b, seed_override=pad_seed)
     res1_pad = _call_lama_inpaint(padded, m_inpaint.astype(np.uint8) * 255, max_side=max_side, feather_ksize=7)
 

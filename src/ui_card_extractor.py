@@ -1388,6 +1388,32 @@ def _extract_3d_tiles_batch(
     results: list[dict[str, Any]] = []
     for rec in records:
         x1, y1, x2, y2 = rec["x1"], rec["y1"], rec["x2"], rec["y2"]
+        # [v5.2.5] 밝은 명판(금색 바 등)이 어두운 배경/구분선까지 과확장된 경우 좌·우 어두운 여백 정밀 트리밍
+        if (x2 - x1) >= 80 and (y2 - y1) >= 24:
+            sub_l_map = maps["lab"][y1 + 4 : max(y1 + 5, y2 - 4), x1:x2, 0]
+            sub_t_map = (
+                solid_text_mask[y1 + 4 : max(y1 + 5, y2 - 4), x1:x2] < 127
+                if solid_text_mask is not None
+                else np.ones(sub_l_map.shape, dtype=bool)
+            )
+            col_l = np.median(sub_l_map, axis=0)
+            core_l_vals = sub_l_map[sub_t_map] if int(sub_t_map.sum()) >= 30 else sub_l_map.ravel()
+            p75_l = float(np.percentile(core_l_vals, 75)) if core_l_vals.size > 0 else 0.0
+            if p75_l >= 95.0:
+                dark_thr = p75_l - 50.0
+                # 우측에서 안쪽으로 어두운 배경 띠 제거
+                trim_r = len(col_l)
+                while trim_r > 40 and float(col_l[trim_r - 1]) < dark_thr:
+                    trim_r -= 1
+                if len(col_l) - trim_r >= 8:
+                    x2 = x1 + trim_r + 2
+                # 좌측에서 안쪽으로 어두운 배경 띠 제거
+                trim_l = 0
+                while trim_l < (x2 - x1) - 40 and float(col_l[trim_l]) < dark_thr:
+                    trim_l += 1
+                if trim_l >= 8:
+                    x1 = x1 + max(0, trim_l - 2)
+                x1, y1, x2, y2 = _clip_bbox_xyxy(x1, y1, x2, y2, w, h)
         radius = rec["radius"]
         alpha_f = _draw_rounded_rect_alpha(h, w, x1, y1, x2, y2, radius)
         mask_u8 = (alpha_f >= 0.5).astype(np.uint8) * 255
