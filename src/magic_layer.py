@@ -4454,6 +4454,7 @@ def separate_slide_layers(
     text_mask_path: str | None,
     output_dir: str,
     slide_index: int = 1,
+    engine_mode: str = "auto",
 ) -> dict[str, Any]:
     """슬라이드 1장 이미지에서 순수 배경(L0) + 계층적 비중복 개체(L1~L3) RGBA PNG들을 분리 저장한다."""
     t0 = time.perf_counter()
@@ -4489,45 +4490,103 @@ def separate_slide_layers(
     if not saved_text_mask.exists():
         imwrite_unicode(saved_text_mask, solid_text_mask)
 
-    # Step 2: 공용 모델 추론 + v5.0 Scene Graph 구축 (중복 추론 0)
+    # Step 2: 공용 모델 추론 + v6.0 Universal Slide Reader 라우팅 (중복 추론 0)
     isnet_prob = _run_isnet_saliency(img_rgb)
     fastsam_raw = _run_fastsam_raw(img_rgb, conf=0.25)
 
+    v6_understanding: dict[str, Any] | None = None
+    v6_understanding_path: str | None = None
+    v6_clean_bg_rgb: np.ndarray | None = None
+    v6_qa_report: dict[str, Any] | None = None
+    routing_mode = "scene_3d_legacy"
+
+    if engine_mode != "v5":
+        try:
+            from src.slide_reader import analyze_slide, save_understanding_json
+
+            v6_understanding = analyze_slide(
+                img_rgb,
+                texts,
+                solid_text_mask,
+                wm_mask=wm_mask,
+                fastsam_raw=fastsam_raw,
+                isnet_prob=isnet_prob,
+                engine_mode=engine_mode,
+            )
+            routing_mode = str(v6_understanding.get("routing_mode", "scene_3d_legacy"))
+            u_file = out_dir / "slide_understanding.json"
+            save_understanding_json(v6_understanding, u_file)
+            v6_understanding_path = str(u_file)
+            logger.info(
+                "Slide %d v6.0 라우팅: mode=%s, archetype=%s, regions=%d",
+                slide_index,
+                routing_mode,
+                v6_understanding.get("layout_archetype"),
+                len(v6_understanding.get("regions") or []),
+            )
+        except Exception as e:
+            logger.warning("v6.0 Slide Reader 실행 실패(기존 v5 경로 폴백): %s", e)
+            v6_understanding = None
+            routing_mode = "scene_3d_legacy"
+
     scene_graph: dict[str, Any] | None = None
     scene_graph_path: str | None = None
-    try:
-        from src.scene_graph import build_scene_graph
-
-        scene_graph = build_scene_graph(
-            img_rgb,
-            texts,
-            solid_text_mask,
-            fastsam_raw=fastsam_raw,
-            isnet_prob=isnet_prob,
-        )
-        if isinstance(scene_graph, dict):
-            sg_file = out_dir / "scene_graph.json"
-            write_json(sg_file, scene_graph)
-            scene_graph_path = str(sg_file)
-    except Exception as e:
-        logger.warning("Scene Graph 구축 실패(기존 감지기 폴백): %s", e)
-        scene_graph = None
-
-    base_info = _build_base_info_from_scene_graph(img_rgb, solid_text_mask, scene_graph) if scene_graph is not None else None
-    if base_info is None and (scene_graph is None or scene_graph.get("scene_type") != "scene_3d"):
-        base_info = _detect_base_surface_candidate(img_rgb, solid_text_mask)
-    has_base_surface = base_info is not None
-    scene_type = (
-        str(scene_graph.get("scene_type"))
-        if isinstance(scene_graph, dict) and scene_graph.get("scene_type")
-        else ("book_light" if has_base_surface else "scene_3d")
-    )
+    base_info: dict[str, Any] | None = None
+    has_base_surface = False
+    scene_type = "scene_3d"
 
     final_items: list[dict[str, Any]] = []
     all_objects_mask = np.zeros((h, w), dtype=np.uint8)
     scene_3d_aux_masks: dict[str, np.ndarray] = {}
 
-    if has_base_surface and base_info is not None:
+    if routing_mode == "universal_v6" and v6_understanding is not None:
+        from src.universal_extractor import extract_universal_layers
+
+        v6_items, v6_clean_bg_rgb, v6_qa_report = extract_universal_layers(
+            img_rgb,
+            v6_understanding,
+            texts,
+            solid_text_mask,
+            wm_mask,
+            isnet_prob,
+            fastsam_raw,
+        )
+        scene_type = f"v6_{v6_understanding.get('layout_archetype', 'universal')}"
+        for it in v6_items:
+            all_objects_mask = np.maximum(all_objects_mask, it["mask"])
+            final_items.append(it)
+    else:
+        try:
+            from src.scene_graph import build_scene_graph
+
+            scene_graph = build_scene_graph(
+                img_rgb,
+                texts,
+                solid_text_mask,
+                fastsam_raw=fastsam_raw,
+                isnet_prob=isnet_prob,
+            )
+            if isinstance(scene_graph, dict):
+                sg_file = out_dir / "scene_graph.json"
+                write_json(sg_file, scene_graph)
+                scene_graph_path = str(sg_file)
+        except Exception as e:
+            logger.warning("Scene Graph 구축 실패(기존 감지기 폴백): %s", e)
+            scene_graph = None
+
+        base_info = _build_base_info_from_scene_graph(img_rgb, solid_text_mask, scene_graph) if scene_graph is not None else None
+        if base_info is None and (scene_graph is None or scene_graph.get("scene_type") != "scene_3d"):
+            base_info = _detect_base_surface_candidate(img_rgb, solid_text_mask)
+        has_base_surface = base_info is not None
+        scene_type = (
+            str(scene_graph.get("scene_type"))
+            if isinstance(scene_graph, dict) and scene_graph.get("scene_type")
+            else ("book_light" if has_base_surface else "scene_3d")
+        )
+
+    if routing_mode == "universal_v6":
+        pass
+    elif has_base_surface and base_info is not None:
         # [BOOK / SURFACE 모드] Scene Graph + Amodal Top-Down Peeling (L3 -> book_prop -> L2 -> L1 -> L0)
         is_dark_book = bool(base_info.get("is_dark", False))
         sg_nodes = (scene_graph.get("nodes") or []) if isinstance(scene_graph, dict) else []
@@ -4956,7 +5015,8 @@ def separate_slide_layers(
         obj_path = objects_dir / f"{obj_id}.png"
         save_pil_rgba(obj_path, Image.fromarray(cropped_rgba, mode="RGBA"))
 
-        parent_id = l1_assigned_id if (item["layer_level"] == 2 and l1_assigned_id is not None) else item.get("parent_id")
+        _lvl = int(item.get("layer_level", 2))
+        parent_id = l1_assigned_id if (_lvl == 2 and l1_assigned_id is not None) else item.get("parent_id")
 
         # [v3.0 + v4.0 qa_cross_bg 연동 메타데이터] source_bg 및 has_intentional_white 자동 판별
         if tier in ("diagram_icon", "content_card", "book_prop") and has_base_surface:
@@ -4975,8 +5035,8 @@ def separate_slide_layers(
         objects_meta.append(
             {
                 "id": obj_id,
-                "label": item["label"],
-                "layer_level": int(item["layer_level"]),
+                "label": str(item.get("label") or tier),
+                "layer_level": _lvl,
                 "layer_tier": tier,
                 "parent_id": parent_id,
                 "image_path": str(obj_path),
@@ -4989,7 +5049,16 @@ def separate_slide_layers(
         )
 
     # Step 7 (L0): 순수 배경 복원 (접촉 그림자까지 +22px 충분히 확장해 직사각형 seam 0%)
-    if not has_base_surface:
+    bg_mask_path = out_dir / "bg_removal_mask.png"
+    if routing_mode == "universal_v6" and v6_clean_bg_rgb is not None:
+        imwrite_unicode(bg_mask_path, np.maximum(all_objects_mask, solid_text_mask))
+        clean_bg_rgb = v6_clean_bg_rgb
+        bg_meta = {
+            "bg_type": "universal_v6_clean_bg",
+            "routing_mode": routing_mode,
+            "qa_report": v6_qa_report or {},
+        }
+    elif not has_base_surface:
         # [v5.0 scene_3d 순수 빈 책상 배경 복원]
         # 추출 성공/탈락 여부와 무관하게 scene_graph의 모든 중앙 콘텐츠 + all_objects_mask 강제 합집합
         # [v5.2.4] 어두운 평면 인포그래픽 배경(L < 48, 예: 다크 가죽/네이비 슬라이드) 감지:
@@ -5129,6 +5198,8 @@ def separate_slide_layers(
         "bg_meta": bg_meta,
         "watermark_removed": bool(watermark_removed),
         "scene_type": scene_type,
+        "routing_mode": routing_mode,
         "scene_graph_path": scene_graph_path,
+        "slide_understanding_path": v6_understanding_path,
         "objects": objects_meta,
     }
