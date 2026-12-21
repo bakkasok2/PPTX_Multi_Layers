@@ -148,8 +148,8 @@ def _get_birefnet() -> Any | None:
     model_path = MODELS_DIR / "birefnet-general-lite.onnx"
     if not model_path.exists() or model_path.stat().st_size < 10_000_000:
         try:
-            biref_url = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/birefnet-general-lite.onnx"
-            logger.info("BiRefNet-general-lite ONNX 모델 자동 다운로드 중...")
+            biref_url = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx"
+            logger.info("BiRefNet-general-lite ONNX 모델 자동 다운로드 중 (224MB)...")
             MODELS_DIR.mkdir(parents=True, exist_ok=True)
             tmp_path = model_path.with_suffix(".onnx.tmp")
             urllib.request.urlretrieve(biref_url, str(tmp_path))
