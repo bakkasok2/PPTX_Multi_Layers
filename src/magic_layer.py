@@ -4504,20 +4504,32 @@ def _restore_symmetric_br_corner(
     hp_bl = np.linalg.norm(lab_bl - cv2.GaussianBlur(lab_bl, (0, 0), 14.0), axis=2)
     e_bl_br = _edge_struct(bl_to_br)
 
-    # 외곽 프레임이 존재하는 하단/우측 모서리 안전 대역(하단 52px 또는 우측 52px)으로 한정해 내부 콘텐츠 복사 0% 보장
+    # 외곽 프레임이 존재하는 하단/우측 안전 대역(하단·우측 40px 띠 + 우하단 모서리 96x96 곡선 장식 구역)
     outer_l_zone = np.zeros((ch, cw), dtype=bool)
-    rim_w = min(56, max(36, int(min(h, w) * 0.072)))
+    rim_w = min(42, max(28, int(min(h, w) * 0.055)))
+    corner_sq = min(ch, cw, max(84, int(min(h, w) * 0.13)))
     outer_l_zone[ch - rim_w :, :] = True
     outer_l_zone[:, cw - rim_w :] = True
+    outer_l_zone[ch - corner_sq :, cw - corner_sq :] = True
 
     frame_px = outer_l_zone & ((hp_bl > 14.0) | (e_bl_br > 14.0))
 
+    # 워터마크/배경복원(wm_dil)으로 우하단 모서리 곡선·테두리가 지워진 모든 누락 픽셀 자동 포착
     wm_br = cv2.dilate(
         (wm_mask[h - ch : h, w - cw : w] > 127).astype(np.uint8) * 255,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (39, 39)),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65)),
         iterations=1,
     ) > 127
-    restore_mask = frame_px & wm_br
+    br_cur_u8 = target_rgb[h - ch : h, w - cw : w]
+    lab_cur = cv2.cvtColor(br_cur_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hp_cur = np.linalg.norm(lab_cur - cv2.GaussianBlur(lab_cur, (0, 0), 14.0), axis=2)
+    e_cur = _edge_struct(br_cur_u8)
+    missing_in_br = (hp_cur < 10.0) & (e_cur < 10.0)
+
+    # 모서리 96x96 구역 내 누락된 대칭 프레임 또는 워터마크 확장 영역 내 대칭 프레임 복원
+    corner_zone_br = np.zeros((ch, cw), dtype=bool)
+    corner_zone_br[ch - corner_sq :, cw - corner_sq :] = True
+    restore_mask = frame_px & (wm_br | (corner_zone_br & missing_in_br))
     if int(restore_mask.sum()) < 20:
         return target_rgb, False
 
