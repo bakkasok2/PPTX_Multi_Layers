@@ -4448,6 +4448,119 @@ def _synthesize_clean_background(
 # =============================================================================
 
 
+def _restore_symmetric_br_corner(
+    orig_rgb: np.ndarray,
+    target_rgb: np.ndarray,
+    wm_mask: np.ndarray,
+) -> tuple[np.ndarray, bool]:
+    """[v6.1.1] 좌상단·우상단·좌하단 3개 모서리가 대칭 프레임/장식을 공유할 때,
+    우하단 NotebookLM 워터마크 제거로 잘린 모서리 테두리·장식을 대칭 복원한다.
+    """
+    h, w = orig_rgb.shape[:2]
+    if wm_mask is None or int((wm_mask > 127).sum()) == 0:
+        return target_rgb, False
+
+    # 1) 90x90 타이트 외곽 코너에서 TL/TR/BL 3개 모서리의 구조 대칭성(±6px 시프트 허용) 검증
+    c_sz = max(72, min(100, int(min(h, w) * 0.13)))
+    if c_sz * 2 >= min(h, w):
+        return target_rgb, False
+
+    def _edge_struct(patch: np.ndarray) -> np.ndarray:
+        g = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        mag = np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))
+        return cv2.GaussianBlur(np.maximum(0.0, mag - 18.0), (5, 5), 1.2)
+
+    e_tl = _edge_struct(orig_rgb[0:c_sz, 0:c_sz])
+    e_tr = _edge_struct(orig_rgb[0:c_sz, w - c_sz : w][:, ::-1])
+    e_bl = _edge_struct(orig_rgb[h - c_sz : h, 0:c_sz][::-1, :])
+
+    # 3개 기준 모서리에 실제 장식/테두리 구조가 존재하는지 확인 (빈 단색 모서리 제외)
+    if float((e_tl > 10.0).mean()) < 0.04 or float((e_bl > 10.0).mean()) < 0.04 or float((e_tr > 10.0).mean()) < 0.04:
+        return target_rgb, False
+
+    def _mcorr(a: np.ndarray, b: np.ndarray, pad: int = 6) -> float:
+        tpl = a[pad:-pad, pad:-pad]
+        if tpl.size == 0 or float(tpl.std()) < 1e-4:
+            return 0.0
+        res = cv2.matchTemplate(b, tpl, cv2.TM_CCOEFF_NORMED)
+        return float(res.max())
+
+    c_tl_tr = _mcorr(e_tl, e_tr)
+    c_tl_bl = _mcorr(e_tl, e_bl)
+    c_tr_bl = _mcorr(e_tr, e_bl)
+    if min(c_tl_tr, c_tl_bl, c_tr_bl) < 0.45 or c_tr_bl < 0.65:
+        return target_rgb, False
+
+    # 2) 워터마크 제거로 지워진 우하단 영역(+20px 여유)에서 좌하단(수평반전)의 프레임·모서리 정밀 이식
+    #    (좌하단은 같은 하단 조명과 동일한 하단 테두리 y좌표를 공유하므로 이음새가 가장 자연스러움)
+    cw = max(180, min(300, int(w * 0.24)))
+    ch = max(72, min(130, int(h * 0.16)))
+    if cw * 2 >= w or ch * 2 >= h:
+        return target_rgb, False
+
+    bl_to_br = orig_rgb[h - ch : h, 0:cw][:, ::-1]
+    # 좌하단 수평반전의 고주파 테두리/장식 픽셀 추출 (외곽 테두리 띠만 정확히 추출, 내부 본문/박스 제외)
+    lab_bl = cv2.cvtColor(bl_to_br, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hp_bl = np.linalg.norm(lab_bl - cv2.GaussianBlur(lab_bl, (0, 0), 14.0), axis=2)
+    e_bl_br = _edge_struct(bl_to_br)
+
+    # 외곽 프레임이 존재하는 하단/우측 모서리 안전 대역(하단 52px 또는 우측 52px)으로 한정해 내부 콘텐츠 복사 0% 보장
+    outer_l_zone = np.zeros((ch, cw), dtype=bool)
+    rim_w = min(56, max(36, int(min(h, w) * 0.072)))
+    outer_l_zone[ch - rim_w :, :] = True
+    outer_l_zone[:, cw - rim_w :] = True
+
+    frame_px = outer_l_zone & ((hp_bl > 14.0) | (e_bl_br > 14.0))
+
+    wm_br = cv2.dilate(
+        (wm_mask[h - ch : h, w - cw : w] > 127).astype(np.uint8) * 255,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (39, 39)),
+        iterations=1,
+    ) > 127
+    restore_mask = frame_px & wm_br
+    if int(restore_mask.sum()) < 20:
+        return target_rgb, False
+
+    # 기존 우하단 살아있는 테두리와의 1~3px 수평 미세 정렬(우측 상단 20px 구간 매칭)
+    dx_shift = 0
+    try:
+        top_ref = _edge_struct(target_rgb[h - ch : h - ch + 28, w - rim_w : w])
+        top_tpl = _edge_struct(bl_to_br[0:28, cw - rim_w : cw])
+        if top_ref.shape == top_tpl.shape and top_tpl.shape[1] > 14 and float(top_tpl.std()) > 1e-4:
+            r_mat = cv2.matchTemplate(top_ref, top_tpl[:, 4:-4], cv2.TM_CCOEFF_NORMED)
+            best_x = int(np.argmax(r_mat[0]))
+            dx_shift = best_x - 4
+            if abs(dx_shift) > 4:
+                dx_shift = 0
+    except Exception:
+        dx_shift = 0
+
+    if dx_shift != 0:
+        m_aff = np.float32([[1, 0, dx_shift], [0, 1, 0]])
+        bl_to_br = cv2.warpAffine(bl_to_br, m_aff, (cw, ch), borderMode=cv2.BORDER_REPLICATE)
+        restore_mask = cv2.warpAffine(restore_mask.astype(np.uint8) * 255, m_aff, (cw, ch)) > 127
+
+    restore_dil = cv2.dilate(
+        restore_mask.astype(np.uint8) * 255,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+        iterations=1,
+    ) > 127
+    alpha = cv2.GaussianBlur(restore_dil.astype(np.float32), (3, 3), 0.7)
+    alpha[restore_mask] = np.maximum(alpha[restore_mask], 0.96)
+    alpha3 = alpha[:, :, None]
+
+    out = target_rgb.copy()
+    br_cur = out[h - ch : h, w - cw : w].astype(np.float32)
+    out[h - ch : h, w - cw : w] = np.clip(
+        bl_to_br.astype(np.float32) * alpha3 + br_cur * (1.0 - alpha3), 0, 255
+    ).astype(np.uint8)
+    logger.info(
+        "우하단 대칭 모서리 복원 완료 (corr=%.2f/%.2f/%.2f, dx=%d, px=%d)",
+        c_tl_tr, c_tl_bl, c_tr_bl, dx_shift, int(restore_mask.sum()),
+    )
+    return out, True
+
+
 def separate_slide_layers(
     image_path: str,
     texts: list[dict[str, Any]],
@@ -4466,6 +4579,7 @@ def separate_slide_layers(
 
     img_bgr = imread_unicode(image_path, cv2.IMREAD_COLOR)
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    orig_rgb_raw = img_rgb.copy()
     h, w = img_rgb.shape[:2]
 
     # Step 1 (L4): 텍스트 Solid/Tight Mask + 워터마크 마스크 (NotebookLM 글자+좌측 로고 선제 제거)
@@ -4486,6 +4600,7 @@ def separate_slide_layers(
         )
         img_rgb = img_rgb.copy()
         img_rgb[ry0:ry1, rx0:rx1] = roi_wm_clean
+        img_rgb, _ = _restore_symmetric_br_corner(orig_rgb_raw, img_rgb, wm_mask)
     saved_text_mask = out_dir / "text_mask.png"
     if not saved_text_mask.exists():
         imwrite_unicode(saved_text_mask, solid_text_mask)
@@ -5173,6 +5288,11 @@ def separate_slide_layers(
         imwrite_unicode(bg_mask_path, bg_remove_mask)
 
         clean_bg_rgb, bg_meta = _synthesize_clean_background(img_rgb, bg_remove_mask, has_base_surface=has_base_surface)
+
+    if watermark_removed and int((wm_mask > 127).sum()) > 0:
+        clean_bg_rgb, _br_restored = _restore_symmetric_br_corner(orig_rgb_raw, clean_bg_rgb, wm_mask)
+        if _br_restored and isinstance(bg_meta, dict):
+            bg_meta["symmetric_br_corner_restored"] = True
 
     bg_path = out_dir / "background.png"
     imwrite_unicode(bg_path, cv2.cvtColor(clean_bg_rgb, cv2.COLOR_RGB2BGR))
