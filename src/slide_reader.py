@@ -287,7 +287,7 @@ def _decide_routing_mode(
 
 def _filter_open_decor_lines(decor_u8: np.ndarray) -> np.ndarray:
     """decor_line_mask에서 닫힌 루프(프레임 카드·원형 허브 네트워크)를 보호하고
-    순수 개방형 1D 구분선/밑줄만 추출한다."""
+    순수 개방형 1D 구분선/밑줄 및 열린 꺾은선(>/ㄱ/ㄴ)만 추출한다."""
     if int((decor_u8 > 127).sum()) == 0:
         return decor_u8
     out = np.zeros_like(decor_u8)
@@ -295,10 +295,6 @@ def _filter_open_decor_lines(decor_u8: np.ndarray) -> np.ndarray:
     for i in range(1, n_labels):
         x, y, bw, bh, area = [int(v) for v in stats[i]]
         if area < 12:
-            continue
-        aspect = max(bw, bh) / float(max(1, min(bw, bh)))
-        if aspect < 4.0:
-            # 사각형 프레임이나 원형 네트워크 등 2D 구조물은 구분선 차단에 넣지 않음
             continue
         roi = (labels[y : y + bh, x : x + bw] == i).astype(np.uint8) * 255
         cnts, hier = cv2.findContours(roi, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
@@ -308,7 +304,26 @@ def _filter_open_decor_lines(decor_u8: np.ndarray) -> np.ndarray:
                 if int(hier[0][ci][3]) >= 0 and float(cv2.contourArea(cnt)) >= 200.0:
                     has_closed_hole = True
                     break
-        if not has_closed_hole:
+        if has_closed_hole:
+            # 닫힌 프레임이나 원형 허브는 내부 홀 >= 1개이므로 100% 보호
+            continue
+
+        # 1px 패딩 후 거리 변환으로 선분 반폭(max_half_w) 계산
+        roi_pad = cv2.copyMakeBorder(roi, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        dist = cv2.distanceTransform(roi_pad, cv2.DIST_L2, 5)
+        max_half_w = float(dist.max())
+        if max_half_w > 6.5:
+            continue
+
+        aspect = max(bw, bh) / float(max(1, min(bw, bh)))
+        fill_ratio = float(area) / float(max(1, bw * bh))
+        perim = 0.0
+        for ci, cnt in enumerate(cnts):
+            if hier is None or int(hier[0][ci][3]) < 0:
+                perim += float(cv2.arcLength(cnt, True))
+        avg_stroke_w = (2.0 * float(area)) / max(1.0, perim)
+
+        if (aspect >= 4.0) or (fill_ratio < 0.22 and avg_stroke_w <= 7.5):
             out[labels == i] = 255
     return out
 
@@ -624,35 +639,62 @@ def _detect_framed_cards(
     is_dark_bg = bool((global_ctx.capabilities or {}).get("is_dark_bg", False))
 
     # 1) 경계선/테두리 응답 맵 구축 (M_barrier, 대형 패널, 텍스트 영역 모두 제외해 텍스트 줄 프레임 오탐 0%!)
-    txt_dil7 = cv2.dilate(txt_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127
-    de_line = (de_bg >= max(11.0, noise_floor * 2.1)) & (~txt_dil7)
-    sx = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3))
-    sy = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3))
-    edge_h = (sy >= 22.0) | de_line
-    edge_v = (sx >= 22.0) | de_line
+    # txt_dil5(5x5)로 얇은 블루프린트 테두리 침식 완화 + 배경 질감(가죽/종이 결) Sobel 노이즈 차단
+    txt_dil5 = cv2.dilate(txt_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+    de_line = (de_bg >= max(11.0, noise_floor * 2.1)) & (~txt_dil5)
+    gray_s = cv2.GaussianBlur(gray_f, (3, 3), 0.8)
+    sx = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3))
+    sy = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3))
+    sobel_thr = max(22.0, noise_floor * 3.5)
+    de_edge_gate = de_bg >= max(8.0, noise_floor * 1.3)
+    edge_h = ((sy >= sobel_thr) & de_edge_gate) | de_line
+    edge_v = ((sx >= sobel_thr) & de_edge_gate) | de_line
 
-    excl = m_barrier | (panel_union > 127) | txt_dil7
+    excl = m_barrier | (panel_union > 127) | txt_dil5
     edge_h[excl] = False
     edge_v[excl] = False
 
     min_h_len = max(36, int(w * 0.045))
     min_v_len = max(24, int(h * 0.035))
 
-    h_u8 = cv2.morphologyEx(
+    # MORPH_OPEN 직전 1D 미세 끊김(1~4px) 보강 (15px 박스 간격은 절대 미연결)
+    edge_h_u8 = cv2.morphologyEx(
         edge_h.astype(np.uint8) * 255,
+        cv2.MORPH_CLOSE,
+        np.ones((1, 5), np.uint8),
+    )
+    edge_v_u8 = cv2.morphologyEx(
+        edge_v.astype(np.uint8) * 255,
+        cv2.MORPH_CLOSE,
+        np.ones((5, 1), np.uint8),
+    )
+
+    h_u8 = cv2.morphologyEx(
+        edge_h_u8,
         cv2.MORPH_OPEN,
         np.ones((1, min_h_len), np.uint8),
     )
     v_u8 = cv2.morphologyEx(
-        edge_v.astype(np.uint8) * 255,
+        edge_v_u8,
         cv2.MORPH_OPEN,
         np.ones((min_v_len, 1), np.uint8),
     )
 
+    # 단일 폐곡선 연결 성분(conn_labels) 사전 구축 (서로 다른 두 박스 외벽 오페어링 차단)
+    # 1D 직선 세그먼트(hv_u8) + 고대비 경계만 사용해 가죽 결 잡음이 박스 간 빈 틈(gutter)을 잇지 않도록 보호
+    hv_u8 = cv2.bitwise_or(h_u8, v_u8)
+    border_any = (de_line | (((sx >= sobel_thr) | (sy >= sobel_thr)) & de_edge_gate)) & (~m_barrier) & (~txt_dil5)
+    border_strong = ((hv_u8 > 127) | (de_bg >= max(16.0, noise_floor * 2.6))) & (~m_barrier) & (~txt_dil5) & (~(panel_union > 127))
+    frame_conn_u8 = cv2.morphologyEx(
+        border_strong.astype(np.uint8) * 255,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
+    )
+    _, conn_labels = cv2.connectedComponents(frame_conn_u8, connectivity=8)
+
     # 2) 후보 직사각형 수집: (A) H/V 합집합 컨투어 + (B) H/V 세그먼트 교차 쌍
     cand_bboxes: list[list[int]] = []
 
-    hv_u8 = cv2.bitwise_or(h_u8, v_u8)
     hv_closed = cv2.morphologyEx(
         hv_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
     )
@@ -666,11 +708,21 @@ def _detect_framed_cards(
     # (B) 수평/수직 세그먼트 쌍 조합 (상단 타이틀 텍스트로 윗변이 살짝 끊긴 프레임 복구!)
     h_segs = _extract_straight_segments(h_u8, "h", min_len=min_h_len)
     v_segs = _extract_straight_segments(v_u8, "v", min_len=min_v_len)
-    # 수직 쌍(left, right) 기준으로 상/하 경계 탐색
+    # 수직 쌍(left, right) 기준으로 상/하 경계 탐색 (동일 conn_labels일 때만 페어링!)
     v_segs.sort(key=lambda s: s[0])
+    v_lbl: list[int] = []
+    for vx, vy1, vy2 in v_segs:
+        v_strip = conn_labels[max(0, vy1) : min(h, vy2 + 1), max(0, vx - 2) : min(w, vx + 3)]
+        nz = v_strip[v_strip > 0]
+        v_lbl.append(int(np.bincount(nz).argmax()) if nz.size > 0 else 0)
+
     for i in range(len(v_segs)):
+        if v_lbl[i] == 0:
+            continue
         lx, ly1, ly2 = v_segs[i]
         for j in range(i + 1, len(v_segs)):
+            if v_lbl[i] != v_lbl[j]:
+                continue
             rx, ry1, ry2 = v_segs[j]
             bw = rx - lx + 1
             if bw < min_h_len or bw > int(w * 0.92):
@@ -688,10 +740,8 @@ def _detect_framed_cards(
                 if 0.010 <= ratio < 0.62:
                     cand_bboxes.append([int(lx), int(ty), int(bw), int(bh)])
 
-    # 후보 중복 사전 제거 (면적 큰 순서 또는 유사 박스 병합)
-    border_any = (de_line | (sx >= 20.0) | (sy >= 20.0)) & (~m_barrier) & (~txt_dil7)
     txt_bool = txt_u8 > 127
-    txt_dil = cv2.dilate(txt_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+    txt_dil = txt_dil5
 
     framed_cards: list[dict[str, Any]] = []
     for bbox in cand_bboxes:
@@ -741,6 +791,62 @@ def _detect_framed_cards(
         if min(cov_top, cov_bot, cov_left, cov_right) < 0.65:
             continue
 
+        # 단일 폐곡선 연결 성분(conn_labels) 4변 일치 검증
+        c_top = conn_labels[max(0, y1 - band) : min(h, y1 + band + 1), x1 : x2 + 1]
+        c_bot = conn_labels[max(0, y2 - band) : min(h, y2 + band + 1), x1 : x2 + 1]
+        c_left = conn_labels[y1 : y2 + 1, max(0, x1 - band) : min(w, x1 + band + 1)]
+        c_right = conn_labels[y1 : y2 + 1, max(0, x2 - band) : min(w, x2 + band + 1)]
+
+        blr_vals = np.concatenate([
+            c_bot[c_bot > 0],
+            c_left[c_left > 0],
+            c_right[c_right > 0],
+        ])
+        if blr_vals.size == 0:
+            continue
+        dom_lbl = int(np.bincount(blr_vals).argmax())
+        if dom_lbl == 0:
+            continue
+
+        conn_top_hit = np.any(c_top == dom_lbl, axis=0) if c_top.size > 0 else np.zeros(1, dtype=bool)
+        conn_bot_hit = np.any(c_bot == dom_lbl, axis=0) if c_bot.size > 0 else np.zeros(1, dtype=bool)
+        conn_left_hit = np.any(c_left == dom_lbl, axis=1) if c_left.size > 0 else np.zeros(1, dtype=bool)
+        conn_right_hit = np.any(c_right == dom_lbl, axis=1) if c_right.size > 0 else np.zeros(1, dtype=bool)
+
+        ccov_top = float(conn_top_hit.mean())
+        ccov_bot = float(conn_bot_hit.mean())
+        ccov_left = float(conn_left_hit.mean())
+        ccov_right = float(conn_right_hit.mean())
+
+        if min(ccov_top, ccov_bot, ccov_left, ccov_right) < 0.52:
+            top_conn_ok = False
+            if min(ccov_bot, ccov_left, ccov_right) >= 0.62:
+                top_txt = txt_dil[max(0, y1 - band) : min(h, y1 + band + 1), x1 : x2 + 1]
+                top_txt_col = np.any(top_txt, axis=0) if top_txt.size > 0 else np.zeros_like(conn_top_hit)
+                non_txt_cols = ~top_txt_col
+                if int(non_txt_cols.sum()) >= max(16, int(bw * 0.35)):
+                    if float(conn_top_hit[non_txt_cols].mean()) >= 0.52:
+                        top_conn_ok = True
+            if not top_conn_ok:
+                continue
+
+        # 거주성 검증 (Room Occupancy): 내부(inset 6px)에 텍스트도 없고 그래픽도 없는 텅 빈 허공 방 기각
+        occ_pad = 6
+        oy1, oy2 = min(h - 1, y1 + occ_pad), max(y1 + occ_pad + 1, y2 - occ_pad)
+        ox1, ox2 = min(w - 1, x1 + occ_pad), max(x1 + occ_pad + 1, x2 - occ_pad)
+        if oy2 <= oy1 + 2 or ox2 <= ox1 + 2:
+            continue
+        txt_in = int(txt_bool[oy1:oy2, ox1:ox2].sum())
+        occ_non_txt = ~txt_dil[oy1:oy2, ox1:ox2]
+        occ_de = de_bg[oy1:oy2, ox1:ox2]
+        occ_de_thr = max(18.0, noise_floor * 2.5)
+        if int(occ_non_txt.sum()) > 0:
+            occ_gfx_ratio = float((occ_de[occ_non_txt] >= occ_de_thr).mean())
+        else:
+            occ_gfx_ratio = 0.0
+        if txt_in < 20 and occ_gfx_ratio < 0.03:
+            continue
+
         # 내부 중공 검증 (솔리드 패널이 아닌 닫힌 프레임인지 확인)
         pad_in = max(6, min(14, min(bw, bh) // 6))
         iy1, iy2 = min(h - 1, y1 + pad_in), max(y1 + pad_in + 1, y2 - pad_in)
@@ -764,7 +870,9 @@ def _detect_framed_cards(
             float(np.percentile(de_bg[y1 : y2 + 1, max(0, x2 - 2) : min(w, x2 + 3)], 75)),
         ]
         perim_de = float(np.median(perim_de_samples))
-        is_hollow = (in_med_de < max(24.0, noise_floor * 4.0)) or (perim_de >= in_med_de + 10.0)
+        is_hollow = (in_med_de < max(24.0, noise_floor * 4.0)) or (
+            in_med_de < 45.0 and perim_de >= in_med_de + 10.0
+        )
         if not is_hollow:
             continue
 
@@ -1131,6 +1239,28 @@ def _detect_continuous_pipes(
             continue
         if bh > max_pipe_h and bw > max_pipe_w:
             continue
+
+        # 1D 얇은 장식 밑줄 즉시 기각
+        short_side = min(bw, bh)
+        long_side = max(bw, bh)
+        seg_ar = long_side / float(max(1, short_side))
+        if short_side <= 32 and seg_ar >= 25.0:
+            continue
+
+        # 소형 정사각/기호(+, = 등) 및 원형 코인 사전 배제
+        if seg_ar < 1.8 and area < int(0.015 * h * w):
+            continue
+        aspect_min = short_side / float(max(1, long_side))
+        if aspect_min >= 0.75:
+            seg_roi_u8 = (labels[y : y + bh, x : x + bw] == i).astype(np.uint8) * 255
+            seg_roi_filled = ndimage.binary_fill_holes(seg_roi_u8 > 127).astype(np.uint8) * 255
+            cnts_s, _ = cv2.findContours(seg_roi_filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts_s:
+                mc_s = max(cnts_s, key=cv2.contourArea)
+                pm_s = float(cv2.arcLength(mc_s, True))
+                if pm_s > 1.0 and (4.0 * math.pi * float(cv2.contourArea(mc_s))) / (pm_s * pm_s) >= 0.65:
+                    continue
+
         seg_bool = labels == i
         # 텍스트를 감싸는 독립 명판(텍스트가 박스 내부에 12% 이상 차지 & 사각 충실도 >= 0.72)은
         # solid 명판 후보로 보존하여 파이프 브리지에 오합병되지 않도록 보호
@@ -1154,6 +1284,55 @@ def _detect_continuous_pipes(
 
     if not segs:
         return []
+
+    # 물리적 브리지 연속성 검증용 전경 (빈 여백을 건너뛰는 맹목 병합 전면 금지)
+    bridge_fg = (pipe_fg | txt_bool) & (~m_barrier) & (~(excl_union > 127))
+
+    def _max_empty_run(vec_bool: np.ndarray) -> int:
+        max_run = 0
+        cur_run = 0
+        for v in vec_bool:
+            if not v:
+                cur_run += 1
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 0
+        return max_run
+
+    def _has_physical_bridge(b1: list[int], b2: list[int], axis: str) -> bool:
+        ax1, ay1, aw1, ah1 = b1
+        ax2, ay2, aw2, ah2 = b2
+        if axis == "h":
+            bx1 = min(ax1 + aw1, ax2 + aw2)
+            bx2 = max(ax1, ax2)
+            if bx2 <= bx1:
+                return True
+            by1 = max(0, min(ay1, ay2))
+            by2 = min(h, max(ay1 + ah1, ay2 + ah2))
+            if by2 <= by1:
+                return False
+            mid_block = (excl_union[by1:by2, bx1:bx2] > 127) | m_barrier[by1:by2, bx1:bx2]
+            if float(mid_block.mean()) > 0.65:
+                return False
+            col_hit = np.any(bridge_fg[by1:by2, bx1:bx2], axis=0)
+            gap_cont = float(col_hit.mean())
+            return (gap_cont >= 0.85) and (_max_empty_run(col_hit) < 15)
+        else:
+            by1 = min(ay1 + ah1, ay2 + ah2)
+            by2 = max(ay1, ay2)
+            if by2 <= by1:
+                return True
+            bx1 = max(0, min(ax1, ax2))
+            bx2 = min(w, max(ax1 + aw1, ax2 + aw2))
+            if bx2 <= bx1:
+                return False
+            mid_block = (excl_union[by1:by2, bx1:bx2] > 127) | m_barrier[by1:by2, bx1:bx2]
+            if float(mid_block.mean()) > 0.65:
+                return False
+            row_hit = np.any(bridge_fg[by1:by2, bx1:bx2], axis=1)
+            gap_cont = float(row_hit.mean())
+            return (gap_cont >= 0.85) and (_max_empty_run(row_hit) < 15)
 
     # Union-Find로 수평 갭 <= 240px (또는 세로 파이프 수직 갭 <= 240px) 유사색/금속 세그먼트 통합
     n_seg = len(segs)
@@ -1179,28 +1358,18 @@ def _detect_continuous_pipes(
             if color_de > 28.0:
                 continue
 
-            # 가로 방향 정렬 + 수평 갭 <= 240px
+            # 가로 방향 정렬 + 수평 갭 <= 240px + 물리적 브리지 연속성 필수
             if h1 <= max_pipe_h and h2 <= max_pipe_h:
                 y_ov = min(y1 + h1, y2 + h2) - max(y1, y2)
                 cy_diff = abs((y1 + h1 * 0.5) - (y2 + h2 * 0.5))
                 if y_ov >= 0.45 * min(h1, h2) or cy_diff <= 0.30 * max(h1, h2):
                     gap_x = max(x2 - (x1 + w1), x1 - (x2 + w2))
                     if -10 <= gap_x <= max_gap:
-                        # 브리지 구간이 M_barrier 또는 제외 패널로 완전히 가로막히지 않았는지 확인
-                        bx1 = min(x1 + w1, x2 + w2)
-                        bx2 = max(x1, x2)
-                        by1 = max(0, min(y1, y2))
-                        by2 = min(h, max(y1 + h1, y2 + h2))
-                        blocked = False
-                        if bx2 > bx1 + 4 and by2 > by1:
-                            mid_block = (excl_union[by1:by2, bx1:bx2] > 127) | m_barrier[by1:by2, bx1:bx2]
-                            if float(mid_block.mean()) > 0.65:
-                                blocked = True
-                        if not blocked:
+                        if _has_physical_bridge(segs[i]["bbox"], segs[j]["bbox"], "h"):
                             _union(i, j)
                             continue
 
-            # 세로 방향 정렬 + 수직 갭 <= 240px (두 세그먼트 모두 세로로 길쭉한 파이프일 때만!)
+            # 세로 방향 정렬 + 수직 갭 <= 240px + 물리적 브리지 연속성 필수
             if (
                 w1 <= int(w * 0.18)
                 and w2 <= int(w * 0.18)
@@ -1212,7 +1381,8 @@ def _detect_continuous_pipes(
                 if x_ov >= 0.45 * min(w1, w2) or cx_diff <= 0.30 * max(w1, w2):
                     gap_y = max(y2 - (y1 + h1), y1 - (y2 + h2))
                     if -10 <= gap_y <= max_gap:
-                        _union(i, j)
+                        if _has_physical_bridge(segs[i]["bbox"], segs[j]["bbox"], "v"):
+                            _union(i, j)
 
     groups: dict[int, list[dict[str, Any]]] = {}
     for idx, s in enumerate(segs):
@@ -1226,6 +1396,12 @@ def _detect_continuous_pipes(
         gy2 = max(s["bbox"][1] + s["bbox"][3] for s in g_segs)
         gw = gx2 - gx1
         gh = gy2 - gy1
+
+        # 최종 그룹 단계에서도 1D 얇은 장식 밑줄 즉시 기각
+        g_short = min(gw, gh)
+        g_long = max(gw, gh)
+        if g_short <= 32 and (g_long / float(max(1, g_short))) >= 25.0:
+            continue
 
         is_horiz = (gw / float(max(1, gh)) >= 2.2) and (gh <= max_pipe_h) and (gw >= int(w * 0.28))
         is_vert = (gh / float(max(1, gw)) >= 2.2) and (gw <= max_pipe_w) and (gh >= int(h * 0.28))
@@ -1246,10 +1422,10 @@ def _detect_continuous_pipes(
         pmask = np.zeros((h, w), dtype=np.uint8)
         for s in g_segs:
             pmask[labels == s["label"]] = 255
-        # 세그먼트 사이 좁은 텍스트 틈 연결 (수평/수직 브리지)
+        # 세그먼트 사이 미세 텍스트 틈만 최소 보강 (5x3 축소 커널)
         if len(g_segs) >= 2:
-            k_br = (15, 5) if is_horiz else (5, 15)
-            pmask = cv2.morphologyEx(pmask, cv2.MORPH_CLOSE, np.ones(k_br, np.uint8))
+            k_br = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3) if is_horiz else (3, 5))
+            pmask = cv2.morphologyEx(pmask, cv2.MORPH_CLOSE, k_br)
         pmask = ndimage.binary_fill_holes(pmask > 127).astype(np.uint8) * 255
         pmask[m_barrier] = 0
         pmask[excl_union > 127] = 0
@@ -1265,6 +1441,10 @@ def _detect_continuous_pipes(
 
         pbbox = _bbox_from_mask(pmask)
         if pbbox is None:
+            continue
+        p_short = min(pbbox[2], pbbox[3])
+        p_long = max(pbbox[2], pbbox[3])
+        if p_short <= 32 and (p_long / float(max(1, p_short))) >= 25.0:
             continue
         if _coincides_with_page_frame(pbbox, global_ctx.page_frame_bbox, tol_px=18):
             continue
@@ -1367,9 +1547,23 @@ def _detect_single_props(
         if non_txt_cnt < 300:
             continue
 
-        # 원형 코인/배지 여부 판별
+        # 원형 코인/배지 여부 판별 및 열린 꺾은선 구분선 기각
         cc_roi_u8 = (labels[y : y + bh, x : x + bw] == i).astype(np.uint8) * 255
+        bbox_fill = cc_area / float(max(1, bw * bh))
+        raw_px = int((cc_bool & (prop_u8 > 127)).sum())
+        filled_hole_px = cc_area - raw_px
+
+        cc_roi_pad = cv2.copyMakeBorder(cc_roi_u8, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        max_half_w = float(cv2.distanceTransform(cc_roi_pad, cv2.DIST_L2, 5).max())
         cnts, _ = cv2.findContours(cc_roi_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        perim_total = sum(float(cv2.arcLength(c, True)) for c in cnts)
+        avg_stroke_w = (2.0 * float(cc_area)) / max(1.0, perim_total)
+
+        if (bbox_fill < 0.08 and filled_hole_px < 100) or (
+            max_half_w <= 5.0 and avg_stroke_w <= 7.5 and bbox_fill < 0.28
+        ):
+            continue
+
         circ = 0.0
         if cnts:
             main_cnt = max(cnts, key=cv2.contourArea)
@@ -1380,8 +1574,8 @@ def _detect_single_props(
         is_coin = (circ >= 0.68) and (aspect_min >= 0.75) and (max(bw, bh) <= int(w * 0.18))
 
         if not is_coin:
-            # 일반 소품은 더 엄격한 비텍스트 면적·색차 요구 (노이즈 조각 방지)
-            if non_txt_cnt < 600:
+            # 일반 소품은 더 엄격한 비텍스트 면적·색차 요구 (노이즈 조각·소형 연산 기호 +, = 방지)
+            if non_txt_cnt < max(1500, int(0.0015 * total_area)):
                 continue
             if float(np.median(de_bg[non_txt_in])) < max(16.0, noise_floor * 2.8):
                 continue
@@ -1504,6 +1698,30 @@ def _resolve_global_ownership(
         overlap_px = int((rmask_bool & claimed_mask).sum())
         overlap_ratio = overlap_px / float(area_orig)
         if overlap_ratio >= 0.70:
+            continue
+
+        # [v6.1] 동일 프레임/배너의 내곽·외곽 이중 탐지 중복 해소 (bbox IoU >= 0.72 또는 내곽 88% 포함)
+        _dup_idx = -1
+        for _ri, _prev in enumerate(resolved):
+            _biou = _bbox_iou(reg["bbox"], _prev["bbox"])
+            _bcont = max(
+                _bbox_containment(reg["bbox"], _prev["bbox"]),
+                _bbox_containment(_prev["bbox"], reg["bbox"]),
+            )
+            _area_ratio = min(
+                reg["bbox"][2] * reg["bbox"][3],
+                _prev["bbox"][2] * _prev["bbox"][3],
+            ) / float(max(1, max(reg["bbox"][2] * reg["bbox"][3], _prev["bbox"][2] * _prev["bbox"][3])))
+            if _biou >= 0.72 or (_bcont >= 0.88 and _area_ratio >= 0.55):
+                _dup_idx = _ri
+                break
+        if _dup_idx >= 0:
+            # 외곽 테두리까지 온전히 포함한 쪽(더 큰 bbox)을 유지하고 내곽 중복은 제거
+            _prev_area = resolved[_dup_idx]["bbox"][2] * resolved[_dup_idx]["bbox"][3]
+            _cur_area = reg["bbox"][2] * reg["bbox"][3]
+            if _cur_area > _prev_area:
+                resolved[_dup_idx] = reg
+                claimed_mask |= rmask_bool
             continue
 
         # 부분 겹침이 있으면 이미 점유된 상위 영역 차감 (단, rect_panel / rect_frame / cc_network는 경계 보존)
@@ -1819,6 +2037,8 @@ def analyze_slide(
 
     # Region 3b: GRAPHIC_ASSEMBLY / continuous_pipe (cc_pipe)
     pipe_excl = panel_and_plaque_union.copy()
+    for fc in framed_cards:
+        pipe_excl = cv2.bitwise_or(pipe_excl, fc["mask"])
     for net in networks:
         pipe_excl = cv2.bitwise_or(pipe_excl, net["mask"])
     pipes = _detect_continuous_pipes(
