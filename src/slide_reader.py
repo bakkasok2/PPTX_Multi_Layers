@@ -238,6 +238,7 @@ def _decide_routing_mode(
     caps = global_ctx.capabilities or {}
     allow_desk = bool(caps.get("allow_ambient_desk_props", False))
     is_dark_bg = bool(caps.get("is_dark_bg", False))
+    is_photo_3d = bool(caps.get("is_photorealistic_3d", False))
     is_smooth_bg = bool(caps.get("is_smooth_bg", False))
     has_cast_shadow = bool(caps.get("has_cast_shadow", False))
 
@@ -274,7 +275,7 @@ def _decide_routing_mode(
         return "book_legacy", book_scene_type, book_info
 
     # 비-Book: 3D 원목/스튜디오 디오라마 100% 회귀 0% 격리
-    if allow_desk and (not is_dark_bg):
+    if is_photo_3d or (allow_desk and (not is_dark_bg)):
         return "scene_3d_legacy", "scene_3d", book_info
 
     return "universal_v6", str(global_ctx.scene_profile or "dark_infographic"), book_info

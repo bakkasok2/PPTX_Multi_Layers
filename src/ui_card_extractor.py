@@ -14,6 +14,7 @@ Semantic Scene Graph(v5.0)의 UI 노드들을 입력받아 4종의 독립 사각
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import cv2
@@ -133,10 +134,12 @@ def _compute_edge_and_rim_maps(
     # 밝은 림 응답: R_rim = max(0, G - G_blur)
     r_rim = np.maximum(0.0, gray - g_blur)
 
-    # 1px 정밀 방향성 Sobel
+    # 1px 정밀 방향성 Sobel (부호 포함 gx/gy + 절대값 sx/sy)
     gray_s = cv2.GaussianBlur(gray, (3, 3), 0.7)
-    sy = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3))
-    sx = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3))
+    gy = cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3)
+    gx = cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3)
+    sy = np.abs(gy)
+    sx = np.abs(gx)
 
     # Lab 색차 3px 스텝 (재질 경계 강조)
     lab = cv2.cvtColor(cv2.GaussianBlur(img_rgb, (3, 3), 0.8), cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -160,6 +163,8 @@ def _compute_edge_and_rim_maps(
         "gray": gray,
         "lab": lab,
         "r_rim": r_rim,
+        "gx": gx,
+        "gy": gy,
         "sy": sy,
         "sx": sx,
         "de_v": de_v,
@@ -450,6 +455,1116 @@ def _snap_glass_box_4sides(
 
 
 # =============================================================================
+# 1.5. v7.0 회전각 추론 · 기울어진 원근 사변형 4변 피팅 · 해석적 AA · 내부 사진 보호
+# =============================================================================
+
+
+def _to_finite_angle(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    # (-90, 90] 정규화
+    while f <= -90.0:
+        f += 180.0
+    while f > 90.0:
+        f -= 180.0
+    return f
+
+
+def _weighted_median(values: list[float], weights: list[float]) -> float:
+    if not values:
+        return 0.0
+    pairs = sorted(zip(values, weights), key=lambda p: p[0])
+    total = sum(max(1e-3, float(w)) for _, w in pairs)
+    acc = 0.0
+    half = 0.5 * total
+    for v, w in pairs:
+        acc += max(1e-3, float(w))
+        if acc >= half:
+            return float(v)
+    return float(pairs[-1][0])
+
+
+def _resolve_node_rotation_deg(
+    node: dict[str, Any],
+    scene_graph: dict[str, Any] | None = None,
+    texts: list[dict[str, Any]] | None = None,
+) -> float:
+    """UI 호스트 노드의 회전각(도)을 우선순위에 따라 추론한다.
+
+    우선순위:
+    1. `scene_graph["edges"]`의 `HOSTS_TEXT` / `TEXT_HOSTED_BY` 엣지 각도
+    2. `node["attrs"]["angle_deg"]` / `node["attrs"]["rotation_deg"]` / `node["rotation_deg"]`
+    3. 연결된 `texts`의 폭(width) 가중 중앙값
+    """
+    node_id = str(node.get("id") or "")
+    edge_text_indices: list[int] = []
+
+    # 1) scene_graph edges의 HOSTS_TEXT / TEXT_HOSTED_BY 각도
+    if isinstance(scene_graph, dict) and node_id:
+        edge_angles: list[float] = []
+        edge_weights: list[float] = []
+        for edge in scene_graph.get("edges", []) or []:
+            etype = str(edge.get("type") or "").upper()
+            if etype not in ("HOSTS_TEXT", "TEXT_HOSTED_BY"):
+                continue
+            src = str(edge.get("src") or "")
+            dst = str(edge.get("dst") or "")
+            if src != node_id and dst != node_id:
+                continue
+            for ti in (edge.get("text_indices") or []):
+                if isinstance(ti, int):
+                    edge_text_indices.append(ti)
+            e_attrs = edge.get("attrs") or {}
+            ang = (
+                _to_finite_angle(edge.get("angle_deg"))
+                if edge.get("angle_deg") is not None
+                else _to_finite_angle(edge.get("rotation_deg"))
+            )
+            if ang is None:
+                ang = (
+                    _to_finite_angle(e_attrs.get("angle_deg"))
+                    if e_attrs.get("angle_deg") is not None
+                    else _to_finite_angle(e_attrs.get("rotation_deg"))
+                )
+            if ang is not None:
+                w_e = float(edge.get("weight", 1.0)) if edge.get("weight") is not None else 1.0
+                edge_angles.append(ang)
+                edge_weights.append(max(1.0, w_e))
+        if edge_angles:
+            return _weighted_median(edge_angles, edge_weights)
+
+    # 2) node attrs / node rotation_deg
+    attrs = node.get("attrs") or {}
+    for cand in (
+        attrs.get("angle_deg"),
+        attrs.get("rotation_deg"),
+        node.get("rotation_deg"),
+        node.get("angle_deg"),
+    ):
+        ang = _to_finite_angle(cand)
+        if ang is not None:
+            return ang
+
+    # 3) 연결된 texts의 폭 가중 중앙값
+    if texts:
+        t_indices: list[int] = []
+        for ti in (attrs.get("text_indices") or []):
+            if isinstance(ti, int) and ti not in t_indices:
+                t_indices.append(ti)
+        for ti in edge_text_indices:
+            if ti not in t_indices:
+                t_indices.append(ti)
+
+        # 명시적 text_indices가 없으면 bbox 중심 포함 텍스트 탐색
+        if not t_indices and node.get("bbox") and len(node["bbox"]) >= 4:
+            bx, by, bw, bh = [float(v) for v in node["bbox"][:4]]
+            for idx, t in enumerate(texts):
+                tb = t.get("bbox")
+                if not tb or len(tb) < 4:
+                    continue
+                tcx = float(tb[0]) + 0.5 * float(tb[2])
+                tcy = float(tb[1]) + 0.5 * float(tb[3])
+                if (bx - 4.0) <= tcx <= (bx + bw + 4.0) and (by - 4.0) <= tcy <= (by + bh + 4.0):
+                    t_indices.append(idx)
+
+        t_angles: list[float] = []
+        t_weights: list[float] = []
+        for idx in t_indices:
+            if not (0 <= idx < len(texts)):
+                continue
+            t = texts[idx]
+            ang = _to_finite_angle(t.get("rotation_deg"))
+            if ang is None:
+                ang = _to_finite_angle(t.get("angle_deg"))
+            if ang is None:
+                continue
+            tb = t.get("bbox")
+            w_t = float(tb[2]) if (tb and len(tb) >= 4) else 10.0
+            t_angles.append(ang)
+            t_weights.append(max(1.0, w_t))
+
+        if t_angles:
+            return _weighted_median(t_angles, t_weights)
+
+    return 0.0
+
+
+def _intersect_normal_lines(
+    n1: tuple[float, float],
+    d1: float,
+    n2: tuple[float, float],
+    d2: float,
+    c0: tuple[float, float],
+) -> np.ndarray | None:
+    """두 직선 n1·(p - c0) = d1, n2·(p - c0) = d2 의 교점을 구한다."""
+    det = n1[0] * n2[1] - n1[1] * n2[0]
+    if abs(det) < 1e-6:
+        return None
+    dx = (d1 * n2[1] - n1[1] * d2) / det
+    dy = (n1[0] * d2 - d1 * n2[0]) / det
+    return np.array([c0[0] + dx, c0[1] + dy], dtype=np.float32)
+
+
+def _order_quad_tl_tr_br_bl(pts: np.ndarray, theta_rad: float) -> np.ndarray:
+    """4개의 꼭짓점을 기준 기울기 방향 `theta_rad`에 맞춰 `[P_TL, P_TR, P_BR, P_BL]`로 정렬한다."""
+    p = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    c = np.mean(p, axis=0)
+    u = np.array([math.cos(theta_rad), math.sin(theta_rad)], dtype=np.float32)
+    n = np.array([-math.sin(theta_rad), math.cos(theta_rad)], dtype=np.float32)
+    rel = p - c[None, :]
+    pu = rel @ u
+    pv = rel @ n
+
+    # 상단 2개(pv 작은 쪽), 하단 2개(pv 큰 쪽)
+    order_v = np.argsort(pv)
+    top_pair = order_v[:2]
+    bot_pair = order_v[2:]
+    tl = top_pair[0] if pu[top_pair[0]] <= pu[top_pair[1]] else top_pair[1]
+    tr = top_pair[1] if tl == top_pair[0] else top_pair[0]
+    bl = bot_pair[0] if pu[bot_pair[0]] <= pu[bot_pair[1]] else bot_pair[1]
+    br = bot_pair[1] if bl == bot_pair[0] else bot_pair[0]
+    return np.stack([p[tl], p[tr], p[br], p[bl]], axis=0).astype(np.float32)
+
+
+def _draw_quad_rounded_rect_alpha(
+    h: int,
+    w: int,
+    quad_4pt: np.ndarray,
+    homography_H: np.ndarray,
+    canonical_wh: tuple[int, int] | list[int],
+    radius: float,
+    *,
+    return_sdf: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """호모그래피 `H` 역매핑 기반 해석적 둥근 사각형 SDF + Jacobian 보정 1px 등방성 AA 알파 생성.
+
+    원본 RGB 워핑 블러 0%를 보장하며, 위상적 내부 구멍 0% 불변식(`sdf <= -1.0 -> alpha_f = 1.0`)을 강제한다.
+    """
+    alpha = np.zeros((h, w), dtype=np.float32)
+    sdf_full = np.full((h, w), 100.0, dtype=np.float32)
+
+    q = np.asarray(quad_4pt, dtype=np.float32).reshape(4, 2)
+    h_mat = np.asarray(homography_H, dtype=np.float64).reshape(3, 3)
+    wc = max(4.0, float(canonical_wh[0]))
+    hc = max(4.0, float(canonical_wh[1]))
+    r = float(np.clip(radius, 0.0, 0.48 * min(wc, hc)))
+
+    rx1 = max(0, int(math.floor(float(q[:, 0].min()))) - 4)
+    ry1 = max(0, int(math.floor(float(q[:, 1].min()))) - 4)
+    rx2 = min(w, int(math.ceil(float(q[:, 0].max()))) + 5)
+    ry2 = min(h, int(math.ceil(float(q[:, 1].max()))) + 5)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return (alpha, sdf_full) if return_sdf else alpha
+
+    yy, xx = np.mgrid[ry1:ry2, rx1:rx2].astype(np.float64)
+    denom = h_mat[2, 0] * xx + h_mat[2, 1] * yy + h_mat[2, 2]
+    denom = np.where(np.abs(denom) < 1e-8, 1e-8, denom)
+    u = (h_mat[0, 0] * xx + h_mat[0, 1] * yy + h_mat[0, 2]) / denom
+    v = (h_mat[1, 0] * xx + h_mat[1, 1] * yy + h_mat[1, 2]) / denom
+
+    # 정규 좌표계 [0, Wc] x [0, Hc] 해석적 둥근 사각형 SDF
+    cx = 0.5 * wc
+    cy = 0.5 * hc
+    hx = 0.5 * wc
+    hy = 0.5 * hc
+    du = u - cx
+    dv = v - cy
+    qx = np.abs(du) - (hx - r)
+    qy = np.abs(dv) - (hy - r)
+    outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+    inside = np.minimum(np.maximum(qx, qy), 0.0)
+    sdf_c = outside + inside - r
+
+    # 정확한 호모그래피 Jacobian ∂(u,v)/∂(x,y) 및 SDF 단위 법선으로 이미지 공간 등방성 1px 거리 보정
+    du_dx = (h_mat[0, 0] - u * h_mat[2, 0]) / denom
+    du_dy = (h_mat[0, 1] - u * h_mat[2, 1]) / denom
+    dv_dx = (h_mat[1, 0] - v * h_mat[2, 0]) / denom
+    dv_dy = (h_mat[1, 1] - v * h_mat[2, 1]) / denom
+
+    sx_sign = np.where(du >= 0.0, 1.0, -1.0)
+    sy_sign = np.where(dv >= 0.0, 1.0, -1.0)
+    corner_out = (qx > 0.0) & (qy > 0.0)
+    safe_out = np.maximum(outside, 1e-6)
+    gs_u = np.where(corner_out, sx_sign * qx / safe_out, np.where(qx >= qy, sx_sign, 0.0))
+    gs_v = np.where(corner_out, sy_sign * qy / safe_out, np.where(qx >= qy, 0.0, sy_sign))
+
+    dsdf_dx = gs_u * du_dx + gs_v * dv_dx
+    dsdf_dy = gs_u * du_dy + gs_v * dv_dy
+    grad_mag = np.maximum(np.hypot(dsdf_dx, dsdf_dy), 1e-4)
+
+    sdf_img = (sdf_c / grad_mag).astype(np.float32)
+    alpha_roi = np.clip(0.5 - sdf_img, 0.0, 1.0).astype(np.float32)
+
+    # 위상적 내부 구멍 0% 불변식: sdf <= -1.0 내부는 무조건 alpha_f = 1.0
+    alpha_roi[sdf_img <= -1.0] = 1.0
+
+    alpha[ry1:ry2, rx1:rx2] = alpha_roi
+    sdf_full[ry1:ry2, rx1:rx2] = sdf_img
+    return (alpha, sdf_full) if return_sdf else alpha
+
+
+def _trim_exterior_mat_fringe(
+    img_rgb: np.ndarray,
+    maps: dict[str, np.ndarray],
+    alpha_f: np.ndarray,
+    solid_text_mask: np.ndarray | None = None,
+    *,
+    sdf_img: np.ndarray | None = None,
+) -> np.ndarray:
+    """반투명 경계(0.05 < alpha < 0.95) 중 배경 초록 매트와 가까운 외곽 프린지(ΔE_bg < 14 & ΔE_tile > 35)를 컷오프한다."""
+    out = alpha_f.astype(np.float32, copy=True)
+    h, w = out.shape[:2]
+    band = (out > 0.05) & (out < 0.95)
+    if not band.any():
+        return out
+
+    mask_fg = out >= 0.5
+    if int(mask_fg.sum()) < 80:
+        return out
+
+    lab = maps["lab"]
+    # 내부 순수 타일 대표 Lab (텍스트 제외)
+    fg_u8 = mask_fg.astype(np.uint8) * 255
+    core = cv2.erode(fg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+    if solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w):
+        txt_d = cv2.dilate((solid_text_mask > 127).astype(np.uint8) * 255, np.ones((5, 5), np.uint8)) > 127
+        core_clean = core & (~txt_d)
+        if int(core_clean.sum()) >= 40:
+            core = core_clean
+    if int(core.sum()) < 30:
+        core = mask_fg
+    tile_lab = np.median(lab[core], axis=0)
+
+    # 외곽 4~14px 배경 링 대표 Lab
+    dil_out = cv2.dilate(fg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))) > 127
+    dil_in = cv2.dilate(fg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+    bg_ring = dil_out & (~dil_in)
+    if int(bg_ring.sum()) < 30:
+        return out
+    bg_lab = np.median(lab[bg_ring], axis=0)
+
+    # 타일과 배경이 충분히 구분되는 경우에만 프린지 컷오프 적용
+    if float(np.linalg.norm(bg_lab - tile_lab)) < 22.0:
+        return out
+
+    band_lab = lab[band]
+    de_bg = np.linalg.norm(band_lab - bg_lab[None, :], axis=1)
+    de_tile = np.linalg.norm(band_lab - tile_lab[None, :], axis=1)
+    fringe_cut = (de_bg < 14.0) & (de_tile > 35.0)
+    if fringe_cut.any():
+        by, bx = np.where(band)
+        out[by[fringe_cut], bx[fringe_cut]] = 0.0
+
+    # 위상적 내부 구멍 0% 불변식 재보장
+    if sdf_img is not None:
+        out[sdf_img <= -1.0] = 1.0
+    return out
+
+
+def _estimate_quad_corner_radius(
+    maps: dict[str, np.ndarray],
+    homography_H: np.ndarray,
+    canonical_wh: tuple[int, int],
+    *,
+    min_r: int = 4,
+    max_r: int = 22,
+    default_r: float = 10.0,
+) -> float:
+    """호모그래피 역변환을 통해 원근 사변형 4개 코너 원호 위의 최적 반경 r을 추정한다."""
+    h, w = maps["gray"].shape[:2]
+    wc, hc = int(canonical_wh[0]), int(canonical_wh[1])
+    lim_r = min(max_r, int(0.42 * min(wc, hc)))
+    if lim_r < min_r:
+        return float(max(2.0, min(default_r, 0.35 * min(wc, hc))))
+
+    try:
+        h_inv = np.linalg.inv(np.asarray(homography_H, dtype=np.float64))
+    except np.linalg.LinAlgError:
+        return float(default_r)
+
+    resp = maps["r_rim"] * 2.0 + np.hypot(maps["sx"], maps["sy"]) * 0.45
+    angles = np.linspace(0.15, math.pi * 0.5 - 0.15, 11)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+
+    best_r = float(default_r)
+    best_score = -1.0
+
+    for r in range(min_r, lim_r + 1):
+        u_list = [r - r * cos_a, wc - 1 - r + r * cos_a, r - r * cos_a, wc - 1 - r + r * cos_a]
+        v_list = [r - r * sin_a, r - r * sin_a, hc - 1 - r + r * sin_a, hc - 1 - r + r * sin_a]
+        arc_vals: list[float] = []
+        for uu, vv in zip(u_list, v_list):
+            denom = h_inv[2, 0] * uu + h_inv[2, 1] * vv + h_inv[2, 2]
+            denom = np.where(np.abs(denom) < 1e-8, 1e-8, denom)
+            xi = np.clip(np.round((h_inv[0, 0] * uu + h_inv[0, 1] * vv + h_inv[0, 2]) / denom).astype(np.int32), 0, w - 1)
+            yi = np.clip(np.round((h_inv[1, 0] * uu + h_inv[1, 1] * vv + h_inv[1, 2]) / denom).astype(np.int32), 0, h - 1)
+            arc_vals.append(float(np.mean(resp[yi, xi])))
+        arc_vals.sort(reverse=True)
+        score = float(np.mean(arc_vals[:3]))
+        if score > best_score:
+            best_score = score
+            best_r = float(r)
+
+    return float(np.clip(best_r, min_r, lim_r))
+
+
+def _minarearect_fallback_quad(
+    img_rgb: np.ndarray,
+    maps: dict[str, np.ndarray],
+    seed_bbox: tuple[int, int, int, int],
+    anchor_bbox: tuple[int, int, int, int],
+    theta_init: float,
+    *,
+    kind: str,
+    solid_text_mask: np.ndarray | None = None,
+    fastsam_raw: list[tuple[np.ndarray, float]] | None = None,
+) -> np.ndarray:
+    """실패 변 폴백용 minAreaRect 4꼭짓점 사변형 `[P_TL, P_TR, P_BR, P_BL]`을 계산한다."""
+    h, w = img_rgb.shape[:2]
+    nx1, ny1, nx2, ny2 = seed_bbox
+    tx1, ty1, tx2, ty2 = anchor_bbox
+
+    # 1) FastSAM 후보 중 anchor를 덮고 적정 크기인 마스크 탐색
+    if fastsam_raw:
+        anchor_area = max(1, (tx2 - tx1) * (ty2 - ty1))
+        best_sc = 0.0
+        best_pts: np.ndarray | None = None
+        for fm, _ in fastsam_raw:
+            if fm.shape[:2] != (h, w):
+                continue
+            cov = float((fm[ty1:ty2, tx1:tx2] > 127).sum()) / float(anchor_area)
+            if cov < 0.70:
+                continue
+            ys, xs = np.where(fm > 127)
+            if len(xs) < 200:
+                continue
+            fw, fh = int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+            if fw > int(w * 0.55) or fh > int(h * 0.40):
+                continue
+            cnt = np.stack([xs, ys], axis=1).astype(np.float32)
+            rect = cv2.minAreaRect(cnt)
+            box = cv2.boxPoints(rect)
+            box_area = max(1.0, float(rect[1][0] * rect[1][1]))
+            ext = len(xs) / box_area
+            if ext >= 0.65 and cov * ext > best_sc:
+                best_sc = cov * ext
+                best_pts = box
+        if best_pts is not None:
+            return _order_quad_tl_tr_br_bl(best_pts, theta_init)
+
+    # 2) Lab 유사도 영역성장 기반 minAreaRect
+    pad_x = max(40, int(round((nx2 - nx1) * 0.25)))
+    pad_y = max(32, int(round((ny2 - ny1) * 0.35)))
+    rx1, ry1, rx2, ry2 = _clip_bbox_xyxy(min(nx1, tx1) - pad_x, min(ny1, ty1) - pad_y, max(nx2, tx2) + pad_x, max(ny2, ty2) + pad_y, w, h)
+    lab_roi = maps["lab"][ry1:ry2, rx1:rx2]
+    t_sub = (
+        (solid_text_mask[ty1:ty2, tx1:tx2] <= 127)
+        if (solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w))
+        else np.ones((ty2 - ty1, tx2 - tx1), dtype=bool)
+    )
+    lab_anchor = maps["lab"][ty1:ty2, tx1:tx2]
+    ref_lab = np.median(lab_anchor[t_sub], axis=0) if int(t_sub.sum()) >= 20 else np.median(lab_anchor.reshape(-1, 3), axis=0)
+    de = np.linalg.norm(lab_roi - ref_lab[None, None, :], axis=2)
+    cand = de < (26.0 if kind != "ui_tile_3d" else 30.0)
+    seed_local = np.zeros(cand.shape, dtype=bool)
+    seed_local[max(0, ty1 - ry1) : min(cand.shape[0], ty2 - ry1), max(0, tx1 - rx1) : min(cand.shape[1], tx2 - rx1)] = True
+    cand |= seed_local
+    num_l, labels = cv2.connectedComponents(cand.astype(np.uint8), connectivity=8)
+    s_lbls = set(np.unique(labels[seed_local])) - {0}
+    fg = np.isin(labels, list(s_lbls))
+    ys, xs = np.where(fg)
+    if len(xs) >= 150:
+        pts_xy = np.stack([xs + rx1, ys + ry1], axis=1).astype(np.float32)
+        rect = cv2.minAreaRect(pts_xy)
+        box = cv2.boxPoints(rect)
+        return _order_quad_tl_tr_br_bl(box, theta_init)
+
+    # 3) 최후 안전 폴백: seed_bbox를 theta_init에 맞춘 회전 사각형
+    cx = 0.5 * (nx1 + nx2)
+    cy = 0.5 * (ny1 + ny2)
+    u = np.array([math.cos(theta_init), math.sin(theta_init)], dtype=np.float32)
+    n = np.array([-math.sin(theta_init), math.cos(theta_init)], dtype=np.float32)
+    corners = np.array([[nx1, ny1], [nx2, ny1], [nx2, ny2], [nx1, ny2]], dtype=np.float32) - np.array([[cx, cy]], dtype=np.float32)
+    hu = max(16.0, float(np.max(np.abs(corners @ u))))
+    hv = max(12.0, float(np.max(np.abs(corners @ n))))
+    c_vec = np.array([cx, cy], dtype=np.float32)
+    return np.stack([
+        c_vec - hu * u - hv * n,
+        c_vec + hu * u - hv * n,
+        c_vec + hu * u + hv * n,
+        c_vec - hu * u + hv * n,
+    ], axis=0).astype(np.float32)
+
+
+def _snap_tilted_quad_4sides(
+    img_rgb: np.ndarray,
+    maps: dict[str, np.ndarray],
+    seed_bbox: tuple[int, int, int, int],
+    anchor_bbox: tuple[int, int, int, int],
+    angle_deg: float,
+    *,
+    kind: str = "ui_tile_3d",
+    solid_text_mask: np.ndarray | None = None,
+    fastsam_raw: list[tuple[np.ndarray, float]] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """4변 독립 직선 피팅으로 기울어진 UI 도형의 원근 사변형 `Q = [P_TL, P_TR, P_BR, P_BL]`을 정밀 산출한다.
+
+    - 상/하변: `θ_init ± 5°` 범위에서 독립 직선 피팅
+    - 좌/우변: `θ_top + 55° ~ 125°` 범위에서 원근 전단(perspective shear) 허용 독립 직선 피팅
+    - 실패 변만 `minAreaRect` 안전 폴백으로 보완
+    """
+    h, w = img_rgb.shape[:2]
+    nx1, ny1, nx2, ny2 = seed_bbox
+    tx1, ty1, tx2, ty2 = anchor_bbox
+    is_glass = kind in ("ui_glass_bar", "ui_speech_bubble")
+    is_bubble = kind == "ui_speech_bubble"
+
+    theta_init = math.radians(float(angle_deg))
+    u0 = np.array([math.cos(theta_init), math.sin(theta_init)], dtype=np.float64)
+    n0 = np.array([-math.sin(theta_init), math.cos(theta_init)], dtype=np.float64)
+
+    # 텍스트 실제 픽셀(없으면 anchor_bbox 4꼭짓점)로부터 초기 중심 및 회전 경계 산출
+    txt_pts: np.ndarray
+    if solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w):
+        sub_t = solid_text_mask[ty1:ty2, tx1:tx2] > 127
+        if int(sub_t.sum()) >= 20:
+            tys, txs = np.where(sub_t)
+            # 고속화를 위해 최대 600점 샘플링
+            step_s = max(1, len(txs) // 600)
+            txt_pts = np.stack([txs[::step_s] + tx1, tys[::step_s] + ty1], axis=1).astype(np.float64)
+        else:
+            txt_pts = np.array([[tx1, ty1], [tx2, ty1], [tx2, ty2], [tx1, ty2]], dtype=np.float64)
+    else:
+        txt_pts = np.array([[tx1, ty1], [tx2, ty1], [tx2, ty2], [tx1, ty2]], dtype=np.float64)
+
+    cx0 = float(np.mean(txt_pts[:, 0]))
+    cy0 = float(np.mean(txt_pts[:, 1]))
+    c0 = (cx0, cy0)
+    rel_txt = txt_pts - np.array([[cx0, cy0]], dtype=np.float64)
+
+    u_t_proj = rel_txt @ u0
+    v_t_proj = rel_txt @ n0
+    u_t_min, u_t_max = float(np.percentile(u_t_proj, 1)), float(np.percentile(u_t_proj, 99))
+    v_t_min, v_t_max = float(np.percentile(v_t_proj, 1)), float(np.percentile(v_t_proj, 99))
+
+    seed_corners = np.array([[nx1, ny1], [nx2, ny1], [nx2, ny2], [nx1, ny2]], dtype=np.float64) - np.array([[cx0, cy0]])
+    u_s_min = min(u_t_min, float(np.min(seed_corners @ u0)))
+    u_s_max = max(u_t_max, float(np.max(seed_corners @ u0)))
+    v_s_min = min(v_t_min, float(np.min(seed_corners @ n0)))
+    v_s_max = max(v_t_max, float(np.max(seed_corners @ n0)))
+
+    bw_rot = max(30.0, u_t_max - u_t_min)
+    bh_rot = max(18.0, v_t_max - v_t_min)
+
+    # 내부 대표 Lab 색 (텍스트 제외)
+    t_non = (
+        (solid_text_mask[ty1:ty2, tx1:tx2] <= 127)
+        if (solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w))
+        else np.ones((ty2 - ty1, tx2 - tx1), dtype=bool)
+    )
+    lab_anc = maps["lab"][ty1:ty2, tx1:tx2]
+    tile_lab = np.median(lab_anc[t_non], axis=0) if int(t_non.sum()) >= 20 else np.median(lab_anc.reshape(-1, 3), axis=0)
+
+    gx_map = maps.get("gx")
+    gy_map = maps.get("gy")
+    if gx_map is None or gy_map is None:
+        gray_s = cv2.GaussianBlur(maps["gray"], (3, 3), 0.7)
+        gx_map = cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3)
+        gy_map = cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3)
+    r_rim = maps["r_rim"]
+    lab_map = maps["lab"]
+    txt_w = maps["txt_weight"]
+
+    def _eval_tb_profile(theta_rad: float, d_vals: np.ndarray, is_top: bool) -> tuple[np.ndarray, np.ndarray]:
+        """특정 각도 `theta_rad`의 상/하단 후보 오프셋 배열 `d_vals`별 경계 점수와 커버리지를 벡터 계산한다."""
+        ux, uy = math.cos(theta_rad), math.sin(theta_rad)
+        nx, ny = -uy, ux  # top -> bottom 방향 법선
+        # 스캔 세그먼트: 텍스트 폭 범위 (양끝 약간 여유)
+        k_pts = 36
+        u_seg = np.linspace(u_t_min - min(12.0, bw_rot * 0.06), u_t_max + min(12.0, bw_rot * 0.06), k_pts)
+
+        # (D, K) 좌표 그리드
+        px = cx0 + u_seg[None, :] * ux + d_vals[:, None] * nx
+        py = cy0 + u_seg[None, :] * uy + d_vals[:, None] * ny
+        xi = np.clip(np.round(px).astype(np.int32), 0, w - 1)
+        yi = np.clip(np.round(py).astype(np.int32), 0, h - 1)
+        in_bounds = (px >= 2.0) & (px <= w - 3.0) & (py >= 2.0) & (py <= h - 3.0)
+
+        g_dir = np.abs(gx_map[yi, xi] * nx + gy_map[yi, xi] * ny)
+        tw = txt_w[yi, xi]
+
+        # 법선 양쪽 ±3px Lab 색차
+        step_l = 3.0
+        sign_out = -1.0 if is_top else 1.0  # 바깥 방향 부호
+        xi_out = np.clip(np.round(px + sign_out * step_l * nx).astype(np.int32), 0, w - 1)
+        yi_out = np.clip(np.round(py + sign_out * step_l * ny).astype(np.int32), 0, h - 1)
+        xi_in = np.clip(np.round(px - sign_out * step_l * nx).astype(np.int32), 0, w - 1)
+        yi_in = np.clip(np.round(py - sign_out * step_l * ny).astype(np.int32), 0, h - 1)
+
+        lab_out = lab_map[yi_out, xi_out]
+        lab_in = lab_map[yi_in, xi_in]
+        de_step = np.linalg.norm(lab_out - lab_in, axis=2)
+
+        if is_glass:
+            rim_v = r_rim[yi, xi]
+            resp = (rim_v * 2.7 + g_dir * 0.72 + de_step * 0.45) * tw
+            resp = np.where(in_bounds, resp, 0.0)
+            cov = np.mean((resp > 12.0).astype(np.float32), axis=1)
+            if is_bubble:
+                prof = 0.45 * np.mean(resp, axis=1) + 0.55 * np.percentile(resp, 68, axis=1)
+            else:
+                prof = np.mean(resp, axis=1) * (0.40 + 0.60 * cov)
+        else:
+            # 3D 타일: 안쪽은 타일/베벨 색, 바깥쪽은 이질 배경/매트 색으로 떨어지는 극성 게이트!
+            de_in_tile = np.linalg.norm(lab_in - tile_lab[None, None, :], axis=2)
+            de_out_tile = np.linalg.norm(lab_out - tile_lab[None, None, :], axis=2)
+            # 바깥쪽이 타일 색에서 현저히 멀어지거나(극성 일치), 베벨→매트(L 급락) 전환일 때 가중
+            l_drop = lab_in[:, :, 0] - lab_out[:, :, 0]
+            polarity_ok = ((de_out_tile > de_in_tile + 8.0) & (de_in_tile < 52.0)) | (
+                (not is_top) & (l_drop > 16.0) & (lab_in[:, :, 0] > 35.0)
+            )
+            resp = (g_dir * 0.85 + de_step * 0.80) * tw * np.where(polarity_ok, 1.0, 0.18)
+            resp = np.where(in_bounds, resp, 0.0)
+            cov = np.mean(((resp > 14.0) & polarity_ok).astype(np.float32), axis=1)
+            prof = (0.50 * np.median(resp, axis=1) + 0.50 * np.percentile(resp, 72, axis=1)) * (0.35 + 0.65 * cov)
+
+        return prof.astype(np.float32), cov.astype(np.float32)
+
+    def _fit_tb_edge(is_top: bool) -> tuple[float, float, float]:
+        """상단(is_top=True) 또는 하단(is_top=False) 직선을 θ_init ± 5° 범위에서 독립 피팅한다."""
+        if is_glass:
+            pad_y = max(34.0, min(68.0, bh_rot * 0.65)) if not is_bubble else max(22.0, min(38.0, bh_rot * 0.40))
+        else:
+            pad_y = max(16.0, min(34.0, bh_rot * 0.42)) if is_top else max(24.0, min(46.0, bh_rot * 0.58))
+
+        if is_top:
+            d_outer = min(v_s_min, v_t_min) - pad_y
+            d_inner = v_t_min - 3.0
+            d_vals = np.arange(math.floor(d_outer), math.ceil(d_inner) + 1, 1.0, dtype=np.float64)
+        else:
+            d_inner = v_t_max + 3.0
+            d_outer = max(v_s_max, v_t_max) + pad_y
+            d_vals = np.arange(math.floor(d_inner), math.ceil(d_outer) + 1, 1.0, dtype=np.float64)
+
+        if len(d_vals) < 4:
+            return theta_init, (v_t_min - 12.0 if is_top else v_t_max + 12.0), 0.0
+
+        def _select_d_index(prof: np.ndarray) -> int:
+            if is_glass:
+                if is_bubble:
+                    idx = _pick_nearest_strong_peak(prof, from_end=is_top, rel_thr=0.50, min_abs=10.0)
+                else:
+                    # 유리바는 이중 테두리 최외곽 스냅
+                    idx = _pick_outermost_peak(prof, prefer_low_idx=is_top, rel_thr=0.38, max_span_from_strongest=24, min_abs=8.0)
+                return idx if idx is not None else int(np.argmax(prof))
+
+            if is_top:
+                idx = _pick_nearest_strong_peak(prof, from_end=True, rel_thr=0.48, min_abs=12.0)
+                return idx if idx is not None else int(np.argmax(prof))
+
+            # 3D 타일 하단: 윗면 하단 피크 + 18px 이내 3D 입체 베벨 바닥 피크까지 포함!
+            p_max = float(prof.max())
+            peaks: list[int] = []
+            for i in range(len(prof)):
+                v = float(prof[i])
+                if v >= max(11.0, p_max * 0.40):
+                    if (i == 0 or v >= prof[i - 1]) and (i == len(prof) - 1 or v >= prof[i + 1]):
+                        peaks.append(i)
+            if not peaks:
+                return int(np.argmax(prof))
+            first_b = peaks[0]
+            bevel_cands = [p for p in peaks if first_b <= p <= first_b + 18]
+            if len(bevel_cands) >= 2:
+                return max(bevel_cands)
+            return first_b
+
+        # Coarse sweep: θ_init ± 5° (0.5° step)
+        coarse_degs = np.linspace(float(angle_deg) - 5.0, float(angle_deg) + 5.0, 21)
+        best_score = -1.0
+        best_theta_deg = float(angle_deg)
+        best_d = float(d_vals[len(d_vals) // 2])
+        best_cov = 0.0
+
+        for deg in coarse_degs:
+            th = math.radians(float(deg))
+            prof, cov = _eval_tb_profile(th, d_vals, is_top)
+            if len(prof) == 0:
+                continue
+            idx = _select_d_index(prof)
+            sc = float(prof[idx])
+            if sc > best_score:
+                best_score = sc
+                best_theta_deg = float(deg)
+                best_d = float(d_vals[idx])
+                best_cov = float(cov[idx])
+
+        # Fine sweep: ±0.8° (0.2° step), clamped to θ_init ± 5°
+        lo_d = max(float(angle_deg) - 5.0, best_theta_deg - 0.8)
+        hi_d = min(float(angle_deg) + 5.0, best_theta_deg + 0.8)
+        for deg in np.linspace(lo_d, hi_d, 9):
+            th = math.radians(float(deg))
+            prof, cov = _eval_tb_profile(th, d_vals, is_top)
+            if len(prof) == 0:
+                continue
+            idx = _select_d_index(prof)
+            sc = float(prof[idx])
+            if sc > best_score:
+                best_score = sc
+                best_theta_deg = float(deg)
+                best_d = float(d_vals[idx])
+                best_cov = float(cov[idx])
+
+        # 유리바 최외곽 1px 포괄 미세 보정
+        if is_glass and best_score >= 10.0:
+            best_d = best_d - 1.0 if is_top else best_d + 1.0
+
+        conf = best_score * (0.4 + 0.6 * best_cov)
+        return math.radians(best_theta_deg), best_d, float(conf)
+
+    # Step 1: 상단·하단 독립 피팅 (θ_init ± 5°)
+    th_top, d_top, conf_top = _fit_tb_edge(is_top=True)
+    th_bot, d_bot, conf_bot = _fit_tb_edge(is_top=False)
+
+    min_tb_conf = 8.0 if is_glass else 11.0
+    ok_top = conf_top >= min_tb_conf
+    ok_bot = conf_bot >= min_tb_conf
+
+    # 기준 상변 각도 θ_top (좌/우 원근 전단 탐색 기준)
+    if ok_top and ok_bot:
+        theta_top_ref = th_top
+    elif ok_top:
+        theta_top_ref = th_top
+    elif ok_bot:
+        theta_top_ref = th_bot
+    else:
+        theta_top_ref = theta_init
+
+    # 임시/확정 상·하 직선 법선
+    n_top = (-math.sin(th_top), math.cos(th_top))
+    n_bot = (-math.sin(th_bot), math.cos(th_bot))
+
+    # 상/하 간격이 지나치게 좁으면 폴백 표시
+    if (d_bot - d_top) < max(16.0, bh_rot * 0.75):
+        ok_top = False
+        ok_bot = False
+
+    def _fit_lr_edge(is_left: bool, l_top_n: tuple[float, float], l_top_d: float, l_bot_n: tuple[float, float], l_bot_d: float) -> tuple[float, float, float]:
+        """좌변(is_left=True) 또는 우변(is_left=False)을 `θ_top + 55° ~ 125°` 원근 전단 범위에서 독립 피팅한다."""
+        if is_glass:
+            pad_x = max(56.0, min(110.0, bw_rot * 0.28)) if not is_bubble else max(24.0, min(46.0, bw_rot * 0.20))
+        else:
+            pad_x = max(24.0, min(64.0, bw_rot * 0.28))
+
+        base_deg = math.degrees(theta_top_ref)
+        # Coarse sweep: θ_top + 55° ~ θ_top + 125° (1.5° step -> 47 angles, fast & covers full perspective shear)
+        coarse_phis = np.linspace(base_deg + 55.0, base_deg + 125.0, 47)
+
+        def _eval_side(phi_rad: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            # 하향 접선 s = (cos phi, sin phi), 우향 법선 m = (sin phi, -cos phi)
+            mx, my = math.sin(phi_rad), -math.cos(phi_rad)
+            proj_t = rel_txt[:, 0] * mx + rel_txt[:, 1] * my
+            t_min_m = float(np.percentile(proj_t, 1))
+            t_max_m = float(np.percentile(proj_t, 99))
+
+            if is_left:
+                d_vals = np.arange(math.floor(t_min_m - pad_x), math.ceil(t_min_m - 3.0) + 1, 1.0, dtype=np.float64)
+            else:
+                d_vals = np.arange(math.floor(t_max_m + 3.0), math.ceil(t_max_m + pad_x) + 1, 1.0, dtype=np.float64)
+            if len(d_vals) < 3:
+                return d_vals, np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+            # 직선 (m · (p - c0) = d)와 상단/하단 직선의 교점 벡터 계산
+            det_t = l_top_n[0] * my - l_top_n[1] * mx
+            det_b = l_bot_n[0] * my - l_bot_n[1] * mx
+            if abs(det_t) < 0.2 or abs(det_b) < 0.2:
+                return d_vals, np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+            p_top_x = cx0 + (l_top_d * my - l_top_n[1] * d_vals) / det_t
+            p_top_y = cy0 + (l_top_n[0] * d_vals - l_top_d * mx) / det_t
+            p_bot_x = cx0 + (l_bot_d * my - l_bot_n[1] * d_vals) / det_b
+            p_bot_y = cy0 + (l_bot_n[0] * d_vals - l_bot_d * mx) / det_b
+
+            # 코너 둥근 모서리 14% 제외 구간에서 K=24점 샘플링
+            t_frac = np.linspace(0.14, 0.86, 24)[None, :]
+            px = p_top_x[:, None] + t_frac * (p_bot_x - p_top_x)[:, None]
+            py = p_top_y[:, None] + t_frac * (p_bot_y - p_top_y)[:, None]
+
+            xi = np.clip(np.round(px).astype(np.int32), 0, w - 1)
+            yi = np.clip(np.round(py).astype(np.int32), 0, h - 1)
+            in_bounds = (px >= 2.0) & (px <= w - 3.0) & (py >= 2.0) & (py <= h - 3.0)
+
+            g_dir = np.abs(gx_map[yi, xi] * mx + gy_map[yi, xi] * my)
+            tw = txt_w[yi, xi]
+
+            sign_out = -1.0 if is_left else 1.0
+            step_l = 3.0
+            xi_out = np.clip(np.round(px + sign_out * step_l * mx).astype(np.int32), 0, w - 1)
+            yi_out = np.clip(np.round(py + sign_out * step_l * my).astype(np.int32), 0, h - 1)
+            xi_in = np.clip(np.round(px - sign_out * step_l * mx).astype(np.int32), 0, w - 1)
+            yi_in = np.clip(np.round(py - sign_out * step_l * my).astype(np.int32), 0, h - 1)
+
+            lab_out = lab_map[yi_out, xi_out]
+            lab_in = lab_map[yi_in, xi_in]
+            de_step = np.linalg.norm(lab_out - lab_in, axis=2)
+
+            if is_glass:
+                rim_v = r_rim[yi, xi]
+                resp = (rim_v * 2.7 + g_dir * 0.72 + de_step * 0.45) * tw
+                resp = np.where(in_bounds, resp, 0.0)
+                cov = np.mean((resp > 12.0).astype(np.float32), axis=1)
+                if is_bubble:
+                    prof = 0.45 * np.mean(resp, axis=1) + 0.55 * np.percentile(resp, 68, axis=1)
+                else:
+                    prof = np.mean(resp, axis=1) * (0.40 + 0.60 * cov)
+            else:
+                de_in_tile = np.linalg.norm(lab_in - tile_lab[None, None, :], axis=2)
+                de_out_tile = np.linalg.norm(lab_out - tile_lab[None, None, :], axis=2)
+                polarity_ok = (de_out_tile > de_in_tile + 8.0) & (de_in_tile < 52.0)
+                resp = (g_dir * 0.90 + de_step * 0.75) * tw * np.where(polarity_ok, 1.0, 0.18)
+                resp = np.where(in_bounds, resp, 0.0)
+                cov = np.mean(((resp > 14.0) & polarity_ok).astype(np.float32), axis=1)
+                prof = (0.50 * np.median(resp, axis=1) + 0.50 * np.percentile(resp, 72, axis=1)) * (0.35 + 0.65 * cov)
+
+            return d_vals, prof.astype(np.float32), cov.astype(np.float32)
+
+        def _pick_side_idx(prof: np.ndarray) -> int:
+            if is_glass:
+                if is_bubble:
+                    idx = _pick_nearest_strong_peak(prof, from_end=is_left, rel_thr=0.48, min_abs=9.0)
+                else:
+                    idx = _pick_outermost_peak(prof, prefer_low_idx=is_left, rel_thr=0.38, max_span_from_strongest=26, min_abs=7.0)
+                return idx if idx is not None else int(np.argmax(prof))
+            idx = _pick_nearest_strong_peak(prof, from_end=is_left, rel_thr=0.40, min_abs=12.0)
+            return idx if idx is not None else int(np.argmax(prof))
+
+        best_score = -1.0
+        best_phi_deg = base_deg + 90.0
+        best_d = -0.5 * bw_rot if is_left else 0.5 * bw_rot
+        best_cov = 0.0
+
+        for phi_deg in coarse_phis:
+            phi_rad = math.radians(float(phi_deg))
+            d_vals, prof, cov = _eval_side(phi_rad)
+            if len(prof) == 0:
+                continue
+            idx = _pick_side_idx(prof)
+            sc = float(prof[idx])
+            if sc > best_score:
+                best_score = sc
+                best_phi_deg = float(phi_deg)
+                best_d = float(d_vals[idx])
+                best_cov = float(cov[idx])
+
+        # Fine sweep: ±2.0° (0.25° step), clamped to θ_top + 55° ~ 125°
+        lo_p = max(base_deg + 55.0, best_phi_deg - 2.0)
+        hi_p = min(base_deg + 125.0, best_phi_deg + 2.0)
+        for phi_deg in np.linspace(lo_p, hi_p, 17):
+            phi_rad = math.radians(float(phi_deg))
+            d_vals, prof, cov = _eval_side(phi_rad)
+            if len(prof) == 0:
+                continue
+            idx = _pick_side_idx(prof)
+            sc = float(prof[idx])
+            if sc > best_score:
+                best_score = sc
+                best_phi_deg = float(phi_deg)
+                best_d = float(d_vals[idx])
+                best_cov = float(cov[idx])
+
+        if is_glass and best_score >= 9.0:
+            best_d = best_d - 1.0 if is_left else best_d + 1.0
+
+        conf = best_score * (0.4 + 0.6 * best_cov)
+        return math.radians(best_phi_deg), best_d, float(conf)
+
+    # 실패 변 폴백용 minAreaRect 사전 계산 (필요 시에만)
+    fb_quad: np.ndarray | None = None
+
+    def _get_fallback_lines() -> dict[str, tuple[tuple[float, float], float]]:
+        nonlocal fb_quad
+        if fb_quad is None:
+            fb_quad = _minarearect_fallback_quad(
+                img_rgb, maps, seed_bbox, anchor_bbox, theta_init,
+                kind=kind, solid_text_mask=solid_text_mask, fastsam_raw=fastsam_raw,
+            )
+        p_tl, p_tr, p_br, p_bl = fb_quad
+
+        def _seg_to_line(pa: np.ndarray, pb: np.ndarray, ref_n: tuple[float, float]) -> tuple[tuple[float, float], float]:
+            v = (pb - pa).astype(np.float64)
+            ln = max(1e-6, float(np.hypot(v[0], v[1])))
+            nn = (-v[1] / ln, v[0] / ln)
+            if nn[0] * ref_n[0] + nn[1] * ref_n[1] < 0.0:
+                nn = (-nn[0], -nn[1])
+            dd = nn[0] * (float(pa[0]) - cx0) + nn[1] * (float(pa[1]) - cy0)
+            return nn, dd
+
+        ref_tb = (-math.sin(theta_init), math.cos(theta_init))
+        ref_lr = (math.cos(theta_init), math.sin(theta_init))
+        return {
+            "top": _seg_to_line(p_tl, p_tr, ref_tb),
+            "bot": _seg_to_line(p_bl, p_br, ref_tb),
+            "left": _seg_to_line(p_tl, p_bl, ref_lr),
+            "right": _seg_to_line(p_tr, p_br, ref_lr),
+        }
+
+    # 상/하 실패 변만 minAreaRect 직선으로 대체한 뒤 좌/우 피팅 진행
+    if not ok_top or not ok_bot:
+        fb_lines = _get_fallback_lines()
+        if not ok_top:
+            n_top, d_top = fb_lines["top"]
+            th_top = math.atan2(n_top[0] * -1.0, n_top[1])
+        if not ok_bot:
+            n_bot, d_bot = fb_lines["bot"]
+            th_bot = math.atan2(n_bot[0] * -1.0, n_bot[1])
+
+    # Step 2: 좌변·우변 독립 피팅 (원근 전단 θ_top + 55° ~ 125° 허용)
+    phi_left, d_left, conf_left = _fit_lr_edge(True, n_top, d_top, n_bot, d_bot)
+    phi_right, d_right, conf_right = _fit_lr_edge(False, n_top, d_top, n_bot, d_bot)
+
+    min_lr_conf = 7.5 if is_glass else 10.5
+    ok_left = conf_left >= min_lr_conf
+    ok_right = conf_right >= min_lr_conf
+
+    n_left = (math.sin(phi_left), -math.cos(phi_left))
+    n_right = (math.sin(phi_right), -math.cos(phi_right))
+
+    if not ok_left or not ok_right:
+        fb_lines = _get_fallback_lines()
+        if not ok_left:
+            n_left, d_left = fb_lines["left"]
+            phi_left = math.atan2(n_left[0], -n_left[1])
+        if not ok_right:
+            n_right, d_right = fb_lines["right"]
+            phi_right = math.atan2(n_right[0], -n_right[1])
+
+    # Step 3: 4직선 교점으로 원근 사변형 Q = [P_TL, P_TR, P_BR, P_BL] 산출
+    p_tl = _intersect_normal_lines(n_top, d_top, n_left, d_left, c0)
+    p_tr = _intersect_normal_lines(n_top, d_top, n_right, d_right, c0)
+    p_br = _intersect_normal_lines(n_bot, d_bot, n_right, d_right, c0)
+    p_bl = _intersect_normal_lines(n_bot, d_bot, n_left, d_left, c0)
+
+    quad_ok = False
+    quad = np.zeros((4, 2), dtype=np.float32)
+    if all(p is not None for p in (p_tl, p_tr, p_br, p_bl)):
+        quad = np.stack([p_tl, p_tr, p_br, p_bl], axis=0).astype(np.float32)
+        if np.all(np.isfinite(quad)):
+            quad_int = np.round(quad).astype(np.int32)
+            area = float(cv2.contourArea(quad_int))
+            is_conv = bool(cv2.isContourConvex(quad_int))
+            in_img = (
+                float(quad[:, 0].min()) >= -16.0
+                and float(quad[:, 0].max()) <= w + 16.0
+                and float(quad[:, 1].min()) >= -16.0
+                and float(quad[:, 1].max()) <= h + 16.0
+            )
+            w_top = float(np.linalg.norm(quad[1] - quad[0]))
+            w_bot = float(np.linalg.norm(quad[2] - quad[3]))
+            h_left = float(np.linalg.norm(quad[3] - quad[0]))
+            h_right = float(np.linalg.norm(quad[2] - quad[1]))
+            aspect_ok = (
+                min(w_top, w_bot) >= max(24.0, bw_rot * 0.72)
+                and min(h_left, h_right) >= max(16.0, bh_rot * 0.72)
+                and max(w_top, w_bot) <= max(w * 0.90, bw_rot * 2.6)
+                and max(h_left, h_right) <= max(h * 0.65, bh_rot * 3.0)
+                and (min(w_top, w_bot) / max(1.0, max(w_top, w_bot))) >= 0.55
+                and (min(h_left, h_right) / max(1.0, max(h_left, h_right))) >= 0.55
+            )
+            if is_conv and in_img and area >= 300.0 and aspect_ok:
+                quad_ok = True
+
+    if not quad_ok:
+        _get_fallback_lines()
+        quad = fb_quad.copy()
+
+    quad[:, 0] = np.clip(quad[:, 0], 0.0, float(w - 1))
+    quad[:, 1] = np.clip(quad[:, 1], 0.0, float(h - 1))
+
+    wc = max(16, int(round(0.5 * (float(np.linalg.norm(quad[1] - quad[0])) + float(np.linalg.norm(quad[2] - quad[3]))))))
+    hc = max(16, int(round(0.5 * (float(np.linalg.norm(quad[3] - quad[0])) + float(np.linalg.norm(quad[2] - quad[1]))))))
+
+    dst_pts = np.array([[0.0, 0.0], [float(wc), 0.0], [float(wc), float(hc)], [0.0, float(hc)]], dtype=np.float32)
+    homography_H = cv2.getPerspectiveTransform(quad.astype(np.float32), dst_pts)
+
+    radius = _estimate_quad_corner_radius(
+        maps,
+        homography_H,
+        (wc, hc),
+        min_r=4,
+        max_r=22 if is_glass else 16,
+        default_r=12.0 if is_glass else 10.0,
+    )
+
+    quad_info: dict[str, Any] = {
+        "quad_4pt": [[round(float(px), 2), round(float(py), 2)] for px, py in quad],
+        "homography_H": homography_H.tolist(),
+        "canonical_wh": [int(wc), int(hc)],
+        "corner_radius": float(radius),
+        "top_angle_deg": round(float(math.degrees(th_top)), 2),
+        "bot_angle_deg": round(float(math.degrees(th_bot)), 2),
+        "left_angle_deg": round(float(math.degrees(phi_left)), 2),
+        "right_angle_deg": round(float(math.degrees(phi_right)), 2),
+        "fit_ok": {
+            "top": bool(ok_top),
+            "bot": bool(ok_bot),
+            "left": bool(ok_left),
+            "right": bool(ok_right),
+            "quad_valid": bool(quad_ok),
+        },
+    }
+    return quad, quad_info
+
+
+def _detect_inner_photo_or_frame_lock(
+    img_rgb: np.ndarray,
+    maps: dict[str, np.ndarray],
+    mask_bool: np.ndarray,
+    *,
+    quad_info: dict[str, Any] | None = None,
+    solid_text_mask: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """폴라로이드/나무 액자 내부 사진 창(`std_photo >= 20`, `std_margin <= 15`, 3변 이상 내부 프레임 에지)을 탐지해 `photo_lock` 마스크를 반환한다."""
+    h, w = img_rgb.shape[:2]
+    ys, xs = np.where(mask_bool)
+    if len(xs) < 3000:
+        return None
+    x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 80 or bh < 80:
+        return None
+
+    use_quad = (
+        isinstance(quad_info, dict)
+        and quad_info.get("homography_H") is not None
+        and quad_info.get("canonical_wh") is not None
+    )
+
+    if use_quad:
+        wc, hc = int(quad_info["canonical_wh"][0]), int(quad_info["canonical_wh"][1])
+        if wc < 80 or hc < 80:
+            return None
+        h_mat = np.asarray(quad_info["homography_H"], dtype=np.float64)
+        work_rgb = cv2.warpPerspective(img_rgb, h_mat, (wc, hc), flags=cv2.INTER_LINEAR)
+        work_txt = (
+            cv2.warpPerspective(solid_text_mask, h_mat, (wc, hc), flags=cv2.INTER_NEAREST) > 127
+            if (solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w))
+            else np.zeros((hc, wc), dtype=bool)
+        )
+        rw, rh = wc, hc
+    else:
+        work_rgb = img_rgb[y1:y2, x1:x2]
+        work_txt = (
+            solid_text_mask[y1:y2, x1:x2] > 127
+            if (solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w))
+            else np.zeros((bh, bw), dtype=bool)
+        )
+        rw, rh = bw, bh
+
+    gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray_s = cv2.GaussianBlur(gray, (3, 3), 0.7)
+    sy = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3))
+    sx = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3))
+
+    txt_dil = (
+        cv2.dilate(work_txt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127
+        if work_txt.any()
+        else np.zeros((rh, rw), dtype=bool)
+    )
+    tw = np.where(txt_dil, 0.1, 1.0).astype(np.float32)
+    sy_w = sy * tw
+    sx_w = sx * tw
+
+    # 내부 프레임 4변 후보 탐색 구간 (폴라로이드 하단 여백 최대 42% 허용)
+    lx_a, lx_b = max(4, int(round(rw * 0.04))), max(8, int(round(rw * 0.25)))
+    rx_a, rx_b = min(rw - 8, int(round(rw * 0.75))), min(rw - 4, int(round(rw * 0.96)))
+    ty_a, ty_b = max(4, int(round(rh * 0.04))), max(8, int(round(rh * 0.28)))
+    by_a, by_b = min(rh - 8, int(round(rh * 0.48))), min(rh - 4, int(round(rh * 0.95)))
+    if lx_b <= lx_a or rx_b <= rx_a or ty_b <= ty_a or by_b <= by_a:
+        return None
+
+    # 1차 대략적 내부 프레임 경계 프로파일
+    mid_y1, mid_y2 = int(round(rh * 0.22)), int(round(rh * 0.72))
+    mid_x1, mid_x2 = int(round(rw * 0.20)), int(round(rw * 0.80))
+
+    l_prof = np.median(sx_w[mid_y1:mid_y2, lx_a:lx_b], axis=0)
+    r_prof = np.median(sx_w[mid_y1:mid_y2, rx_a:rx_b], axis=0)
+    t_prof = np.median(sy_w[ty_a:ty_b, mid_x1:mid_x2], axis=1)
+    b_prof = np.median(sy_w[by_a:by_b, mid_x1:mid_x2], axis=1)
+
+    px1 = lx_a + int(np.argmax(l_prof))
+    px2 = rx_a + int(np.argmax(r_prof))
+    py1 = ty_a + int(np.argmax(t_prof))
+    py2 = by_a + int(np.argmax(b_prof))
+
+    if (px2 - px1) < rw * 0.45 or (py2 - py1) < rh * 0.35:
+        return None
+
+    # 확정된 창 [px1:px2, py1:py2]을 따라 4변 내부 프레임 에지 강도 정밀 검증 (3변 이상 필수!)
+    edge_thr = 16.0
+    e_top = float(np.median(sy_w[max(0, py1 - 1) : min(rh, py1 + 2), px1 + 4 : max(px1 + 5, px2 - 4)].max(axis=0)))
+    e_bot = float(np.median(sy_w[max(0, py2 - 1) : min(rh, py2 + 2), px1 + 4 : max(px1 + 5, px2 - 4)].max(axis=0)))
+    e_left = float(np.median(sx_w[py1 + 4 : max(py1 + 5, py2 - 4), max(0, px1 - 1) : min(rw, px1 + 2)].max(axis=1)))
+    e_right = float(np.median(sx_w[py1 + 4 : max(py1 + 5, py2 - 4), max(0, px2 - 1) : min(rw, px2 + 2)].max(axis=1)))
+
+    strong_edges = sum(1 for ev in (e_top, e_bot, e_left, e_right) if ev >= edge_thr)
+    if strong_edges < 3:
+        return None
+
+    # 사진 창 내부 vs 프레임 여백 표준편차 검증 (std_photo >= 20, std_margin <= 15)
+    photo_m = np.zeros((rh, rw), dtype=bool)
+    photo_m[py1 + 2 : max(py1 + 3, py2 - 2), px1 + 2 : max(px1 + 3, px2 - 2)] = True
+    photo_clean = photo_m & (~txt_dil)
+    if int(photo_clean.sum()) < 200:
+        return None
+
+    margin_m = np.zeros((rh, rw), dtype=bool)
+    margin_m[2 : max(3, rh - 2), 2 : max(3, rw - 2)] = True
+    margin_m[max(0, py1 - 3) : min(rh, py2 + 4), max(0, px1 - 3) : min(rw, px2 + 4)] = False
+    margin_clean = margin_m & (~txt_dil)
+    if int(margin_clean.sum()) < 100:
+        return None
+
+    std_photo = float(np.mean(np.std(work_rgb[photo_clean].astype(np.float32), axis=0)))
+    std_margin = float(np.mean(np.std(work_rgb[margin_clean].astype(np.float32), axis=0)))
+    if std_photo < 20.0 or std_margin > 15.0:
+        return None
+
+    # 프레임 내부 사진 영역 전체를 photo_lock 마스크(H, W uint8 0/255)로 역매핑
+    lock_local = np.zeros((rh, rw), dtype=np.uint8)
+    lock_local[py1:py2, px1:px2] = 255
+
+    full_lock = np.zeros((h, w), dtype=np.uint8)
+    if use_quad:
+        try:
+            h_inv = np.linalg.inv(np.asarray(quad_info["homography_H"], dtype=np.float64))
+            warped = cv2.warpPerspective(lock_local, h_inv, (w, h), flags=cv2.INTER_NEAREST)
+            full_lock = np.where((warped > 127) & mask_bool, 255, 0).astype(np.uint8)
+        except np.linalg.LinAlgError:
+            return None
+    else:
+        sub_mask = mask_bool[y1:y2, x1:x2]
+        full_lock[y1:y2, x1:x2] = np.where((lock_local > 127) & sub_mask, 255, 0).astype(np.uint8)
+
+    if int((full_lock > 127).sum()) < 200:
+        return None
+
+    logger.info(
+        "내부 사진/액자 창 탐지(photo_lock): std_photo=%.1f, std_margin=%.1f, edges=%d, lock_px=%d",
+        std_photo,
+        std_margin,
+        strong_edges,
+        int((full_lock > 127).sum()),
+    )
+    return full_lock
+
+
+# =============================================================================
 # 2. 전용 추출기 1: `ui_glass_bar` (반투명 프로스티드 유리 제목바)
 # =============================================================================
 
@@ -460,15 +1575,69 @@ def _extract_glass_bar(
     solid_text_mask: np.ndarray,
     maps: dict[str, np.ndarray],
     texts: list[dict[str, Any]] | None = None,
+    scene_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """상단 반투명 프로스티드 유리 제목바를 이중 테두리 최외곽 스냅 + 해석적 둥근 사각형으로 추출한다."""
+    """상단 반투명 프로스티드 유리 제목바를 추출한다.
+
+    - 수평 무회귀 게이트(`abs(angle_deg) < 2.0`): 기존 수평 이중 테두리 스냅 100% 그대로 실행
+    - 기울어진 호스트(`abs(angle_deg) >= 2.0`): 4변 독립 직선 피팅 원근 사변형 + Jacobian AA 알파
+    """
     h, w = img_rgb.shape[:2]
     nb = node.get("bbox")
     if not nb or len(nb) < 4:
         return None
     seed_bbox = _clip_bbox_xyxy(nb[0], nb[1], nb[0] + nb[2], nb[1] + nb[3], w, h)
     anchor_bbox = _get_node_text_anchor_bbox(node, solid_text_mask, texts, w, h)
+    angle_deg = _resolve_node_rotation_deg(node, scene_graph, texts)
 
+    if abs(angle_deg) >= 2.0:
+        quad, quad_info = _snap_tilted_quad_4sides(
+            img_rgb,
+            maps,
+            seed_bbox,
+            anchor_bbox,
+            angle_deg,
+            kind="ui_glass_bar",
+            solid_text_mask=solid_text_mask,
+        )
+        radius = float(quad_info["corner_radius"])
+        h_mat = np.asarray(quad_info["homography_H"], dtype=np.float64)
+        c_wh = tuple(quad_info["canonical_wh"])
+        alpha_f, sdf_img = _draw_quad_rounded_rect_alpha(h, w, quad, h_mat, c_wh, radius, return_sdf=True)
+        alpha_f = _trim_exterior_mat_fringe(img_rgb, maps, alpha_f, solid_text_mask, sdf_img=sdf_img)
+        mask_u8 = (alpha_f >= 0.5).astype(np.uint8) * 255
+        ys, xs = np.where(mask_u8 > 127)
+        if len(xs) < 400:
+            return None
+        bx1, by1, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        photo_lock = _detect_inner_photo_or_frame_lock(
+            img_rgb, maps, mask_u8 > 127, quad_info=quad_info, solid_text_mask=solid_text_mask
+        )
+        res_dict: dict[str, Any] = {
+            "mask": mask_u8,
+            "source_rgb": img_rgb,
+            "alpha_f": alpha_f,
+            "bbox": [bx1, by1, bx2 - bx1, by2 - by1],
+            "corner_radius": float(radius),
+            "quad_info": {
+                "quad_4pt": quad_info["quad_4pt"],
+                "homography_H": quad_info["homography_H"],
+                "canonical_wh": quad_info["canonical_wh"],
+            },
+            "rotation_deg": float(angle_deg),
+            "label": "ui_glass_bar",
+            "layer_level": 3,
+            "layer_tier": "ui_glass_bar",
+            "material_type": "frosted_glass",
+            "needs_text_inpaint": True,
+            "has_intentional_white": True,
+            "node_id": str(node.get("id", "ui_glass_bar")),
+        }
+        if photo_lock is not None:
+            res_dict["photo_lock"] = photo_lock
+        return res_dict
+
+    # 수평 무회귀 게이트 (abs(angle_deg) < 2.0): 기존 수평 추출 코드 100% 그대로 실행
     x1, y1, x2, y2, radius = _snap_glass_box_4sides(maps, seed_bbox, anchor_bbox, is_bubble=False)
     alpha_f = _draw_rounded_rect_alpha(h, w, x1, y1, x2, y2, radius)
     mask_u8 = (alpha_f >= 0.5).astype(np.uint8) * 255
@@ -481,6 +1650,7 @@ def _extract_glass_bar(
         "alpha_f": alpha_f,
         "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
         "corner_radius": float(radius),
+        "rotation_deg": float(angle_deg),
         "label": "ui_glass_bar",
         "layer_level": 3,
         "layer_tier": "ui_glass_bar",
@@ -693,6 +1863,7 @@ def _extract_speech_bubble(
     solid_text_mask: np.ndarray,
     maps: dict[str, np.ndarray],
     texts: list[dict[str, Any]] | None = None,
+    scene_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """반투명 말풍선 본체(둥근 사각형) + 4변 결손/삼각형 꼬리를 단일 PNG 마스크로 통합 추출한다."""
     h, w = img_rgb.shape[:2]
@@ -701,7 +1872,58 @@ def _extract_speech_bubble(
         return None
     seed_bbox = _clip_bbox_xyxy(nb[0], nb[1], nb[0] + nb[2], nb[1] + nb[3], w, h)
     anchor_bbox = _get_node_text_anchor_bbox(node, solid_text_mask, texts, w, h)
+    angle_deg = _resolve_node_rotation_deg(node, scene_graph, texts)
 
+    if abs(angle_deg) >= 2.0:
+        quad, quad_info = _snap_tilted_quad_4sides(
+            img_rgb,
+            maps,
+            seed_bbox,
+            anchor_bbox,
+            angle_deg,
+            kind="ui_speech_bubble",
+            solid_text_mask=solid_text_mask,
+        )
+        radius = float(quad_info["corner_radius"])
+        h_mat = np.asarray(quad_info["homography_H"], dtype=np.float64)
+        c_wh = tuple(quad_info["canonical_wh"])
+        alpha_f, sdf_img = _draw_quad_rounded_rect_alpha(h, w, quad, h_mat, c_wh, radius, return_sdf=True)
+        alpha_f = _trim_exterior_mat_fringe(img_rgb, maps, alpha_f, solid_text_mask, sdf_img=sdf_img)
+        mask_u8 = (alpha_f >= 0.5).astype(np.uint8) * 255
+        ys, xs = np.where(mask_u8 > 127)
+        if len(xs) < 250:
+            return None
+        bx1, by1, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        photo_lock = _detect_inner_photo_or_frame_lock(
+            img_rgb, maps, mask_u8 > 127, quad_info=quad_info, solid_text_mask=solid_text_mask
+        )
+        res_b: dict[str, Any] = {
+            "mask": mask_u8,
+            "source_rgb": img_rgb,
+            "alpha_f": alpha_f,
+            "bbox": [bx1, by1, bx2 - bx1, by2 - by1],
+            "body_bbox": [bx1, by1, bx2 - bx1, by2 - by1],
+            "pointer_dir": None,
+            "tail_polygon": None,
+            "quad_info": {
+                "quad_4pt": quad_info["quad_4pt"],
+                "homography_H": quad_info["homography_H"],
+                "canonical_wh": quad_info["canonical_wh"],
+            },
+            "rotation_deg": float(angle_deg),
+            "label": "ui_speech_bubble",
+            "layer_level": 3,
+            "layer_tier": "ui_speech_bubble",
+            "material_type": "frosted_glass",
+            "needs_text_inpaint": True,
+            "has_intentional_white": True,
+            "node_id": str(node.get("id", "ui_speech_bubble")),
+        }
+        if photo_lock is not None:
+            res_b["photo_lock"] = photo_lock
+        return res_b
+
+    # 수평 무회귀 게이트 (abs(angle_deg) < 2.0): 기존 수평 말풍선 추출 코드 100% 그대로 실행
     # 1) 본체 둥근 사각형 정밀 스냅
     x1, y1, x2, y2, radius = _snap_glass_box_4sides(maps, seed_bbox, anchor_bbox, is_bubble=True)
     alpha_body = _draw_rounded_rect_alpha(h, w, x1, y1, x2, y2, radius)
@@ -759,6 +1981,7 @@ def _extract_speech_bubble(
         "body_bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
         "pointer_dir": best_side,
         "tail_polygon": tail_pts,
+        "rotation_deg": float(angle_deg),
         "label": "ui_speech_bubble",
         "layer_level": 3,
         "layer_tier": "ui_speech_bubble",
@@ -1124,8 +2347,14 @@ def _detect_tile_occlusion_and_amodal_restore(
     scene_graph: dict[str, Any],
     *,
     grid_extrapolated: bool = False,
+    photo_lock: np.ndarray | None = None,
+    quad_info: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """3D 타일 내부의 가림 픽셀(`M_occ`)을 검출하고 Context-Isolated ROI에서 LaMa Amodal 복원한다."""
+    """3D 타일 내부의 가림 픽셀(`M_occ`)을 검출하고 Context-Isolated ROI에서 LaMa Amodal 복원한다.
+
+    `photo_lock`(폴라로이드/나무 액자 내부 사진) 및 대칭 내접 디자인(금색 헤더·빨간 박스)은
+    Amodal 덮어쓰기에서 100% 보호(스킵)한다.
+    """
     h, w = img_rgb.shape[:2]
     pad = 24
     rx1, ry1, rx2, ry2 = _clip_bbox_xyxy(x1 - pad, y1 - pad, x2 + pad, y2 + pad, w, h)
@@ -1137,15 +2366,34 @@ def _detect_tile_occlusion_and_amodal_restore(
         if solid_text_mask is not None
         else np.zeros(roi_tile.shape, dtype=bool)
     )
+    roi_photo_lock = (
+        (photo_lock[ry1:ry2, rx1:rx2] > 127)
+        if (photo_lock is not None and photo_lock.shape[:2] == (h, w))
+        else np.zeros(roi_tile.shape, dtype=bool)
+    )
 
     rh, rw = roi_tile.shape[:2]
     tile_h = max(1, y2 - y1)
+    tile_w = max(1, x2 - x1)
     bevel_split_y = max(0, min(rh, (y2 - ry1) - max(8, int(round(tile_h * 0.22)))))
 
-    # 1) 타일 상단면의 순수 재질 대표 Lab 분포 (중앙부, 텍스트 제외)
-    pure_top = roi_tile.copy()
-    pure_top[bevel_split_y:, :] = False
-    pure_top &= ~roi_txt
+    # 기울어진 원근 사변형(quad_info)인 경우 v_norm >= 0.78 기반 베벨 마스크 산출
+    bevel_mask = np.zeros((rh, rw), dtype=bool)
+    bevel_mask[bevel_split_y:, :] = True
+    if isinstance(quad_info, dict) and quad_info.get("homography_H") is not None and quad_info.get("canonical_wh") is not None:
+        try:
+            h_mat = np.asarray(quad_info["homography_H"], dtype=np.float64)
+            hc_q = max(1.0, float(quad_info["canonical_wh"][1]))
+            yy_q, xx_q = np.mgrid[ry1:ry2, rx1:rx2].astype(np.float64)
+            den_q = h_mat[2, 0] * xx_q + h_mat[2, 1] * yy_q + h_mat[2, 2]
+            den_q = np.where(np.abs(den_q) < 1e-8, 1e-8, den_q)
+            v_norm_q = ((h_mat[1, 0] * xx_q + h_mat[1, 1] * yy_q + h_mat[1, 2]) / den_q) / hc_q
+            bevel_mask = v_norm_q >= 0.78
+        except Exception:
+            pass
+
+    # 1) 타일 상단면의 순수 재질 대표 Lab 분포 (중앙부, 텍스트 및 photo_lock 제외)
+    pure_top = roi_tile & (~bevel_mask) & (~roi_txt) & (~roi_photo_lock)
     # 가림이 주로 발생하는 외곽 12px 테두리를 제외한 중앙 코어에서 대표색 추출
     core_mask = cv2.erode(pure_top.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     sample_mask = core_mask if int(core_mask.sum()) >= 80 else pure_top
@@ -1163,9 +2411,7 @@ def _detect_tile_occlusion_and_amodal_restore(
     top_de_mad = float(np.median(np.abs(top_de_all - top_de_med))) + 1.5
 
     # 하단 베벨 영역 대표 Lab (가림 오탐 방지)
-    pure_bevel = roi_tile.copy()
-    pure_bevel[:bevel_split_y, :] = False
-    pure_bevel &= ~roi_txt
+    pure_bevel = roi_tile & bevel_mask & (~roi_txt) & (~roi_photo_lock)
     if int(pure_bevel.sum()) >= 30:
         bev_med = np.median(roi_lab[pure_bevel], axis=0)
     else:
@@ -1192,20 +2438,20 @@ def _detect_tile_occlusion_and_amodal_restore(
                     if ox2 > ox1 and oy2 > oy1:
                         occ_hint_mask[oy1:oy2, ox1:ox2] = True
 
-    # 3) 이질적 가림 픽셀(M_occ) 검출
+    # 3) 이질적 가림 픽셀(M_occ) 검출 (photo_lock 영역 100% 제외)
     de_top = np.linalg.norm(roi_lab - top_med[None, None, :], axis=2)
     de_bev = np.linalg.norm(roi_lab - bev_med[None, None, :], axis=2)
-    de_min = np.where(np.arange(rh)[:, None] >= bevel_split_y, np.minimum(de_top, de_bev), de_top)
+    de_min = np.where(bevel_mask, np.minimum(de_top, de_bev), de_top)
 
     # 임계값: Scene Graph OCCLUDES 힌트나 격자 외삽이 있으면 약간 민감하게, 아니면 엄격하게
     thr_de = max(20.0 if (has_sg_occluder or grid_extrapolated) else 25.0, top_de_med + 4.2 * top_de_mad)
     # 또한 밝기가 타일보다 현저히 높거나(흰색 줄/기둥) 현저히 낮은(어두운 자동차/그림자 기둥) 이상치
     dl_abs = np.abs(roi_lab[:, :, 0] - top_med[0])
-    raw_occ = roi_tile & (~roi_txt) & ((de_min > thr_de) | ((dl_abs > 38.0) & (de_min > 18.0)))
+    raw_occ = roi_tile & (~roi_txt) & (~roi_photo_lock) & ((de_min > thr_de) | ((dl_abs > 38.0) & (de_min > 18.0)))
 
     # Scene Graph OCCLUDES 힌트와 겹치면 임계 완화
     if has_sg_occluder and occ_hint_mask.any():
-        raw_occ |= roi_tile & (~roi_txt) & occ_hint_mask & (de_min > max(15.0, thr_de * 0.72))
+        raw_occ |= roi_tile & (~roi_txt) & (~roi_photo_lock) & occ_hint_mask & (de_min > max(15.0, thr_de * 0.72))
 
     # 형태학적 정리 후, 반드시 타일 외곽 경계(테두리 7px 이내)에 접촉한 연결 성분만 채택!
     # (내부 고유의 나뭇결/콘크리트 얼룩 오탐 0% 보장)
@@ -1218,15 +2464,51 @@ def _detect_tile_occlusion_and_amodal_restore(
     num_l, labels, stats, _ = cv2.connectedComponentsWithStats(raw_u8, connectivity=8)
     m_occ = np.zeros((rh, rw), dtype=bool)
     tile_area = max(1, int(roi_tile.sum()))
+    roi_hsv_s = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2HSV)[:, :, 1].astype(np.float32)
+
+    tile_ys, tile_xs = np.where(roi_tile)
+    tx_min_r, tx_max_r = int(tile_xs.min()), int(tile_xs.max())
+    ty_min_r, ty_max_r = int(tile_ys.min()), int(tile_ys.max())
+    t_cx_r = 0.5 * (tx_min_r + tx_max_r)
+    t_w_r = max(1.0, float(tx_max_r - tx_min_r + 1))
 
     for lbl in range(1, num_l):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if area < 45 or area > int(tile_area * 0.42):
             continue
         comp = labels == lbl
+        # photo_lock과 실질적으로 겹치면 즉시 스킵
+        if roi_photo_lock.any() and int((comp & roi_photo_lock).sum()) > 0:
+            continue
         # 외곽 경계 접촉 필수
         if int((comp & tile_border_band).sum()) < 8:
             continue
+
+        # [v7.0] 대칭 내접 디자인(금색 헤더·빨간 박스·고채도 배너) Amodal 덮어쓰기 스킵!
+        cx_l = int(stats[lbl, cv2.CC_STAT_LEFT])
+        cy_l = int(stats[lbl, cv2.CC_STAT_TOP])
+        cw_l = max(1, int(stats[lbl, cv2.CC_STAT_WIDTH]))
+        ch_l = max(1, int(stats[lbl, cv2.CC_STAT_HEIGHT]))
+        rect_ext = float(area) / float(cw_l * ch_l)
+        comp_cx = cx_l + 0.5 * cw_l
+        left_gap = max(0.0, float(cx_l - tx_min_r))
+        right_gap = max(0.0, float(tx_max_r - (cx_l + cw_l - 1)))
+        is_horiz_sym = abs(left_gap - right_gap) <= max(10.0, 0.12 * t_w_r)
+        is_full_band = (cw_l >= 0.70 * t_w_r) and is_horiz_sym and (rect_ext >= 0.68)
+        is_centered_inscribed_box = (
+            abs(comp_cx - t_cx_r) <= 0.12 * t_w_r
+            and rect_ext >= 0.72
+            and float(np.median(roi_hsv_s[comp])) >= 65.0
+        )
+        if is_full_band or is_centered_inscribed_box:
+            logger.debug(
+                "대칭 내접 디자인(헤더/박스) Amodal 스킵: node=%s, area=%d, rect_ext=%.2f",
+                node_id,
+                area,
+                rect_ext,
+            )
+            continue
+
         m_occ |= comp
 
     if int(m_occ.sum()) < 45:
@@ -1234,10 +2516,16 @@ def _detect_tile_occlusion_and_amodal_restore(
 
     # 4) Context-Isolated ROI 생성:
     #    타일 바깥(~roi_tile)을 타일 내부의 가려지지 않은 순수 최근접 픽셀 색으로 프리패딩!
-    m_occ_dil = (cv2.dilate(m_occ.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127) & roi_tile
-    valid_tile_src = roi_tile & (~m_occ_dil) & (~roi_txt)
+    m_occ_dil = (
+        (cv2.dilate(m_occ.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127)
+        & roi_tile
+        & (~roi_photo_lock)
+    )
+    if int(m_occ_dil.sum()) < 25:
+        return img_rgb, False
+    valid_tile_src = roi_tile & (~m_occ_dil) & (~roi_txt) & (~roi_photo_lock)
     if int(valid_tile_src.sum()) < 50:
-        valid_tile_src = roi_tile & (~m_occ_dil)
+        valid_tile_src = roi_tile & (~m_occ_dil) & (~roi_photo_lock)
     if int(valid_tile_src.sum()) < 20:
         return img_rgb, False
 
@@ -1286,17 +2574,99 @@ def _extract_3d_tiles_batch(
     """모든 `ui_tile_3d` 노드를 1차 개별 스냅(전/후 이웃 Hard Clamp) → 2차 형제 격자 정합 → Amodal 복원 순으로 일괄 추출한다."""
     h, w = img_rgb.shape[:2]
 
-    # 유효 노드 및 seed bbox 사전 수집 (동일 행 인접 타일 Hard Clamp 기준)
-    valid_entries: list[tuple[dict[str, Any], tuple[int, int, int, int]]] = []
+    # 유효 노드 및 seed bbox 사전 수집 (수평 무회귀 게이트: abs(angle_deg) < 2.0 vs 기울어진 원근 사변형 분리)
+    valid_entries: list[tuple[dict[str, Any], tuple[int, int, int, int], float]] = []
+    tilted_entries: list[tuple[dict[str, Any], tuple[int, int, int, int], float]] = []
     for node in tile_nodes:
         nb = node.get("bbox")
         if not nb or len(nb) < 4:
             continue
         seed_bbox = _clip_bbox_xyxy(nb[0], nb[1], nb[0] + nb[2], nb[1] + nb[3], w, h)
-        valid_entries.append((node, seed_bbox))
+        ang = _resolve_node_rotation_deg(node, scene_graph, texts)
+        if abs(ang) >= 2.0:
+            tilted_entries.append((node, seed_bbox, ang))
+        else:
+            valid_entries.append((node, seed_bbox, ang))
 
+    results: list[dict[str, Any]] = []
+
+    # ------------------------------------------------------------------
+    # (A) 기울어진 3D 타일 원근 사변형 파이프라인 (abs(angle_deg) >= 2.0)
+    # ------------------------------------------------------------------
+    for node, seed_bbox, ang in tilted_entries:
+        anchor_bbox = _get_node_text_anchor_bbox(node, solid_text_mask, texts, w, h)
+        quad, quad_info = _snap_tilted_quad_4sides(
+            img_rgb,
+            maps,
+            seed_bbox,
+            anchor_bbox,
+            ang,
+            kind="ui_tile_3d",
+            solid_text_mask=solid_text_mask,
+            fastsam_raw=fastsam_raw,
+        )
+        radius = float(quad_info["corner_radius"])
+        h_mat = np.asarray(quad_info["homography_H"], dtype=np.float64)
+        c_wh = tuple(quad_info["canonical_wh"])
+        alpha_f, sdf_img = _draw_quad_rounded_rect_alpha(h, w, quad, h_mat, c_wh, radius, return_sdf=True)
+        alpha_f = _trim_exterior_mat_fringe(img_rgb, maps, alpha_f, solid_text_mask, sdf_img=sdf_img)
+        mask_u8 = (alpha_f >= 0.5).astype(np.uint8) * 255
+        ys_t, xs_t = np.where(mask_u8 > 127)
+        if len(xs_t) < 300:
+            continue
+        bx1, by1, bx2, by2 = int(xs_t.min()), int(ys_t.min()), int(xs_t.max()) + 1, int(ys_t.max()) + 1
+
+        clean_quad_info = {
+            "quad_4pt": quad_info["quad_4pt"],
+            "homography_H": quad_info["homography_H"],
+            "canonical_wh": quad_info["canonical_wh"],
+        }
+        photo_lock = _detect_inner_photo_or_frame_lock(
+            img_rgb, maps, mask_u8 > 127, quad_info=clean_quad_info, solid_text_mask=solid_text_mask
+        )
+        tile_rgb, did_amodal = _detect_tile_occlusion_and_amodal_restore(
+            img_rgb,
+            maps,
+            bx1,
+            by1,
+            bx2,
+            by2,
+            alpha_f,
+            solid_text_mask,
+            node,
+            scene_graph,
+            grid_extrapolated=False,
+            photo_lock=photo_lock,
+            quad_info=clean_quad_info,
+        )
+        sub_l = float(np.median(maps["lab"][mask_u8 > 127, 0]))
+        has_white = bool(sub_l >= 195.0)
+        item_t: dict[str, Any] = {
+            "mask": mask_u8,
+            "source_rgb": tile_rgb,
+            "alpha_f": alpha_f,
+            "bbox": [bx1, by1, bx2 - bx1, by2 - by1],
+            "corner_radius": float(radius),
+            "quad_info": clean_quad_info,
+            "rotation_deg": float(ang),
+            "amodal_restored": did_amodal,
+            "label": "ui_tile_3d",
+            "layer_level": 2,
+            "layer_tier": "ui_tile_3d",
+            "material_type": "textured_3d",
+            "needs_text_inpaint": True,
+            "has_intentional_white": has_white,
+            "node_id": str(node.get("id", "ui_tile_3d")),
+        }
+        if photo_lock is not None:
+            item_t["photo_lock"] = photo_lock
+        results.append(item_t)
+
+    # ------------------------------------------------------------------
+    # (B) 수평 무회귀 게이트 (abs(angle_deg) < 2.0): 기존 수평 일괄 추출 100% 그대로
+    # ------------------------------------------------------------------
     if not valid_entries:
-        return []
+        return results
 
     # Scene Graph에서 ALIGNED_GRID로 정합된 노드 ID 수집
     aligned_grid_ids: set[str] = set()
@@ -1307,10 +2677,10 @@ def _extract_3d_tiles_batch(
             if edge.get("dst"):
                 aligned_grid_ids.add(str(edge["dst"]))
 
-    all_seed_bboxes = [sb for _, sb in valid_entries]
+    all_seed_bboxes = [sb for _, sb, _ in valid_entries]
     records: list[dict[str, Any]] = []
 
-    for idx, (node, seed_bbox) in enumerate(valid_entries):
+    for idx, (node, seed_bbox, ang) in enumerate(valid_entries):
         node_id = str(node.get("id", ""))
         other_seeds = [sb for j, sb in enumerate(all_seed_bboxes) if j != idx]
         # 스냅 전: 동일 행(y 겹침 >= 40%) 좌/우 인접 타일 Hard Clamp 경계 산출
@@ -1335,6 +2705,7 @@ def _extract_3d_tiles_batch(
                 "node": node,
                 "seed_bbox": seed_bbox,
                 "max_w_ratio": max_w_ratio,
+                "rotation_deg": float(ang),
                 "x1": x1,
                 "y1": y1,
                 "x2": x2,
@@ -1389,7 +2760,6 @@ def _extract_3d_tiles_batch(
     # 격자 정합 직후 2차(최종) Hard Clamp
     _apply_post_hard_clamp(records)
 
-    results: list[dict[str, Any]] = []
     for rec in records:
         x1, y1, x2, y2 = rec["x1"], rec["y1"], rec["x2"], rec["y2"]
         # [v5.2.5] 밝은 명판(금색 바 등)이 어두운 배경/구분선까지 과확장된 경우 좌·우 어두운 여백 정밀 트리밍
@@ -1424,7 +2794,12 @@ def _extract_3d_tiles_batch(
         if int((mask_u8 > 127).sum()) < 300:
             continue
 
-        # 3차: 가림 픽셀 검출 및 Context-Isolated LaMa Amodal 복원
+        # 내부 사진/액자 창 탐지(photo_lock)
+        photo_lock = _detect_inner_photo_or_frame_lock(
+            img_rgb, maps, mask_u8 > 127, quad_info=None, solid_text_mask=solid_text_mask
+        )
+
+        # 3차: 가림 픽셀 검출 및 Context-Isolated LaMa Amodal 복원 (photo_lock & 대칭 디자인 보호)
         tile_rgb, did_amodal = _detect_tile_occlusion_and_amodal_restore(
             img_rgb,
             maps,
@@ -1437,29 +2812,32 @@ def _extract_3d_tiles_batch(
             rec["node"],
             scene_graph,
             grid_extrapolated=bool(rec["grid_extrapolated"]),
+            photo_lock=photo_lock,
         )
 
         # 밝은 크림/흰색 타일 여부 체크
         sub_l = float(np.median(maps["lab"][y1:y2, x1:x2, 0]))
         has_white = bool(sub_l >= 195.0)
 
-        results.append(
-            {
-                "mask": mask_u8,
-                "source_rgb": tile_rgb,
-                "alpha_f": alpha_f,
-                "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
-                "corner_radius": float(radius),
-                "amodal_restored": did_amodal,
-                "label": "ui_tile_3d",
-                "layer_level": 2,
-                "layer_tier": "ui_tile_3d",
-                "material_type": "textured_3d",
-                "needs_text_inpaint": True,
-                "has_intentional_white": has_white,
-                "node_id": str(rec["node"].get("id", "ui_tile_3d")),
-            }
-        )
+        item_h: dict[str, Any] = {
+            "mask": mask_u8,
+            "source_rgb": tile_rgb,
+            "alpha_f": alpha_f,
+            "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
+            "corner_radius": float(radius),
+            "rotation_deg": float(rec.get("rotation_deg", 0.0)),
+            "amodal_restored": did_amodal,
+            "label": "ui_tile_3d",
+            "layer_level": 2,
+            "layer_tier": "ui_tile_3d",
+            "material_type": "textured_3d",
+            "needs_text_inpaint": True,
+            "has_intentional_white": has_white,
+            "node_id": str(rec["node"].get("id", "ui_tile_3d")),
+        }
+        if photo_lock is not None:
+            item_h["photo_lock"] = photo_lock
+        results.append(item_h)
     return results
 
 
@@ -1474,12 +2852,14 @@ def _extract_paper_ribbon(
     solid_text_mask: np.ndarray,
     maps: dict[str, np.ndarray],
     texts: list[dict[str, Any]] | None = None,
+    scene_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """상/하단 수평 직선 스냅 + 좌/우 끝단 Lab 색차 영역성장 + GrabCut + Canny 스냅으로 종이 리본을 추출한다."""
     h, w = img_rgb.shape[:2]
     nb = node.get("bbox")
     if not nb or len(nb) < 4:
         return None
+    angle_deg = _resolve_node_rotation_deg(node, scene_graph, texts)
     seed_bbox = _clip_bbox_xyxy(nb[0], nb[1], nb[0] + nb[2], nb[1] + nb[3], w, h)
     anchor_bbox = _get_node_text_anchor_bbox(node, solid_text_mask, texts, w, h)
     nx1, ny1, nx2, ny2 = seed_bbox
@@ -1710,6 +3090,7 @@ def _extract_paper_ribbon(
         "source_rgb": img_rgb,
         "alpha_f": full_alpha,
         "bbox": [int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)],
+        "rotation_deg": float(angle_deg),
         "label": "ui_ribbon",
         "layer_level": 3,
         "layer_tier": "ui_ribbon",
@@ -1780,7 +3161,7 @@ def extract_ui_cards(
     # 1) 반투명 프로스티드 유리 제목바
     for node in glass_nodes:
         try:
-            res = _extract_glass_bar(img_rgb, node, solid_text_mask, maps, texts)
+            res = _extract_glass_bar(img_rgb, node, solid_text_mask, maps, texts, scene_graph=scene_graph)
             if res is not None:
                 items.append(res)
         except Exception as exc:
@@ -1789,7 +3170,7 @@ def extract_ui_cards(
     # 2) 반투명 말풍선 (꼬리 포함)
     for node in bubble_nodes:
         try:
-            res = _extract_speech_bubble(img_rgb, node, solid_text_mask, maps, texts)
+            res = _extract_speech_bubble(img_rgb, node, solid_text_mask, maps, texts, scene_graph=scene_graph)
             if res is not None:
                 items.append(res)
         except Exception as exc:
@@ -1808,7 +3189,7 @@ def extract_ui_cards(
     # 4) 톱니/물결 종이 리본
     for node in ribbon_nodes:
         try:
-            res = _extract_paper_ribbon(img_rgb, node, solid_text_mask, maps, texts)
+            res = _extract_paper_ribbon(img_rgb, node, solid_text_mask, maps, texts, scene_graph=scene_graph)
             if res is not None:
                 items.append(res)
         except Exception as exc:

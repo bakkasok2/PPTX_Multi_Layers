@@ -180,20 +180,21 @@ def extract_ink_mask_and_attributes(
         bg_luma = float(bg_lab[0])
         color_hex = "#FFFFFF" if bg_luma < 128 else "#222222"
 
-    # 5. Distance Transform 기반 획 두께 비율 + 저대비 가독성 기반 Bold 판정
+    # 5. Distance Transform 기반 획 두께 비율 + 저대비 가독성 기반 Bold 판정 (2x 업스케일로 양자화 튐 제거)
     stroke_ratio = 0.0
     bold = False
     if np.any(sub_mask > 0) and ink_h >= 6.0:
-        dist_tr = cv2.distanceTransform(sub_mask, cv2.DIST_L2, 3)
-        fg_dt = dist_tr[sub_mask > 0]
+        sub_mask_2x = cv2.resize(
+            sub_mask, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST
+        )
+        dist_tr = cv2.distanceTransform(sub_mask_2x, cv2.DIST_L2, 5)
+        fg_dt = dist_tr[sub_mask_2x > 0]
         if fg_dt.size > 0:
-            stroke_width = float(np.percentile(fg_dt, 85)) * 2.0
+            radius_px = float(np.percentile(fg_dt, 85)) / 2.0
+            stroke_width = radius_px * 2.0
             stroke_ratio = stroke_width / ink_h
-            bold = (
-                (stroke_ratio >= 0.132)
-                or (ink_h >= 22.0 and stroke_ratio >= 0.105)
-                or (contrast_l < 115.0)
-            )
+            sr_thresh = float(np.interp(ink_h, [14.0, 20.0, 28.0], [0.138, 0.130, 0.112]))
+            bold = (stroke_ratio >= sr_thresh) or (contrast_l < 115.0)
 
     return {
         "ink_mask": roi_mask,

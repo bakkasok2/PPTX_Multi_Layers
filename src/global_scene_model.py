@@ -362,9 +362,9 @@ def _measure_surface_physics(
         bot_sharp = float(np.mean(np.abs(hp[bot_y1:bot_y2, :])[bot_valid])) + 0.5 if int(bot_valid.sum()) > 50 else top_sharp
         dof_ratio = float(np.clip((bot_sharp / top_sharp - 1.2) / 2.5, 0.0, 1.0))
 
-        # 밝기 조건: 매우 어두운 인포그래픽 배경(L < 55)의 단순 노이즈 배제
+        # 밝기 조건: 매우 어두운 인포그래픽 배경의 단순 노이즈 배제 (어두운 3D 스튜디오 허용)
         top_L_med = float(np.median(L_top_vals)) if L_top_vals.size > 0 else 0.0
-        bright_gate = float(np.clip((top_L_med - 45.0) / 55.0, 0.0, 1.0))
+        bright_gate = float(np.clip((top_L_med - 28.0) / 45.0, 0.0, 1.0))
 
         b_bokeh = float(
             np.clip(
@@ -766,18 +766,117 @@ def _compute_structural_cues(
     }
 
 
+def _measure_photorealism_cues(
+    rgb: np.ndarray,
+    lab_full: np.ndarray,
+    illum_lab: np.ndarray,
+    page_frame_mask: np.ndarray | None,
+    bg_median_lab: list[float] | None = None,
+) -> dict[str, float]:
+    """실사 3D 스튜디오/디오라마 판별용 5개 물리 지표를 계산한다."""
+    h, w = rgb.shape[:2]
+
+    if bg_median_lab is None:
+        illum_sub = illum_lab[::4, ::4].reshape(-1, 3)
+        med = np.median(illum_sub, axis=0) if illum_sub.size > 0 else np.array([128.0, 128.0, 128.0], dtype=np.float32)
+        bg_a, bg_b = float(med[1]), float(med[2])
+        bg_L_fallback = float(med[0])
+    else:
+        bg_L_fallback = float(bg_median_lab[0])
+        bg_a = float(bg_median_lab[1])
+        bg_b = float(bg_median_lab[2])
+
+    bg_chroma = float(np.hypot(bg_a - 128.0, bg_b - 128.0))
+
+    # 외곽 8% 링 (우하단 워터마크 구역 [0.90H:, 0.84W:] 및 page_frame_mask 제외)
+    bx_l = max(1, int(round(w * 0.08)))
+    bx_r = min(w - 1, int(round(w * 0.92)))
+    by_t = max(1, int(round(h * 0.08)))
+    by_b = min(h - 1, int(round(h * 0.92)))
+    ring_mask = np.zeros((h, w), dtype=bool)
+    ring_mask[:by_t, :] = True
+    ring_mask[by_b:, :] = True
+    ring_mask[:, :bx_l] = True
+    ring_mask[:, bx_r:] = True
+
+    wm_y = int(round(h * 0.90))
+    wm_x = int(round(w * 0.84))
+    ring_mask[wm_y:, wm_x:] = False
+
+    if page_frame_mask is not None:
+        pf_bool = page_frame_mask if page_frame_mask.dtype == bool else (page_frame_mask > 127)
+        if pf_bool.shape[:2] == (h, w):
+            ring_mask &= ~pf_bool
+
+    ring_lab = lab_full[ring_mask]
+    if ring_lab.shape[0] > 0:
+        border_lab_std = float(np.mean(np.std(ring_lab, axis=0)))
+        border_L_p90 = float(np.percentile(ring_lab[:, 0], 90))
+    else:
+        border_lab_std = 0.0
+        border_L_p90 = bg_L_fallback
+
+    illum_L_sub = illum_lab[::4, ::4, 0].ravel()
+    illum_L_span = (
+        float(np.percentile(illum_L_sub, 95) - np.percentile(illum_L_sub, 5))
+        if illum_L_sub.size > 0
+        else 0.0
+    )
+
+    w2 = max(1, w // 2)
+    h2 = max(1, h // 2)
+    rgb_half = cv2.resize(rgb, (w2, h2), interpolation=cv2.INTER_AREA)
+    hsv_half = cv2.cvtColor(rgb_half, cv2.COLOR_RGB2HSV)
+    colorful_px_ratio = float(np.mean((hsv_half[:, :, 1] >= 60) & (hsv_half[:, :, 2] >= 40)))
+
+    return {
+        "bg_chroma": bg_chroma,
+        "border_lab_std": border_lab_std,
+        "border_L_p90": border_L_p90,
+        "illum_L_span": illum_L_span,
+        "colorful_px_ratio": colorful_px_ratio,
+    }
+
+
 def _score_profiles_and_capabilities(
     bg_median_lab: list[float],
     illum_lab: np.ndarray,
     bg_support_mask: np.ndarray,
     physics: dict[str, float],
     cues: dict[str, float],
+    photorealism_cues: dict[str, float] | None = None,
+    has_page_frame: bool = False,
 ) -> tuple[str, dict[str, float], dict[str, float], dict[str, Any]]:
     """9차원 연속 특징량, 5대 씬 프로파일, 물리 역량(capabilities)을 계산한다."""
     bg_L, bg_a, bg_b = bg_median_lab
     sigma_hf_raw = physics["sigma_hf_raw"]
     c_aniso = physics["c_aniso"]
     b_bokeh = physics["b_bokeh"]
+
+    # 실사 3D 스튜디오/디오라마 6대 정규화 특징량 및 photo_3d_score
+    photo_cues = photorealism_cues or {}
+    bg_chroma = float(photo_cues.get("bg_chroma", float(np.hypot(bg_a - 128.0, bg_b - 128.0))))
+    border_lab_std = float(photo_cues.get("border_lab_std", 0.0))
+    border_L_p90 = float(photo_cues.get("border_L_p90", bg_L))
+    illum_L_span = float(photo_cues.get("illum_L_span", 0.0))
+    colorful_px_ratio = float(photo_cues.get("colorful_px_ratio", 0.0))
+
+    s_bgL_mid = float(np.clip((bg_L - 36.0) / 20.0, 0.0, 1.0) * np.clip((205.0 - bg_L) / 35.0, 0.0, 1.0))
+    s_chroma = float(np.clip((bg_chroma - 9.5) / 8.0, 0.0, 1.0))
+    s_bdr_var = float(np.clip((border_lab_std - 16.5) / 7.5, 0.0, 1.0))
+    s_bdr_hi = float(np.clip((border_L_p90 - 88.0) / 55.0, 0.0, 1.0))
+    s_illum = float(np.clip((illum_L_span - 52.0) / 26.0, 0.0, 1.0))
+    s_sat = float(np.clip((colorful_px_ratio - 0.44) / 0.22, 0.0, 1.0))
+    spatial_3d_gate = float(np.sqrt(np.clip(0.5 * s_illum + 0.5 * s_bdr_var, 0.0, 1.0)))
+    raw_3d = (
+        0.24 * s_illum
+        + 0.22 * s_bdr_var
+        + 0.20 * s_sat
+        + 0.18 * (s_bdr_hi * s_bgL_mid)
+        + 0.16 * s_chroma
+    )
+    photo_3d_score = float(raw_3d * spatial_3d_gate * (0.25 if has_page_frame else 1.0))
+    is_photorealistic_3d = bool((photo_3d_score >= 0.48) and (s_illum >= 0.30) and (s_bdr_var >= 0.25))
 
     # 조명 그라데이션 폭 (배경 지지집합 내 I_LF 변동 범위)
     illum_bg = illum_lab[bg_support_mask]
@@ -803,7 +902,7 @@ def _score_profiles_and_capabilities(
         * np.clip((235.0 - bg_L) / 40.0, 0.0, 1.0)
     )
     # 3D/실사 깊이 단서: 다크 인포그래픽/평면 편집형에서는 0에 가깝게 억제
-    non_dark_gate = float(np.clip((bg_L - 55.0) / 45.0, 0.0, 1.0))
+    non_dark_gate = float(np.clip((bg_L - 36.0) / 24.0, 0.0, 1.0))
     depth_3d_cue = float(
         np.clip(
             non_dark_gate
@@ -828,13 +927,14 @@ def _score_profiles_and_capabilities(
         "fg_occupancy": round(fg_occupancy, 4),
         "panel_rectangularity": round(panel_rectangularity, 4),
         "depth_3d_cue": round(depth_3d_cue, 4),
+        "photo_3d_score": round(photo_3d_score, 4),
     }
 
     # 5대 scene_profile 점수 계산
     num_large_panels = cues["num_large_panels"]
     book_like_single = cues["book_like_single"]
 
-    dark_gate = float(np.clip((92.0 - bg_L) / 32.0, 0.0, 1.0))
+    dark_gate = float(np.clip((48.0 - bg_L) / 18.0, 0.0, 1.0) * (1.0 - photo_3d_score))
     score_dark = float(
         np.clip(
             dark_gate
@@ -856,6 +956,8 @@ def _score_profiles_and_capabilities(
             - 0.45 * upper_bokeh
             - 0.35 * book_like_single
             - 0.25 * wood_anisotropy
+            - 0.45 * illum_gradient
+            - 0.50 * photo_3d_score
             - (0.25 if bg_darkness >= 0.55 else 0.0),
             0.0,
             1.0,
@@ -883,6 +985,14 @@ def _score_profiles_and_capabilities(
             1.0,
         )
     )
+    if (not has_page_frame) and (s_illum >= 0.30) and (s_bdr_var >= 0.25):
+        score_diorama = float(
+            np.clip(
+                max(score_diorama, photo_3d_score * (1.0 - 0.65 * book_like_single)),
+                0.0,
+                1.0,
+            )
+        )
     score_hybrid = float(
         np.clip(
             0.60 * panel_rectangularity
@@ -904,9 +1014,9 @@ def _score_profiles_and_capabilities(
     scene_profile = max(profile_scores.items(), key=lambda kv: kv[1])[0]
 
     # 물리 capabilities 산출 (밝은 평면/다크 인포그래픽/하이브리드 패널에서는 desk props 원천 차단)
-    is_dark_bg = bool(bg_L < 75.0)
+    is_dark_bg = bool((not is_photorealistic_3d) and (bg_L < 45.0))
     is_smooth_bg = bool(sigma_hf_raw < 3.6 and wood_anisotropy < 0.35)
-    allow_ambient_desk_props = bool(scene_profile in ("diorama_3d", "book_spread"))
+    allow_ambient_desk_props = bool(is_photorealistic_3d or scene_profile in ("diorama_3d", "book_spread"))
     has_cast_shadow = bool(scene_profile in ("diorama_3d", "book_spread") or depth_3d_cue >= 0.48)
 
     if scene_profile in ("diorama_3d", "book_spread"):
@@ -929,6 +1039,8 @@ def _score_profiles_and_capabilities(
         "bg_dilate_radius_px": int(bg_dilate_radius_px),
         "is_smooth_bg": is_smooth_bg,
         "is_dark_bg": is_dark_bg,
+        "is_photorealistic_3d": is_photorealistic_3d,
+        "photo_3d_score": round(photo_3d_score, 4),
         "bg_synthesis_mode": bg_synthesis_mode,
     }
 
@@ -998,6 +1110,19 @@ def analyze_global_scene(
         page_frame_mask,
     )
 
+    # 3-B) 실사 3D 스튜디오/디오라마 5개 물리 지표 계측
+    photorealism_cues = _measure_photorealism_cues(
+        rgb,
+        lab_full,
+        illum_lab,
+        page_frame_mask,
+        bg_median_lab=bg_median_lab,
+    )
+    has_page_frame = bool(
+        page_frame_bbox is not None
+        and int((page_frame_mask > 127).sum()) >= max(300, int(0.0008 * h * w))
+    )
+
     # 4) 구조 단서 + 9차원 연속 특징량 + 5대 씬 프로파일 + 물리 capabilities
     cues = _compute_structural_cues(
         rgb,
@@ -1016,6 +1141,8 @@ def analyze_global_scene(
         bg_support_mask,
         physics,
         cues,
+        photorealism_cues=photorealism_cues,
+        has_page_frame=has_page_frame,
     )
 
     return GlobalSceneContext(

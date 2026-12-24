@@ -2194,21 +2194,16 @@ def _detect_margin_ambient_props(
     maps: dict[str, np.ndarray],
     h: int,
     w: int,
+    is_dark_flat_bg: bool = False,
+    keep_ambient_in_bg: bool = False,
 ) -> list[dict[str, Any]]:
-    """배경 유지 보호용 외곽 장식 소품(좌측 화분, 우상단 스탠드 램프, 우측 실타래/도구)을 탐지한다."""
+    """외곽 장식 소품(좌측 화분, 우상단 스탠드 램프, 우측 실타래/도구, 좌하단·우하단 소품)을 탐지한다."""
     ambient: list[dict[str, Any]] = []
-    # [v5.2.7] 어두운 평면 인포그래픽 배경(L < 48)에는 3D 책상 스탠드 램프/화분이 존재하지 않으므로
-    # 우측 상단 밝은 다이어그램 박스가 스탠드 램프 전구(V >= 235)로 오인되어 L자로 잘리는 현상을 원천 차단!
-    lab_amb = maps["lab"]
-    _amb_m = np.concatenate(
-        [
-            lab_amb[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05), 0].ravel(),
-            lab_amb[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98), 0].ravel(),
-        ]
-    )
-    if _amb_m.size > 0 and float(np.median(_amb_m)) < 48.0:
+    if is_dark_flat_bg:
         return ambient
+    keep_flag = bool(keep_ambient_in_bg)
     hsv = maps["hsv"]
+    lab = maps["lab"]
     edge_mag = np.hypot(maps["sx"], maps["sy"])
 
     # 1) 좌측 외곽 화분/식물 (x < 0.15W, y ∈ [0.15H, 0.72H])
@@ -2229,7 +2224,7 @@ def _detect_margin_ambient_props(
                 "semantic_type": "margin_ambient_prop",
                 "level": 3,
                 "bbox": [int(ax1), int(ay1), int(ax2 - ax1), int(ay2 - ay1)],
-                "attrs": {"region": "left_plants", "keep_in_bg": True},
+                "attrs": {"region": "left_plants", "keep_in_bg": keep_flag},
             }
         )
 
@@ -2244,7 +2239,7 @@ def _detect_margin_ambient_props(
                 "semantic_type": "margin_ambient_prop",
                 "level": 3,
                 "bbox": [int(rx1), 0, int(w - rx1), int(ry2)],
-                "attrs": {"region": "top_right_lamp", "keep_in_bg": True},
+                "attrs": {"region": "top_right_lamp", "keep_in_bg": keep_flag},
             }
         )
 
@@ -2259,9 +2254,79 @@ def _detect_margin_ambient_props(
                 "semantic_type": "margin_ambient_prop",
                 "level": 3,
                 "bbox": [int(tx1), int(ty1), int(w - tx1), int(ty2 - ty1)],
-                "attrs": {"region": "right_tools", "keep_in_bg": True},
+                "attrs": {"region": "right_tools", "keep_in_bg": keep_flag},
             }
         )
+
+    # 하단 중앙 기준색 기반 전경/에지 외곽 소품 마스크 (노트·연필·꽃·화분)
+    ref_patch = lab[int(h * 0.86) : int(h * 0.97), int(w * 0.30) : int(w * 0.70)].reshape(-1, 3)
+    if ref_patch.shape[0] > 0:
+        bg_ref_lab = np.median(ref_patch, axis=0)
+    else:
+        bg_ref_lab = np.median(lab.reshape(-1, 3), axis=0)
+    de_desk = np.linalg.norm(lab - bg_ref_lab[None, None, :], axis=2)
+    prop_seed = ((edge_mag > 32.0) & (de_desk > 16.0)) | green
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    min_prop_px = max(900, int(h * w * 0.001))
+
+    # 4) 좌하단 외곽 소품 (x < 0.26W, y > 0.72H)
+    bl_x2 = int(w * 0.26)
+    bl_y1 = int(h * 0.72)
+    bl_em_ratio = float((edge_mag[bl_y1:h, 0:bl_x2] > 32.0).mean())
+    if bl_em_ratio >= 0.12:
+        bl_mask = prop_seed[bl_y1:h, 0:bl_x2].astype(np.uint8) * 255
+        bl_mask = cv2.morphologyEx(bl_mask, cv2.MORPH_CLOSE, k_close)
+        bl_mask = cv2.morphologyEx(bl_mask, cv2.MORPH_OPEN, k_open)
+        if int((bl_mask > 0).sum()) >= min_prop_px:
+            ys, xs = np.where(bl_mask > 0)
+            ax1 = max(0, int(xs.min()) - 8)
+            ay1 = max(bl_y1, bl_y1 + int(ys.min()) - 8)
+            ax2 = min(bl_x2, int(xs.max()) + 10)
+            ay2 = min(h, bl_y1 + int(ys.max()) + 10)
+            if (ax2 - ax1) >= 24 and (ay2 - ay1) >= 24:
+                ambient.append(
+                    {
+                        "id": "n_ambient_bottom_left",
+                        "kind": "margin_ambient_prop",
+                        "semantic_type": "margin_ambient_prop",
+                        "level": 3,
+                        "bbox": [int(ax1), int(ay1), int(ax2 - ax1), int(ay2 - ay1)],
+                        "attrs": {"region": "bottom_left_props", "keep_in_bg": keep_flag},
+                    }
+                )
+
+    # 5) 우하단 외곽 소품 (x > 0.74W, y > 0.68H, 워터마크 구역 [0.90H:, 0.84W:] 제외)
+    br_x1 = int(w * 0.74)
+    br_y1 = int(h * 0.68)
+    br_valid = np.ones((h - br_y1, w - br_x1), dtype=bool)
+    wm_y0 = max(0, int(h * 0.90) - br_y1)
+    wm_x0 = max(0, int(w * 0.84) - br_x1)
+    br_valid[wm_y0:, wm_x0:] = False
+    br_em_vals = edge_mag[br_y1:h, br_x1:w][br_valid]
+    br_em_ratio = float((br_em_vals > 32.0).mean()) if br_em_vals.size > 0 else 0.0
+    if br_em_ratio >= 0.12:
+        br_mask = (prop_seed[br_y1:h, br_x1:w] & br_valid).astype(np.uint8) * 255
+        br_mask = cv2.morphologyEx(br_mask, cv2.MORPH_CLOSE, k_close)
+        br_mask = cv2.morphologyEx(br_mask, cv2.MORPH_OPEN, k_open)
+        br_mask[~br_valid] = 0
+        if int((br_mask > 0).sum()) >= min_prop_px:
+            ys, xs = np.where(br_mask > 0)
+            ax1 = max(br_x1, br_x1 + int(xs.min()) - 8)
+            ay1 = max(br_y1, br_y1 + int(ys.min()) - 8)
+            ax2 = min(w, br_x1 + int(xs.max()) + 10)
+            ay2 = min(h, br_y1 + int(ys.max()) + 10)
+            if (ax2 - ax1) >= 24 and (ay2 - ay1) >= 24:
+                ambient.append(
+                    {
+                        "id": "n_ambient_bottom_right",
+                        "kind": "margin_ambient_prop",
+                        "semantic_type": "margin_ambient_prop",
+                        "level": 3,
+                        "bbox": [int(ax1), int(ay1), int(ax2 - ax1), int(ay2 - ay1)],
+                        "attrs": {"region": "bottom_right_props", "keep_in_bg": keep_flag},
+                    }
+                )
 
     return ambient
 
@@ -2376,11 +2441,11 @@ def _compute_scene_3d_peeling_order(
     nodes: list[dict[str, Any]],
     edges: list[dict[str, Any]],
 ) -> list[str]:
-    """scene_3d용 Kahn 위상 정렬 박리 순서를 계산한다 (margin_ambient_prop는 배경 보호로 제외)."""
+    """scene_3d용 Kahn 위상 정렬 박리 순서를 계산한다 (keep_in_bg=True 노드만 배경 보호로 제외)."""
     peelable = [
         n
         for n in nodes
-        if int(n.get("level", 0)) <= 3 and n.get("kind") != "margin_ambient_prop"
+        if int(n.get("level", 0)) <= 3 and not n.get("attrs", {}).get("keep_in_bg", False)
     ]
     all_ids = [n["id"] for n in peelable]
     level_of = {n["id"]: int(n.get("level", 0)) for n in peelable}
@@ -2409,11 +2474,12 @@ def _compute_scene_3d_peeling_order(
         "ui_speech_bubble": 0,
         "ui_ribbon": 1,
         "ui_glass_bar": 2,
-        "diorama_prop": 3,
-        "connector_arrow": 4,
-        "ui_tile_3d": 5,
-        "diorama_base": 6,
-        "environment_bg": 7,
+        "margin_ambient_prop": 3,
+        "diorama_prop": 4,
+        "connector_arrow": 5,
+        "ui_tile_3d": 6,
+        "diorama_base": 7,
+        "environment_bg": 8,
     }
 
     ready = [nid for nid, deg in indeg.items() if deg == 0]
@@ -2722,10 +2788,10 @@ def _build_scene_3d_graph(
                     }
                 )
 
-    # 7) ABOVE (Z-order): 상위 레벨 -> 인접 하위 레벨 (level <= 3, ambient 제외)
+    # 7) ABOVE (Z-order): 상위 레벨 -> 인접 하위 레벨 (level <= 3, keep_in_bg=True 제외)
     level_nodes: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for n in nodes:
-        if int(n.get("level", 0)) <= 3 and n.get("kind") != "margin_ambient_prop":
+        if int(n.get("level", 0)) <= 3 and not n.get("attrs", {}).get("keep_in_bg", False):
             level_nodes[int(n.get("level", 0))].append(n)
     sorted_levels = sorted(level_nodes.keys(), reverse=True)
     for i in range(len(sorted_levels) - 1):

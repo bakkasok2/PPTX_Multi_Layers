@@ -260,12 +260,16 @@ def _add_textbox(
 
     line_meta = txt_item.get("lines")
     line_pts: list[float] = []
+    line_bolds: list[bool] = []
     if isinstance(line_meta, list) and len(line_meta) == len(raw_lines):
         for lm in line_meta:
             lpt = lm.get("font_size_pt") if isinstance(lm, dict) else None
             line_pts.append(max(4.0, round(float(lpt), 1)) if lpt else base_pt)
+            lbold = lm.get("bold") if isinstance(lm, dict) else None
+            line_bolds.append(bool(lbold) if lbold is not None else is_bold)
     else:
         line_pts = [base_pt] * len(raw_lines)
+        line_bolds = [is_bold] * len(raw_lines)
 
     for idx, line_text in enumerate(raw_lines):
         p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
@@ -277,7 +281,7 @@ def _add_textbox(
         run = p.add_run()
         run.text = line_text
         run.font.size = Pt(line_pts[idx])
-        run.font.bold = is_bold
+        run.font.bold = line_bolds[idx]
         run.font.color.rgb = color_rgb
         _apply_font_xml_all_scripts(run, family_name)
 

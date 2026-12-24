@@ -117,7 +117,6 @@ class ProcessJobRequest(BaseModel):
     font_mode: str = "auto"
     font_id: str | None = None
     slide_indices: list[int] | None = None
-    engine_mode: str = "v7"
 
 
 class ExportJobRequest(BaseModel):
@@ -317,7 +316,6 @@ async def api_upload_pptx(file: UploadFile = File(...)) -> dict[str, Any]:
         "slides": slides_public,
         "processed_slides": [],
         "font_mode": "auto",
-        "engine_mode": "v7",
         "selected_font": None,
         "output_pptx_path": None,
     }
@@ -330,7 +328,6 @@ def _run_job_background(
     font_mode: str,
     font_id: str | None,
     slide_indices: list[int] | None,
-    engine_mode: str = "v7",
 ) -> None:
     from src.font_manager import ensure_font_installed
 
@@ -343,10 +340,6 @@ def _run_job_background(
     if normalized_mode not in ("auto", "override"):
         normalized_mode = "auto"
 
-    normalized_engine = str(engine_mode or "v7").strip().lower()
-    if normalized_engine not in ("v7", "v6", "v5", "auto"):
-        normalized_engine = "v7"
-
     try:
         cancel_evt = _CANCEL_EVENTS.setdefault(job_id, threading.Event())
         cancel_evt.clear()
@@ -357,7 +350,6 @@ def _run_job_background(
         job["progress"] = 5
         job["error"] = None
         job["font_mode"] = normalized_mode
-        job["engine_mode"] = normalized_engine
 
         font_ttf_path: str | None = None
         font_family_name: str | None = None
@@ -422,7 +414,6 @@ def _run_job_background(
                 font_family_name=font_family_name,
                 font_mode=normalized_mode,
                 force_font_id=force_font_id,
-                engine_mode=normalized_engine,
             )
             processed_set.add(s_idx)
             job["processed_slides"] = sorted(processed_set)
@@ -480,7 +471,7 @@ async def api_process_job(job_id: str, req: ProcessJobRequest) -> dict[str, Any]
 
     worker = threading.Thread(
         target=_run_job_background,
-        args=(job_id, req.font_mode, req.font_id, req.slide_indices, req.engine_mode),
+        args=(job_id, req.font_mode, req.font_id, req.slide_indices),
         daemon=True,
     )
     worker.start()
@@ -488,7 +479,6 @@ async def api_process_job(job_id: str, req: ProcessJobRequest) -> dict[str, Any]
         "job_id": job_id,
         "status": "processing",
         "font_mode": req.font_mode,
-        "engine_mode": req.engine_mode,
         "message": "매직레이어 분리를 시작했습니다.",
     }
 
@@ -535,7 +525,6 @@ async def api_job_status(job_id: str) -> dict[str, Any]:
         "total_slides": job["total_slides"],
         "processed_slides": job.get("processed_slides") or [],
         "font_mode": job.get("font_mode", "auto"),
-        "engine_mode": job.get("engine_mode", "v7"),
         "selected_font": job.get("selected_font"),
         "has_output": bool(job.get("output_pptx_path") and Path(job["output_pptx_path"]).exists()),
     }

@@ -26,8 +26,8 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
-import os
 import shutil
 import time
 import urllib.request
@@ -3031,6 +3031,11 @@ def _extract_scene_3d_objects_v5(
     wm_mask: np.ndarray,
     isnet_prob: np.ndarray | None,
     fastsam_raw: list[tuple[np.ndarray, float]],
+    *,
+    is_dark_flat_bg: bool = False,
+    is_photo_3d: bool = False,
+    de_bg_map: np.ndarray | None = None,
+    noise_floor_de: float = 10.0,
 ) -> tuple[list[dict[str, Any]], dict[str, np.ndarray]]:
     """v5.0 Semantic Scene Graph 기반 3D 디오라마 4단계 분리 엔진.
 
@@ -3100,7 +3105,7 @@ def _extract_scene_3d_objects_v5(
         axis=0,
     )
     _gbg_s15 = np.median(_m_s15, axis=0) if _m_s15.size > 0 else np.array([128.0, 128.0, 128.0], dtype=np.float32)
-    if float(_gbg_s15[0]) < 48.0:
+    if is_dark_flat_bg and (not is_photo_3d):
         from scipy import ndimage as _ndi_s15
         from src.text_eraser import erase_text_on_layer as _erase_s15
 
@@ -3344,8 +3349,18 @@ def _extract_scene_3d_objects_v5(
             items.append(c_item)
 
     # -------------------------------------------------------------------------
-    # Step 3: 3D 디오라마 의미 단위 분해 (Hard Barrier + Lab 유사성 + 면적 상한)
+    # Step 3 [v7.0]: 게슈탈트 Object Affinity Graph + 외곽 전량 회수 + 구멍 0% 매팅
     # -------------------------------------------------------------------------
+    from src.scene3d_gestalt_graph import (
+        build_gestalt_affinity_groups,
+        compute_voronoi_competitive_gate,
+        enforce_zero_hole_alpha,
+        filter_megablobs_and_collapse_parts,
+        is_valid_margin_prop,
+        pack_birefnet_rois,
+        post_decontam_zero_hole_fix,
+    )
+
     # 3-1) L3 오버레이 UI(`M_ui_overlay`: 말풍선/리본/유리바)를 LaMa Amodal 인페인팅해
     #      뒤쪽 가려진 3D 구슬/조형물을 복원한 `c_no_ui` 캔버스 준비
     if int(m_ui_overlay.sum()) >= 100:
@@ -3358,24 +3373,23 @@ def _extract_scene_3d_objects_v5(
     else:
         c_no_ui = img_rgb.copy()
 
-    # 3-2) 외곽 장식 소품(`margin_ambient_prop`) 보호 마스크 구축
-    ambient_nodes = [n for n in sg_nodes if n.get("kind") == "margin_ambient_prop"]
-    m_margin_protect = np.zeros((h, w), dtype=bool)
-    right_amb_x0 = int(w * 0.89)
-    right_amb_y0 = int(h * 0.42)
-    for an in ambient_nodes:
-        an_m = _bbox_to_mask(h, w, an.get("bbox"), pad=4)
-        an_region = str((an.get("attrs") or {}).get("region", ""))
-        an_bbox = an.get("bbox") or [0, 0, 0, 0]
-        # 우측 하단 앰비언트 보호 시작선을 x >= 0.89W로 타이트하게 제한하여
-        # 우하단 미니어처 자동차·울타리 등 중앙 디오라마 소품이 배경에 과보호되지 않도록 차단
-        if an_region == "right_tools" or (
-            len(an_bbox) >= 4 and float(an_bbox[0]) >= w * 0.50 and float(an_bbox[1]) >= h * 0.35
-        ):
-            an_m[right_amb_y0:, :right_amb_x0] = False
-        m_margin_protect |= an_m
+    # 전역 BiRefNet 1회 추론 (Step 3-5, 3-5-B 및 단순 개체 슬라이싱 공용 캐시)
+    biref_global = _run_birefnet_roi(c_no_ui, (0, 0, w, h))
 
-    # 3-3) Hard Barrier 구축: UI + 연결자 + 외곽 소품 + 좌/우 콘크리트↔원목 판 분할선
+    # 3-2) 외곽 장식 소품(`margin_ambient_prop`)을 장벽에서 완전 제거하고 회수 힌트 구역으로 보관
+    ambient_nodes = [n for n in sg_nodes if n.get("kind") == "margin_ambient_prop"]
+    margin_hint_zones = np.zeros((h, w), dtype=bool)
+    for an in ambient_nodes:
+        an_m = _bbox_to_mask(h, w, an.get("bbox"), pad=8)
+        margin_hint_zones |= an_m
+
+    outer_ring = np.zeros((h, w), dtype=bool)
+    outer_ring[:, : int(w * 0.22)] = True
+    outer_ring[:, int(w * 0.78) :] = True
+    outer_ring[: int(h * 0.20), :] = True
+    outer_ring[int(h * 0.80) :, :] = True
+
+    # 3-3) Hard Barrier 구축: 타일 코어 + 연결자 + 좌/우 콘크리트↔원목 판 분할선 (`m_margin_protect` 제외!)
     slab_barrier = _detect_slab_split_barrier(c_no_ui, scene_graph, h, w)
     # 타일은 3D 조형물이 모서리를 살짝 덮을 수 있으므로 4px 침식한 코어를 장벽으로 사용
     m_ui_tile_core = (
@@ -3383,18 +3397,36 @@ def _extract_scene_3d_objects_v5(
         if m_ui_tile.any()
         else m_ui_tile
     )
-    hard_barrier = m_ui_tile_core | m_conn | m_margin_protect | slab_barrier
+    hard_barrier = m_ui_tile_core | m_conn | slab_barrier
 
-    # 3-4) FastSAM 중앙 전경 인스턴스 수집 + 중앙 핵심 구역 고에지/고IS-Net 3D 조형물 보호
+    # 3-4) FastSAM 전경 인스턴스 수집 (소형 0.00055~0.0020 + 외곽 소품 전량 회수 + Amodal 보호)
     gray_c = cv2.cvtColor(c_no_ui, cv2.COLOR_RGB2GRAY)
     lab_c = cv2.cvtColor(c_no_ui, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv_c = cv2.cvtColor(c_no_ui, cv2.COLOR_RGB2HSV)
     edges_c = cv2.Canny(gray_c, 50, 140) > 0
 
+    _margin_s_desk = np.concatenate(
+        [
+            lab_c[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
+            lab_c[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    desk_bg_lab = (
+        np.median(_margin_s_desk, axis=0).astype(np.float32)
+        if _margin_s_desk.size > 0
+        else np.array([128.0, 128.0, 128.0], dtype=np.float32)
+    )
+    if de_bg_map is not None and de_bg_map.shape[:2] == (h, w):
+        de_bg_map_use = de_bg_map.astype(np.float32)
+    else:
+        de_bg_map_use = np.linalg.norm(lab_c - desk_bg_lab[None, None, :], axis=2).astype(np.float32)
+
     core_zone_mask = np.zeros((h, w), dtype=bool)
-    core_zone_mask[int(h * 0.20) : int(h * 0.84), int(w * 0.16) : int(w * 0.84)] = True
+    core_zone_mask[int(h * 0.14) : int(h * 0.95), int(w * 0.12) : int(w * 0.90)] = True
 
     def _is_central_hero_3d(mask_b: np.ndarray) -> bool:
-        """중앙 핵심 구역(x∈[0.16W,0.84W], y∈[0.20H,0.84H])의 고에지(Canny>0.04) 또는 강한 IS-Net(>=0.28) 3D 조형물 판별."""
+        """중앙 핵심 구역(x∈[0.12W,0.90W], y∈[0.14H,0.95H])의 고에지(Canny>0.04) 또는 강한 IS-Net(>=0.28) 3D 조형물 판별."""
         m_cnt = int(mask_b.sum())
         if m_cnt < 400:
             return False
@@ -3411,31 +3443,31 @@ def _extract_scene_3d_objects_v5(
         m_bool = m_u8 > 127
         raw_area = float(m_bool.sum())
         raw_ratio = raw_area / img_area
-        if raw_ratio < 0.0020 or raw_ratio > 0.38:
+        if raw_ratio < 0.00055 or raw_ratio > 0.38:
             continue
         if raw_ratio > 0.22 and not _is_central_hero_3d(m_bool):
             continue
 
-        # 워터마크, 외곽 장식 소품, UI, 연결자와 겹치는 마스크 선제 차단
+        # 워터마크, UI, 연결자와 과도하게 겹치는 마스크 차단 (외곽 소품 및 Amodal 복원 3D 개체는 보존!)
         if float((m_bool & (wm_mask > 127)).sum()) / max(raw_area, 1.0) > 0.30:
             continue
-        if float((m_bool & m_margin_protect).sum()) / max(raw_area, 1.0) > 0.35:
+        if float((m_bool & m_ui_tile).sum()) / max(raw_area, 1.0) > 0.30:
             continue
-        if float((m_bool & m_ui).sum()) / max(raw_area, 1.0) > 0.30:
-            continue
-        if float((m_bool & m_ui_overlay).sum()) / max(raw_area, 1.0) > 0.25:
+        if float((m_bool & m_ui_overlay).sum()) / max(raw_area, 1.0) > 0.45:
             continue
         if float((m_bool & m_conn).sum()) / max(raw_area, 1.0) > 0.40:
             continue
 
-        # Hard Barrier(타일 / 오버레이 UI / 연결자 / 외곽 소품 / 판 분할선) 차감
-        m_clean = m_bool & (~m_ui_tile) & (~m_ui_overlay) & (~m_conn) & (~m_margin_protect) & (~slab_barrier)
+        # Amodal 복원(`c_no_ui`) 보호를 위해 `~m_ui_overlay` 차감 제거 (`~m_ui_glass_bar`만 유지)
+        m_clean = m_bool & (~m_ui_tile) & (~m_conn) & (~slab_barrier)
+        if int(m_ui_glass_bar.sum()) > 0:
+            m_clean &= (m_ui_glass_bar <= 127)
 
         clean_area = float(m_clean.sum())
         clean_ratio = clean_area / img_area
         is_hero = _is_central_hero_3d(m_clean)
-        max_clean_ratio = 0.36 if is_hero else 0.22
-        if clean_ratio < 0.0020 or clean_ratio > max_clean_ratio:
+        max_clean_ratio = 0.36 if is_hero else 0.24
+        if clean_ratio < 0.00055 or clean_ratio > max_clean_ratio:
             continue
 
         ys, xs = np.where(m_clean)
@@ -3444,71 +3476,77 @@ def _extract_scene_3d_objects_v5(
         x1, x2, y1, y2 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
         bw, bh = x2 - x1 + 1, y2 - y1 + 1
 
-        # 프레임 외곽(좌측/하단/우측) 책상 바닥·장식 소품 차단
-        if (x1 <= 4 and x2 < int(w * 0.24)) or (y2 >= h - 4 and y1 > int(h * 0.80)):
+        # 외곽 하드 컷 대체: 선명도·전경 기반 정밀 게이트 (`is_valid_margin_prop`)
+        if not is_valid_margin_prop(m_clean, c_no_ui, isnet_prob, edges_c, h, w):
             continue
-        if (x2 >= w - 4 or y2 >= h - 4) and (bw / float(w)) > 0.45 and not is_hero:
-            continue
+
         if (not is_hero) and (bw / float(w)) > 0.52 and clean_ratio > 0.14:
             continue
         if is_hero and (bw / float(w)) > 0.78 and clean_ratio > 0.34:
             continue
-        if x1 > int(w * 0.89) and y1 > int(h * 0.86):
-            continue
 
-        # 상단 아웃포커싱 보케 배경 차단 (선명도 Laplacian 분산 검사)
+        # 비-상단경계 부유 아웃포커싱 보케 배경 차단 (밝은 전구/램프 max_V >= 230은 보호)
         roi_g = gray_c[y1 : y2 + 1, x1 : x2 + 1]
         lap_var = float(cv2.Laplacian(roi_g, cv2.CV_64F).var())
-        if y1 <= 2 and y2 < int(h * 0.40) and (lap_var < 40.0 or (bw / float(w)) > 0.40):
-            continue
-        if y2 < int(h * 0.48) and lap_var < 22.0:
+        max_v_m = float(hsv_c[:, :, 2][m_clean].max()) if m_clean.any() else 0.0
+        if y1 > 2 and y2 < int(h * 0.48) and lap_var < 22.0 and max_v_m < 230.0:
             continue
 
-        # 타일 사이 얇은 수평/수직 베벨·틈새 잔해 차단 (극단적 종횡비 & 낮은 충실도)
         extent = clean_area / float(max(1, bw * bh))
-        if (bw / float(max(1, bh))) > 4.2 and extent < 0.45:
-            continue
-        if extent < 0.18:
-            continue
-
-        # 텍스트 자체만 감싸는 조각 제외 (줄간격 포함 다행 맨 텍스트 + 배경색 혼합 오탐까지 완전 차단)
         txt_ov = float((m_clean & (solid_text_mask > 127)).sum())
         txt_ratio = txt_ov / max(clean_area, 1.0)
-        if txt_ratio > 0.30:
-            continue
-        if txt_ratio > 0.12:
-            nt_m = m_clean & (solid_text_mask < 127)
-            if int(nt_m.sum()) >= 30:
-                nt_med = np.median(lab_c[nt_m], axis=0)
-                margin_bg = np.concatenate(
-                    [
-                        lab_c[int(h * 0.15) : int(h * 0.85), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
-                        lab_c[int(h * 0.15) : int(h * 0.85), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
-                    ],
-                    axis=0,
-                )
-                g_bg_lab = np.median(margin_bg, axis=0) if margin_bg.size > 0 else nt_med
-                if float(np.linalg.norm(nt_med - g_bg_lab)) < 18.0:
-                    continue
+        isnet_mean = float(isnet_prob[m_clean].mean()) if isnet_prob is not None else 0.0
+        edge_dens = float(edges_c[m_clean].mean())
 
-        # IS-Net 전경 신뢰도 검증 (배경 책상/매트 오탐 차단, 단 중앙 핵심 고에지/고IS-Net 3D 조형물은 나무색이라도 보존!)
-        if isnet_prob is not None:
-            isnet_mean = float(isnet_prob[m_clean].mean())
-            edge_dens = float(edges_c[m_clean].mean())
-            if is_hero:
-                if isnet_mean < 0.28 and edge_dens <= 0.04:
-                    continue
-            else:
-                if isnet_mean < 0.34 and conf_val < 0.58:
-                    continue
+        is_small_prop = 0.00055 <= clean_ratio < 0.0020
+        if is_small_prop:
+            # 소형 0.00055~0.0020 구간 정밀 통과 조건
+            if extent < 0.22 or txt_ratio > 0.12:
+                continue
+            if not (isnet_mean >= 0.40 or conf_val >= 0.45):
+                continue
+        else:
+            # 타일 사이 얇은 수평/수직 베벨·틈새 잔해 차단
+            if (bw / float(max(1, bh))) > 4.2 and extent < 0.45:
+                continue
+            if extent < 0.18:
+                continue
+            # 텍스트 자체만 감싸는 조각 제외
+            if txt_ratio > 0.30:
+                continue
+            if txt_ratio > 0.12:
+                nt_m = m_clean & (solid_text_mask < 127)
+                if int(nt_m.sum()) >= 30:
+                    nt_med = np.median(lab_c[nt_m], axis=0)
+                    if float(np.linalg.norm(nt_med - desk_bg_lab)) < 18.0:
+                        continue
+            # IS-Net 전경 신뢰도 검증
+            if isnet_prob is not None:
+                if is_hero:
+                    if isnet_mean < 0.28 and edge_dens <= 0.04:
+                        continue
+                else:
+                    if isnet_mean < 0.34 and conf_val < 0.58 and edge_dens < 0.045:
+                        continue
 
         # Hard Barrier로 쪼개진 경우 각각의 유효 연결 성분으로 분리
         num_cc, cc_lbl, cc_st, _ = cv2.connectedComponentsWithStats(m_clean.astype(np.uint8), connectivity=8)
         for cid in range(1, num_cc):
             c_area = int(cc_st[cid, cv2.CC_STAT_AREA])
-            if (c_area / img_area) < 0.0018:
+            c_ratio = c_area / img_area
+            if c_ratio < 0.00055:
                 continue
             comp = cc_lbl == cid
+            if c_ratio < 0.0018:
+                cbw_c = int(cc_st[cid, cv2.CC_STAT_WIDTH])
+                cbh_c = int(cc_st[cid, cv2.CC_STAT_HEIGHT])
+                c_ext = c_area / float(max(1, cbw_c * cbh_c))
+                c_txt = float((comp & (solid_text_mask > 127)).sum()) / max(float(c_area), 1.0)
+                c_isnet = float(isnet_prob[comp].mean()) if isnet_prob is not None else 0.0
+                if c_ext < 0.22 or c_txt > 0.12 or not (c_isnet >= 0.40 or conf_val >= 0.45):
+                    continue
+                if not is_valid_margin_prop(comp, c_no_ui, isnet_prob, edges_c, h, w):
+                    continue
             med_lab = np.median(lab_c[comp], axis=0)
             raw_props.append(
                 {
@@ -3520,7 +3558,7 @@ def _extract_scene_3d_objects_v5(
             )
 
     # 3-5) scene_graph의 `diorama_prop` 노드가 기존 FastSAM 후보로 충분히 커버되지 않은 경우
-    #      (예: 말풍선 아래 가려졌던 3D 구슬이 c_no_ui에서 복원된 경우) BiRefNet ROI로 보강!
+    #      전역 `biref_global` 슬라이싱으로 보강 (중복 추론 0!)
     sg_prop_nodes = [n for n in sg_nodes if n.get("kind") == "diorama_prop"]
     existing_union = np.zeros((h, w), dtype=bool)
     for rp in raw_props:
@@ -3533,7 +3571,7 @@ def _extract_scene_3d_objects_v5(
         px, py, pw, ph = [int(round(float(v))) for v in pb[:4]]
         if pw < 24 or ph < 24:
             continue
-        p_box_m = _bbox_to_mask(h, w, pb) & (~m_ui_tile) & (~m_conn) & (~m_margin_protect) & (~slab_barrier)
+        p_box_m = _bbox_to_mask(h, w, pb) & (~m_ui_tile) & (~m_conn) & (~slab_barrier)
         if int(p_box_m.sum()) < 300:
             continue
         cov = float((p_box_m & existing_union).sum()) / float(max(1, int(p_box_m.sum())))
@@ -3543,7 +3581,7 @@ def _extract_scene_3d_objects_v5(
         pad = 36
         rx1, ry1 = max(0, px - pad), max(0, py - pad)
         rx2, ry2 = min(w, px + pw + pad), min(h, py + ph + pad)
-        b_a = _run_birefnet_roi(c_no_ui, (rx1, ry1, rx2, ry2))
+        b_a = biref_global[ry1:ry2, rx1:rx2] if biref_global is not None else None
         if b_a is None:
             continue
         local_gate = np.zeros((ry2 - ry1, rx2 - rx1), dtype=bool)
@@ -3551,7 +3589,7 @@ def _extract_scene_3d_objects_v5(
             max(0, py - ry1 - 12) : min(ry2 - ry1, py + ph - ry1 + 12),
             max(0, px - rx1 - 12) : min(rx2 - rx1, px + pw - rx1 + 12),
         ] = True
-        local_gate &= (~m_ui_tile[ry1:ry2, rx1:rx2]) & (~m_conn[ry1:ry2, rx1:rx2]) & (~m_margin_protect[ry1:ry2, rx1:rx2]) & (~slab_barrier[ry1:ry2, rx1:rx2])
+        local_gate &= (~m_ui_tile[ry1:ry2, rx1:rx2]) & (~m_conn[ry1:ry2, rx1:rx2]) & (~slab_barrier[ry1:ry2, rx1:rx2])
         if int(m_ui_glass_bar.sum()) > 0:
             local_gate &= m_ui_glass_bar[ry1:ry2, rx1:rx2] <= 127
 
@@ -3576,17 +3614,20 @@ def _extract_scene_3d_objects_v5(
                 )
                 existing_union |= full_m
 
-    # 3-5-B) 중앙 핵심 구역(x∈[0.16W,0.84W], y∈[0.20H,0.84H]) 대형 나무/황금 3D 조형물 누락 복구
-    #        (예: slide_014 톱니바퀴 4개, slide_007 무한대 레일, slide_009 황금 궤도, slide_012 유럽 마을 테이블)
-    #        단, ui_tile_3d 그리드(>=4개)가 중앙을 채우는 슬라이드(예: slide_003)는 타일 틈새 원목판을 오인하지 않도록 제외!
+    # 3-5-B) 중앙 핵심 구역(x∈[0.12W,0.90W], y∈[0.14H,0.95H]) 대형 나무/황금 3D 조형물 누락 복구
+    #        (L1 후보 보강 전용 — 시각 질량 보존 법칙에 따라 미추출 영역은 L0 배경에서 절대 제거하지 않음!)
     tile_node_cnt = sum(1 for n in sg_nodes if n.get("kind") == "ui_tile_3d")
-    central_hero_bg_mask = np.zeros((h, w), dtype=bool)
     edge_density_map = cv2.boxFilter(edges_c.astype(np.float32), cv2.CV_32F, (25, 25))
-    hero_free = core_zone_mask & (~m_ui_tile) & (~m_ui_overlay) & (~m_conn) & (~m_margin_protect) & (~slab_barrier)
+    hero_free = core_zone_mask & (~m_ui_tile) & (~m_ui_overlay) & (~m_conn) & (~slab_barrier)
+    gear_wood_seed = (edge_density_map > 0.055) & (de_bg_map_use > max(18.0, 1.8 * float(noise_floor_de)))
     if isnet_prob is not None:
-        hero_seed = hero_free & ((isnet_prob >= 0.28) | ((edge_density_map > 0.045) & (isnet_prob >= 0.16)))
+        hero_seed = hero_free & (
+            (isnet_prob >= 0.28)
+            | ((edge_density_map > 0.045) & (isnet_prob >= 0.16))
+            | gear_wood_seed
+        )
     else:
-        hero_seed = hero_free & (edge_density_map > 0.05)
+        hero_seed = hero_free & ((edge_density_map > 0.05) | gear_wood_seed)
 
     if tile_node_cnt < 4 and int(hero_seed.sum()) >= int(img_area * 0.012):
         hero_u8 = cv2.morphologyEx(
@@ -3599,12 +3640,12 @@ def _extract_scene_3d_objects_v5(
             cv2.MORPH_OPEN,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
         )
-        hero_u8[m_ui_tile | m_conn | m_margin_protect | slab_barrier] = 0
+        hero_u8[m_ui_tile | m_conn | slab_barrier] = 0
         num_hc, lbl_hc, st_hc, _ = cv2.connectedComponentsWithStats(hero_u8, connectivity=8)
         for cid in range(1, num_hc):
             ca = int(st_hc[cid, cv2.CC_STAT_AREA])
             ar = ca / img_area
-            if not (0.012 <= ar <= 0.36):
+            if not (0.012 <= ar <= 0.52):
                 continue
             comp_h = lbl_hc == cid
             if float((comp_h & (solid_text_mask > 127)).sum()) / max(float(ca), 1.0) > 0.20:
@@ -3614,10 +3655,7 @@ def _extract_scene_3d_objects_v5(
             if e_d <= 0.04 and i_m < 0.28:
                 continue
 
-            # 배경 제거 마스크(`bg_remove_mask`)에는 중앙 고에지/고IS-Net 3D 조형물을 반드시 포함
-            central_hero_bg_mask |= comp_h
-
-            # 기존 FastSAM 후보가 충분히 커버하지 못한 중앙 핵심 3D 조형물만 BiRefNet ROI로 정밀 보강
+            # 기존 FastSAM 후보가 충분히 커버하지 못한 중앙 핵심 3D 조형물만 `biref_global` 슬라이싱으로 L1 후보 보강
             cov_h = float((comp_h & existing_union).sum()) / float(max(1, ca))
             if cov_h >= 0.65:
                 continue
@@ -3626,7 +3664,7 @@ def _extract_scene_3d_objects_v5(
             pad_h = 40
             rx1, ry1 = max(0, hx - pad_h), max(0, hy - pad_h)
             rx2, ry2 = min(w, hx + hw + pad_h), min(h, hy + hh + pad_h)
-            b_ah = _run_birefnet_roi(c_no_ui, (rx1, ry1, rx2, ry2))
+            b_ah = biref_global[ry1:ry2, rx1:rx2] if biref_global is not None else None
             comp_roi_dil = cv2.dilate(
                 comp_h[ry1:ry2, rx1:rx2].astype(np.uint8) * 255,
                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)),
@@ -3635,7 +3673,6 @@ def _extract_scene_3d_objects_v5(
                 comp_roi_dil
                 & (~m_ui_tile[ry1:ry2, rx1:rx2])
                 & (~m_conn[ry1:ry2, rx1:rx2])
-                & (~m_margin_protect[ry1:ry2, rx1:rx2])
                 & (~slab_barrier[ry1:ry2, rx1:rx2])
             )
             if int(m_ui_glass_bar.sum()) > 0:
@@ -3649,8 +3686,7 @@ def _extract_scene_3d_objects_v5(
             fg_h_full = np.zeros((h, w), dtype=bool)
             fg_h_full[ry1:ry2, rx1:rx2] = fg_h
             fg_area = int(fg_h_full.sum())
-            if 0.010 <= (fg_area / img_area) <= 0.36:
-                central_hero_bg_mask |= fg_h_full
+            if 0.010 <= (fg_area / img_area) <= 0.52:
                 med_lab = np.median(lab_c[fg_h_full], axis=0)
                 raw_props.append(
                     {
@@ -3662,181 +3698,180 @@ def _extract_scene_3d_objects_v5(
                 )
                 existing_union |= fg_h_full
 
-    # 3-6) 중복 FastSAM 조각 1차 정리 (높은 포함률/IoU 중복 제거)
-    if len(raw_props) > 1:
-        raw_props.sort(key=lambda d: (d["score"], d["area"]), reverse=True)
-        dedup_props: list[dict[str, Any]] = []
-        for rp in raw_props:
-            rm = rp["mask"]
-            ra = float(rp["area"])
-            is_dup = False
-            for kp in dedup_props:
-                inter = float((rm & kp["mask"]).sum())
-                if inter <= 0:
-                    continue
-                iou = inter / max(float((rm | kp["mask"]).sum()), 1.0)
-                if iou > 0.55 or (inter / max(ra, 1.0)) > 0.80:
-                    is_dup = True
-                    break
-            if not is_dup:
-                dedup_props.append(rp)
-        raw_props = dedup_props
-
-    # 3-7) Hard Barrier 인식 + 재질 Lab 유사성(ΔE <= 26) + 면적 상한(<= 0.22) 의미 그룹 Union-Find 병합
-    n_rp = len(raw_props)
-    if n_rp > 0:
-        parent = list(range(n_rp))
-        grp_mask = [rp["mask"].copy() for rp in raw_props]
-        grp_score = [float(rp["score"]) for rp in raw_props]
-        grp_lab = [rp["lab"].copy() for rp in raw_props]
-        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
-        dil_masks = [
-            (cv2.dilate(rp["mask"].astype(np.uint8) * 255, dil_k) > 127) & (~hard_barrier)
-            for rp in raw_props
-        ]
-
-        def _find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        def _crosses_barrier(m1: np.ndarray, m2: np.ndarray) -> bool:
-            if not slab_barrier.any():
-                return False
-            ys1, xs1 = np.where(m1)
-            ys2, xs2 = np.where(m2)
-            if len(xs1) == 0 or len(xs2) == 0:
-                return False
-            cx1, cy1 = int(np.mean(xs1)), int(np.mean(ys1))
-            cx2, cy2 = int(np.mean(xs2)), int(np.mean(ys2))
-            steps = max(8, int(np.hypot(cx2 - cx1, cy2 - cy1) / 3.0))
-            lx = np.clip(np.round(np.linspace(cx1, cx2, steps)).astype(np.int32), 0, w - 1)
-            ly = np.clip(np.round(np.linspace(cy1, cy2, steps)).astype(np.int32), 0, h - 1)
-            return bool(slab_barrier[ly, lx].any())
-
-        # [v5.2.4] 수평 연속 파이프라인 브리지 병합:
-        # 좌·우 파이프 조각이 중간 짧은 직선 구간(<= 240px)으로 끊긴 경우,
-        # 사이의 금속/전경 브리지 픽셀을 복원해 끊김 없는 단일 연속 파이프 개체로 병합한다!
-        margin_s_pipe = np.concatenate(
-            [
-                lab_c[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
-                lab_c[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
-            ],
-            axis=0,
+    # 3-5-C) 외곽 Zone IS-Net 보강: FastSAM이 놓친 외곽 고신뢰 전경 연결 성분별 회수
+    #        초록 매트/테이블 바닥 조각 L1 뜯김 방지: desk_bg_lab 대비 de_bg_med >= 18.0 AND edge_dens >= 0.030 필수!
+    m_ui_all = m_ui | (m_ui_glass_bar > 127)
+    if isnet_prob is not None:
+        margin_rec_zone = margin_hint_zones | outer_ring
+        isnet_margin_fg = (
+            margin_rec_zone
+            & (isnet_prob >= 0.42)
+            & (~existing_union)
+            & (~m_ui_all)
+            & (~m_conn)
+            & (wm_mask <= 127)
+            & (~slab_barrier)
         )
-        g_bg_pipe = np.median(margin_s_pipe, axis=0) if margin_s_pipe.size > 0 else np.array([25.0, 128.0, 128.0], dtype=np.float32)
-
-        for i in range(n_rp):
-            for j in range(i + 1, n_rp):
-                ri, rj = _find(i), _find(j)
-                if ri == rj:
+        if int(isnet_margin_fg.sum()) >= 200:
+            imf_u8 = cv2.morphologyEx(
+                isnet_margin_fg.astype(np.uint8) * 255,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            )
+            n_mc, lbl_mc, st_mc, _ = cv2.connectedComponentsWithStats(imf_u8, connectivity=8)
+            for cid in range(1, n_mc):
+                ca = int(st_mc[cid, cv2.CC_STAT_AREA])
+                ar = ca / img_area
+                if not (0.00055 <= ar <= 0.24):
                     continue
-                if _crosses_barrier(grp_mask[ri], grp_mask[rj]):
+                comp_m = lbl_mc == cid
+                txt_r = float((comp_m & (solid_text_mask > 127)).sum()) / max(float(ca), 1.0)
+                if txt_r > (0.12 if ar < 0.0020 else 0.22):
                     continue
-
-                is_touch = (dil_masks[i] & raw_props[j]["mask"]).any() or (dil_masks[j] & raw_props[i]["mask"]).any()
-                bridge_mask: np.ndarray | None = None
-
-                if not is_touch:
-                    # 수평 파이프 브리지 검사
-                    ys_a, xs_a = np.where(grp_mask[ri])
-                    ys_b, xs_b = np.where(grp_mask[rj])
-                    if len(xs_a) == 0 or len(xs_b) == 0:
-                        continue
-                    ax1, ax2, ay1, ay2 = int(xs_a.min()), int(xs_a.max()), int(ys_a.min()), int(ys_a.max())
-                    bx1, bx2, by1, by2 = int(xs_b.min()), int(xs_b.max()), int(ys_b.min()), int(ys_b.max())
-                    if ax1 > bx1:
-                        ax1, ax2, ay1, ay2, bx1, bx2, by1, by2 = bx1, bx2, by1, by2, ax1, ax2, ay1, ay2
-                    gap_x = bx1 - ax2
-                    ov_y1, ov_y2 = max(ay1, by1), min(ay2, by2)
-                    min_h = max(1, min(ay2 - ay1 + 1, by2 - by1 + 1))
-                    if 0 < gap_x <= 240 and (ov_y2 - ov_y1) >= int(min_h * 0.35):
-                        de_ij_b = float(np.linalg.norm(grp_lab[ri] - grp_lab[rj]))
-                        if de_ij_b <= 26.0:
-                            # 갭 구간에서 배경 대비 뚜렷한 금속/전경 연속 브리지 확인
-                            gx1, gx2 = max(0, ax2 - 4), min(w, bx1 + 4)
-                            gy1, gy2 = max(0, ov_y1 - 8), min(h, ov_y2 + 8)
-                            corridor_lab = lab_c[gy1:gy2, gx1:gx2]
-                            de_cor = np.linalg.norm(corridor_lab - g_bg_pipe[None, None, :], axis=2)
-                            fg_cor = (de_cor > 18.0) & (~m_ui[gy1:gy2, gx1:gx2]) & (solid_text_mask[gy1:gy2, gx1:gx2] < 127)
-                            col_has_fg = np.any(fg_cor, axis=0)
-                            if col_has_fg.size > 0 and float(np.mean(col_has_fg)) >= 0.85:
-                                fg_u8 = cv2.morphologyEx(
-                                    fg_cor.astype(np.uint8) * 255,
-                                    cv2.MORPH_CLOSE,
-                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
-                                )
-                                bridge_mask = np.zeros((h, w), dtype=bool)
-                                bridge_mask[gy1:gy2, gx1:gx2] = fg_u8 > 127
-                    if bridge_mask is None:
-                        continue
-
-                # 재질 Lab 유사성 (ΔE <= 26.0) 또는 강한 부품 포함(>= 50%)
-                de_ij = float(np.linalg.norm(grp_lab[ri] - grp_lab[rj]))
-                inter_ij = float((grp_mask[ri] & grp_mask[rj]).sum())
-                min_a = float(min(int(grp_mask[ri].sum()), int(grp_mask[rj].sum())))
-                part_overlap = inter_ij / max(min_a, 1.0)
-                if de_ij > 26.0 and part_overlap < 0.50:
+                if not is_valid_margin_prop(comp_m, c_no_ui, isnet_prob, edges_c, h, w):
                     continue
-
-                union_m = grp_mask[ri] | grp_mask[rj]
-                if bridge_mask is not None:
-                    union_m = union_m | bridge_mask
-                union_ratio = float(union_m.sum()) / img_area
-                union_is_hero = _is_central_hero_3d(union_m)
-                max_u_ratio = 0.36 if union_is_hero else 0.22
-                if union_ratio > max_u_ratio:
+                med_lab = np.median(lab_c[comp_m], axis=0)
+                de_bg_med = float(np.linalg.norm(med_lab - desk_bg_lab))
+                edge_dens = float(edges_c[comp_m].mean())
+                if de_bg_med < 18.0 or edge_dens < 0.030:
                     continue
-                ys_u, xs_u = np.where(union_m)
-                uw = int(xs_u.max()) - int(xs_u.min()) + 1
-                uh = int(ys_u.max()) - int(ys_u.min()) + 1
-                # 수평 연속 구조물(예: 파이프라인 등 높이 <= 0.36H)은 전체 폭 병합 허용
-                is_horiz_band = (uh <= int(h * 0.36)) and (uw / float(max(1, uh)) >= 2.2)
-                max_uw = int(w * 0.96) if is_horiz_band else (int(w * 0.74) if union_is_hero else int(w * 0.52))
-                max_uh = int(h * 0.72) if union_is_hero else int(h * 0.62)
-                if uw > max_uw or uh > max_uh:
-                    continue
+                raw_props.append(
+                    {
+                        "mask": comp_m,
+                        "area": ca,
+                        "score": float(isnet_prob[comp_m].mean()),
+                        "lab": med_lab,
+                    }
+                )
+                existing_union |= comp_m
 
-                # 병합 확정
-                parent[rj] = ri
-                grp_mask[ri] = union_m
-                grp_score[ri] = max(grp_score[ri], grp_score[rj])
-                grp_lab[ri] = np.median(lab_c[union_m], axis=0)
+    # 3-6 & 3-7 [v7.0]: Phase 0 Mega-Blob 기각 + 2-Phase 비추이적 게슈탈트 그래프 결합
+    diorama_items: list[dict[str, Any]] = []
+    if raw_props:
+        filtered_props = filter_megablobs_and_collapse_parts(
+            raw_props,
+            isnet_prob,
+            lab_c,
+            gray_c,
+            desk_bg_lab,
+            hard_barrier,
+        )
+        groups = build_gestalt_affinity_groups(
+            filtered_props,
+            c_no_ui,
+            lab_c,
+            gray_c,
+            hsv_c,
+            hard_barrier,
+            hero_area_cap=0.36,
+            std_area_cap=0.24,
+        )
 
-        # 확정된 diorama_prop 그룹별로 BiRefNet ROI 매팅 + 인스턴스 가이드 게이팅 + Color Decontamination 적용
-        merged_groups: list[tuple[np.ndarray, float]] = []
-        seen_roots: set[int] = set()
-        for i in range(n_rp):
-            r = _find(i)
-            if r in seen_roots:
-                continue
-            seen_roots.add(r)
-            gm = grp_mask[r]
-            ga = float(gm.sum()) / img_area
-            max_g_ratio = 0.36 if _is_central_hero_3d(gm) else 0.22
-            if 0.0020 <= ga <= max_g_ratio:
-                merged_groups.append((gm, grp_score[r]))
-
-        # 상단 어두운 평탄 벽면 오염 제거 마스크
+        # 상단 어두운 무채색 평탄 벽면 오염 제거 마스크 (녹색 램프 갓 등 유채색/고신뢰 전경 보호!)
         gray_f = gray_c.astype(np.float32)
         loc_mean = cv2.boxFilter(gray_f, cv2.CV_32F, (9, 9))
         loc_sq = cv2.boxFilter(gray_f * gray_f, cv2.CV_32F, (9, 9))
         loc_std = np.sqrt(np.maximum(loc_sq - loc_mean * loc_mean, 0.0))
         flat_dark_wall = np.zeros((h, w), dtype=bool)
         wall_y_end = int(h * 0.34)
-        flat_dark_wall[:wall_y_end, :] = (lab_c[:wall_y_end, :, 0] < 54.0) & (loc_std[:wall_y_end, :] < 8.5)
+        flat_dark_wall[:wall_y_end, :] = (
+            (lab_c[:wall_y_end, :, 0] < 54.0)
+            & (loc_std[:wall_y_end, :] < 8.5)
+            & (hsv_c[:wall_y_end, :, 1] < 25)
+        )
         if isnet_prob is not None:
-            flat_dark_wall[:wall_y_end, :] &= isnet_prob[:wall_y_end, :] < 0.62
+            flat_dark_wall[:wall_y_end, :] &= isnet_prob[:wall_y_end, :] < 0.35
 
-        diorama_items: list[dict[str, Any]] = []
-        for gm, sc in merged_groups:
-            gm_clean = gm & (~flat_dark_wall)
-            if int(gm_clean.sum()) < 250:
+        valid_groups: list[dict[str, Any]] = []
+        for grp in groups:
+            gm_clean = grp["mask"] & (~flat_dark_wall)
+            g_cnt = int(gm_clean.sum())
+            if g_cnt < 120:
                 continue
-            ys_g, xs_g = np.where(gm_clean)
-            gx1, gy1 = int(xs_g.min()), int(ys_g.min())
-            gx2, gy2 = int(xs_g.max()) + 1, int(ys_g.max()) + 1
+            ga = float(g_cnt) / img_area
+            max_g_ratio = 0.36 if (bool(grp.get("is_hero", False)) or _is_central_hero_3d(gm_clean)) else 0.26
+            if ga > max_g_ratio:
+                continue
+            ys_v, xs_v = np.where(gm_clean)
+            if len(xs_v) == 0:
+                continue
+            vg = dict(grp)
+            vg["mask"] = gm_clean
+            vg["area"] = g_cnt
+            vg["bbox"] = (int(xs_v.min()), int(ys_v.min()), int(xs_v.max()), int(ys_v.max()))
+            valid_groups.append(vg)
+
+        # 3-Tier Spatial Packing BiRefNet 추론 예산 결정 (CUDA=14, CPU=4 — 전역 1024x1024 고밀도 캐시 활용)
+        is_cuda = False
+        try:
+            import onnxruntime as _ort
+
+            is_cuda = "CUDAExecutionProvider" in _ort.get_available_providers()
+        except Exception:
+            pass
+        if not is_cuda:
+            try:
+                import torch as _torch
+
+                is_cuda = bool(_torch.cuda.is_available())
+            except Exception:
+                pass
+        max_local_calls = 14 if is_cuda else 4
+
+        # 형제 합집합 고속 계산용 픽셀 카운트 맵
+        group_count_map = np.zeros((h, w), dtype=np.int32)
+        for vg in valid_groups:
+            group_count_map[vg["mask"]] += 1
+
+        # Tier 분류: 크기가 크거나 형제와 근접/전역 BiRefNet 일치도가 낮은 복합 개체만 로컬 패킹 추론
+        # (단순·고립·전역 BiRefNet 고일치 개체는 1024x1024 biref_global 슬라이싱 직행으로 속도 극대화!)
+        local_group_indices: list[int] = []
+        for g_idx, vg in enumerate(valid_groups):
+            if biref_global is None:
+                local_group_indices.append(g_idx)
+                continue
+            gx1, gy1, gx2_inc, gy2_inc = vg["bbox"]
+            bw_g = gx2_inc - gx1 + 1
+            bh_g = gy2_inc - gy1 + 1
+            gm_v = vg["mask"]
+            # (1) 중앙 대형 히어로 또는 중형 이상 핵심 조형물
+            is_hero_g = bool(vg.get("is_hero", False))
+            # (2) 형제 개체와 12px 이내 근접(Voronoi 정밀 분리 필요)
+            sy1, sy2 = max(0, gy1 - 12), min(h, gy2_inc + 13)
+            sx1, sx2 = max(0, gx1 - 12), min(w, gx2_inc + 13)
+            has_close_sib = bool(((group_count_map[sy1:sy2, sx1:sx2] - gm_v[sy1:sy2, sx1:sx2].astype(np.int32)) > 0).any())
+            # (3) 전역 BiRefNet 일치도 낮음 (< 0.65)
+            glob_cov = float((biref_global[gm_v] >= 0.42).mean()) if gm_v.any() else 1.0
+            if is_hero_g or has_close_sib or glob_cov < 0.65 or max(bw_g, bh_g) >= 260:
+                local_group_indices.append(g_idx)
+
+        local_groups_sub = [valid_groups[i] for i in local_group_indices]
+        packed_rois = pack_birefnet_rois(
+            local_groups_sub,
+            h,
+            w,
+            max_pack_side=760,
+            max_local_calls=max_local_calls,
+            pad=45,
+        )
+        group_to_pack: dict[int, tuple[tuple[int, int, int, int], np.ndarray | None]] = {}
+        for pr in packed_rois:
+            p_roi = pr["roi"]
+            pw_r, ph_r = p_roi[2] - p_roi[0], p_roi[3] - p_roi[1]
+            if biref_global is not None and (pw_r * ph_r) >= int(0.80 * img_area):
+                p_alpha = biref_global[p_roi[1] : p_roi[3], p_roi[0] : p_roi[2]]
+            else:
+                p_alpha = _run_birefnet_roi(c_no_ui, p_roi)
+            for sub_idx in pr["group_indices"]:
+                orig_g_idx = local_group_indices[sub_idx]
+                group_to_pack[orig_g_idx] = (p_roi, p_alpha)
+
+        # 각 그룹별 Voronoi 경쟁 게이팅 + 구멍 0% 매팅 + Post-Decontam 구멍 0% 복원
+        for g_idx, vg in enumerate(valid_groups):
+            gm_clean = vg["mask"]
+            sc = float(vg.get("score", 0.7))
+            gx1, gy1, gx2_inc, gy2_inc = vg["bbox"]
+            gx2, gy2 = gx2_inc + 1, gy2_inc + 1
 
             pad = 45
             rx1, ry1 = max(0, gx1 - pad), max(0, gy1 - pad)
@@ -3844,119 +3879,80 @@ def _extract_scene_3d_objects_v5(
             roi_rgb = c_no_ui[ry1:ry2, rx1:rx2]
             roi_inst = gm_clean[ry1:ry2, rx1:rx2]
 
-            inst_dil = cv2.dilate(
-                roi_inst.astype(np.uint8) * 255,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)),
-                iterations=1,
-            ) > 127
-            roi_gate = inst_dil & (~m_ui_tile[ry1:ry2, rx1:rx2]) & (~m_conn[ry1:ry2, rx1:rx2]) & (~m_margin_protect[ry1:ry2, rx1:rx2]) & (~slab_barrier[ry1:ry2, rx1:rx2])
+            other_union_roi = (group_count_map[ry1:ry2, rx1:rx2] - roi_inst.astype(np.int32)) > 0
+            barrier_roi = m_ui_tile[ry1:ry2, rx1:rx2] | m_conn[ry1:ry2, rx1:rx2] | slab_barrier[ry1:ry2, rx1:rx2]
             if int(m_ui_glass_bar.sum()) > 0:
-                roi_gate &= m_ui_glass_bar[ry1:ry2, rx1:rx2] <= 127
+                barrier_roi = barrier_roi | (m_ui_glass_bar[ry1:ry2, rx1:rx2] > 127)
 
-            roi_edges = edges_c[ry1:ry2, rx1:rx2]
-            roi_edge_dens = float(roi_edges[roi_inst].mean()) if roi_inst.any() else 0.0
-            is_open_frame_3d = roi_edge_dens >= 0.055
+            roi_gate = compute_voronoi_competitive_gate(roi_inst, other_union_roi, barrier_roi, pad_r=12)
 
-            b_a = _run_birefnet_roi(c_no_ui, (rx1, ry1, rx2, ry2))
-            use_biref = False
-            if b_a is not None:
-                b_gated = np.where(roi_gate, b_a, 0.0)
-                if int((b_gated >= 0.40).sum()) >= max(200, int(roi_inst.sum() * 0.35)):
-                    if not is_open_frame_3d:
-                        # 솔리드 3D 소품만 내부 구멍 보강 (BiRefNet이 확실히 배경으로 판정한 b_a < 0.25 구멍은 보존)
-                        b_bin = _fill_large_holes_only(b_gated >= 0.42, min_hole_area=350)
-                        safe_fill = b_bin & roi_gate & (b_a >= 0.25)
-                        b_gated = np.where(safe_fill, np.maximum(b_gated, 1.0), b_gated)
-                    else:
-                        # 크레인/구조물형 고에지 3D 개체: binary_fill_holes 금지 + BiRefNet 알파(b_a < 0.25) 내부 구멍 유지!
-                        b_gated = np.where(b_a < 0.25, 0.0, b_gated)
-                    alpha_use = b_gated
-                    use_biref = True
+            b_a: np.ndarray | None = None
+            packed_entry = group_to_pack.get(g_idx)
+            if packed_entry is not None and packed_entry[1] is not None:
+                (px1, py1, px2, py2), p_alpha = packed_entry
+                if px1 <= rx1 and py1 <= ry1 and px2 >= rx2 and py2 >= ry2:
+                    b_a = p_alpha[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1]
+                else:
+                    ix1, iy1 = max(rx1, px1), max(ry1, py1)
+                    ix2, iy2 = min(rx2, px2), min(ry2, py2)
+                    if ix2 > ix1 and iy2 > iy1:
+                        b_a = (
+                            biref_global[ry1:ry2, rx1:rx2].copy()
+                            if biref_global is not None
+                            else np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.float32)
+                        )
+                        b_a[iy1 - ry1 : iy2 - ry1, ix1 - rx1 : ix2 - rx1] = p_alpha[
+                            iy1 - py1 : iy2 - py1, ix1 - px1 : ix2 - px1
+                        ]
+            if b_a is None and biref_global is not None:
+                b_a = biref_global[ry1:ry2, rx1:rx2]
 
-            if not use_biref:
-                filled_inst = roi_inst if is_open_frame_3d else _fill_large_holes_only(roi_inst, min_hole_area=350)
-                alpha_use = cv2.GaussianBlur(filled_inst.astype(np.float32), (3, 3), 0.5)
-                alpha_use = np.where(roi_gate, alpha_use, 0.0)
+            border_touch = (gx1 <= 2, gx2 >= w - 2, gy1 <= 2, gy2 >= h - 2)
+            isnet_roi = isnet_prob[ry1:ry2, rx1:rx2] if isnet_prob is not None else None
 
-            rgba_p = _decontaminate_rgba_colors(roi_rgb, alpha_use, alpha_cut=0.14)
-
-            # diorama_prop 최종 마스크에서 하단/타일 틈새에 매달린 얇고 긴 부유 파편(connected component open/area filter) 정리
-            alpha_bin = (rgba_p[:, :, 3] >= 40).astype(np.uint8) * 255
-            opened_bin = cv2.morphologyEx(
-                alpha_bin,
-                cv2.MORPH_OPEN,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            alpha_use, true_void = enforce_zero_hole_alpha(
+                roi_rgb,
+                b_a,
+                roi_inst,
+                roi_gate,
+                isnet_roi,
+                border_touch,
             )
-            num_ac, lbl_ac, st_ac, _ = cv2.connectedComponentsWithStats(opened_bin, connectivity=8)
-            if num_ac > 2:
-                areas_ac = st_ac[1:, cv2.CC_STAT_AREA]
-                max_ac = int(areas_ac.max()) if len(areas_ac) > 0 else 0
-                roi_tile_dil = (
-                    cv2.dilate(
-                        m_ui_tile[ry1:ry2, rx1:rx2].astype(np.uint8) * 255,
-                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)),
-                    ) > 127
-                    if m_ui_tile.any()
-                    else np.zeros_like(alpha_bin, dtype=bool)
-                )
-                drop_mask = np.zeros_like(alpha_bin, dtype=bool)
-                for cid in range(1, num_ac):
-                    ca = int(st_ac[cid, cv2.CC_STAT_AREA])
-                    cbw = int(st_ac[cid, cv2.CC_STAT_WIDTH])
-                    cbh = int(st_ac[cid, cv2.CC_STAT_HEIGHT])
-                    aspect = max(cbw / float(max(1, cbh)), cbh / float(max(1, cbw)))
-                    c_fill = ca / float(max(1, cbw * cbh))
-                    comp_m = lbl_ac == cid
-                    tile_touch = float((comp_m & roi_tile_dil).sum()) / float(max(1, ca))
-                    if ca < 180:
-                        drop_mask |= comp_m
-                    elif ca < max_ac * 0.45 and (
-                        (aspect >= 4.2 and c_fill < 0.55)
-                        or (tile_touch > 0.40 and (aspect >= 2.8 or min(cbw, cbh) <= 34))
-                    ):
-                        drop_mask |= comp_m
-                if drop_mask.any():
-                    drop_dil = cv2.dilate(
-                        drop_mask.astype(np.uint8) * 255,
-                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
-                    ) > 127
-                    keep_core = (opened_bin > 127) & (~drop_mask)
-                    keep_safe = cv2.dilate(
-                        keep_core.astype(np.uint8) * 255,
-                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-                    ) > 127
-                    erase_frag = drop_dil & (~keep_safe)
-                    rgba_p[erase_frag, 3] = 0
+            rgba_p = _decontaminate_rgba_colors(roi_rgb, alpha_use, alpha_cut=0.14)
+            rgba_p = post_decontam_zero_hole_fix(rgba_p, roi_rgb, true_void, border_touch, alpha_thr=40)
 
-            # opening에서 아예 증발한 분리된 얇은 실선/타일 틈새 부유 파편(connected component 단위) 추가 정리
-            cur_bin = (rgba_p[:, :, 3] >= 40).astype(np.uint8) * 255
-            num_raw_c, lbl_raw_c, st_raw_c, _ = cv2.connectedComponentsWithStats(cur_bin, connectivity=8)
+            # 파편 정리: 본체에서 dist > 6px 완전히 떨어진 극소 부유 파편만 제거 (깃발·실타래 끈 보존!)
+            cur_bin = rgba_p[:, :, 3] >= 40
+            num_raw_c, lbl_raw_c, st_raw_c, _ = cv2.connectedComponentsWithStats(cur_bin.astype(np.uint8), connectivity=8)
             if num_raw_c > 2:
-                max_raw_a = int(st_raw_c[1:, cv2.CC_STAT_AREA].max())
+                main_cid = 1 + int(np.argmax(st_raw_c[1:, cv2.CC_STAT_AREA]))
+                max_raw_a = int(st_raw_c[main_cid, cv2.CC_STAT_AREA])
+                dist_from_main = ndimage.distance_transform_edt(lbl_raw_c != main_cid)
                 for cid in range(1, num_raw_c):
+                    if cid == main_cid:
+                        continue
                     ca = int(st_raw_c[cid, cv2.CC_STAT_AREA])
+                    comp_c = lbl_raw_c == cid
+                    min_dist = float(dist_from_main[comp_c].min())
                     cbw = int(st_raw_c[cid, cv2.CC_STAT_WIDTH])
                     cbh = int(st_raw_c[cid, cv2.CC_STAT_HEIGHT])
                     asp = max(cbw / float(max(1, cbh)), cbh / float(max(1, cbw)))
-                    if ca < max_raw_a * 0.12 and (min(cbw, cbh) <= 14 or (asp >= 5.0 and ca < 1200) or ca < 120):
-                        rgba_p[lbl_raw_c == cid, 3] = 0
+                    if min_dist > 6.0 and ca < max_raw_a * 0.12 and (
+                        min(cbw, cbh) <= 14 or (asp >= 5.0 and ca < 1200) or ca < 120
+                    ):
+                        rgba_p[comp_c, 3] = 0
 
             full_m = np.zeros((h, w), dtype=np.uint8)
             full_m[ry1:ry2, rx1:rx2] = (rgba_p[:, :, 3] >= 40).astype(np.uint8) * 255
             ys_f, xs_f = np.where(full_m > 127)
-            if len(xs_f) < 350:
+            if len(xs_f) < 120:
                 continue
             fw = int(xs_f.max()) - int(xs_f.min()) + 1
             fh = int(ys_f.max()) - int(ys_f.min()) + 1
-            # 타일 틈새 얇은 선/듬성듬성한 잔해 및 프레임 바닥 거대 조각 차단
             fill_r = float(len(xs_f)) / float(max(1, fw * fh))
-            if fill_r < 0.16:
+            if fill_r < 0.14:
                 continue
-            if (int(xs_f.max()) >= w - 4 or int(ys_f.max()) >= h - 4) and (fw / float(w)) > 0.45:
-                continue
-            # 아웃포커싱 보케 배경 조각 차단
-            sub_g_f = gray_c[int(ys_f.min()) : int(ys_f.max()) + 1, int(xs_f.min()) : int(xs_f.max()) + 1]
-            if int(ys_f.max()) < int(h * 0.52) and float(cv2.Laplacian(sub_g_f, cv2.CV_64F).var()) < 22.0:
+            if not is_valid_margin_prop(full_m > 127, c_no_ui, isnet_prob, edges_c, h, w):
                 continue
 
             diorama_items.append(
@@ -3970,7 +3966,7 @@ def _extract_scene_3d_objects_v5(
                     "material_type": "textured_3d",
                     "parent_id": None,
                     "score": sc,
-                    "keep_thin": is_open_frame_3d,
+                    "keep_thin": bool(true_void.any()),
                     "has_intentional_white": True,
                     "needs_text_inpaint": True,
                 }
@@ -3980,48 +3976,88 @@ def _extract_scene_3d_objects_v5(
         items.extend(diorama_items)
 
     # -------------------------------------------------------------------------
-    # 보조 마스크 구성 (L0 순수 빈 책상 배경 복원용 강제 합집합 & 외곽 보호)
+    # 보조 마스크 구성 (v7.0 시각 질량 보존 법칙 — Conservation of Visual Matter)
+    # - Pass 1(`all_content_mask`): 실제 L1으로 추출된 중앙 개체 + UI + 연결자 (+ 고체 추출 개체 소형 내부 구멍 채움)
+    # - Pass 2(`peripheral_prop_mask`): 오직 실제 L1으로 추출된 외곽 개체(bbox가 외곽 22% 띠에 속하는 추출 개체)만!
+    # - 미추출 외곽 링/램프/고대비 잔해 및 미추출 scene_graph 노드의 무차별 합집합 전면 제거!
     # -------------------------------------------------------------------------
+    periph_extracted = np.zeros((h, w), dtype=bool)
+    central_extracted = np.zeros((h, w), dtype=bool)
+    for it in items:
+        if it.get("layer_tier") != "diorama_prop":
+            continue
+        im_b = it["mask"] > 127
+        im_cnt = int(im_b.sum())
+        if im_cnt <= 0:
+            continue
+        ys_i, xs_i = np.where(im_b)
+        bx1, by1, bx2, by2 = int(xs_i.min()), int(ys_i.min()), int(xs_i.max()), int(ys_i.max())
+        bcx = 0.5 * (bx1 + bx2)
+        bcy = 0.5 * (by1 + by2)
+        in_outer_22 = (
+            bcx < (w * 0.22)
+            or bcx > (w * 0.78)
+            or bcy < (h * 0.22)
+            or bcy > (h * 0.78)
+        )
+        touches_img_edge = (
+            bx1 <= 4
+            or bx2 >= w - 5
+            or by1 <= 4
+            or by2 >= h - 5
+        )
+        outer_ov = float((im_b & outer_ring).sum()) / float(im_cnt)
+        if (
+            (in_outer_22 and (im_cnt / img_area) < 0.18 and outer_ov >= 0.45)
+            or (touches_img_edge and (im_cnt / img_area) < 0.16 and outer_ov >= 0.30)
+        ):
+            periph_extracted |= im_b
+        else:
+            central_extracted |= im_b
+
     all_content_mask = np.zeros((h, w), dtype=np.uint8)
     for it in items:
+        if it.get("layer_tier") == "diorama_prop":
+            continue
         all_content_mask = np.maximum(all_content_mask, it["mask"])
+    all_content_mask[central_extracted] = 255
 
-    # 추출 성공/탈락 여부와 무관하게 scene_graph의 모든 중앙 콘텐츠 노드 강제 합집합!
-    central_kinds = {
-        "ui_glass_bar",
-        "ui_speech_bubble",
-        "ui_tile_3d",
-        "ui_ribbon",
-        "connector_arrow",
-        "diorama_prop",
-        "diorama_base",
-    }
-    for nd in sg_nodes:
-        if nd.get("kind") in central_kinds:
-            nd_m = _bbox_to_mask(h, w, nd.get("bbox"), pad=6)
-            all_content_mask[nd_m] = 255
-
-    # 중앙 핵심 구역 고에지/고IS-Net 3D 조형물(예: slide_014 톱니바퀴)도 bg_remove_mask에 반드시 포함!
+    # `central_hero_bg_mask`: 미추출 영역 강제 합집합 완전 제거!
+    # 오직 실제 추출된 중앙 고체 개체(true_void 없는 개체)의 소형 내부 구멍(<= 600px) 채움으로만 제한
+    central_hero_bg_mask = np.zeros((h, w), dtype=bool)
+    for it in items:
+        if it.get("keep_thin", False):
+            continue
+        im_b = it["mask"] > 127
+        if not im_b.any() or bool((im_b & periph_extracted).any()):
+            continue
+        filled_i = ndimage.binary_fill_holes(im_b)
+        holes_i = filled_i & (~im_b)
+        if int(holes_i.sum()) > 0:
+            n_hi, lbl_hi, st_hi, _ = cv2.connectedComponentsWithStats(holes_i.astype(np.uint8), connectivity=8)
+            for hid in range(1, n_hi):
+                if int(st_hi[hid, cv2.CC_STAT_AREA]) <= 600:
+                    central_hero_bg_mask |= (lbl_hi == hid)
     if central_hero_bg_mask.any():
-        all_content_mask[central_hero_bg_mask & (~m_margin_protect)] = 255
+        all_content_mask[central_hero_bg_mask & (~periph_extracted)] = 255
 
-    # 상단 유리바가 scene_graph에는 있으나 extract_ui_cards에서 누락된 경우까지 Stage 1A 마스크 보강
-    for nd in sg_nodes:
-        if nd.get("kind") == "ui_glass_bar":
-            gb_m = _bbox_to_mask(h, w, nd.get("bbox"), pad=4)
-            m_ui_glass_bar[gb_m] = 255
+    # Pass 2 외곽 추출 개체 마스크(`peripheral_prop_mask`): 실제 L1 추출 외곽 개체 합집합으로만 엄격 제한!
+    periph_mask = periph_extracted.copy()
 
     aux_masks = {
         "ui_glass_bar_mask": m_ui_glass_bar,
         "all_content_mask": all_content_mask,
-        "ambient_protect_mask": m_margin_protect.astype(np.uint8) * 255,
+        "peripheral_prop_mask": periph_mask.astype(np.uint8) * 255,
+        "ambient_protect_mask": np.zeros((h, w), dtype=np.uint8),
     }
     logger.info(
-        "v5.0 scene_3d 개체 분리 완료: 총 %d개 (ui=%d, conn=%d, diorama_prop=%d)",
+        "v7.0 scene_3d 개체 분리 완료: 총 %d개 (ui=%d, conn=%d, diorama_prop=%d, p1_central=%.3f, p2_periph=%.3f)",
         len(items),
         sum(1 for it in items if str(it.get("layer_tier", "")).startswith("ui_")),
         sum(1 for it in items if it.get("layer_tier") == "connector_arrow"),
         sum(1 for it in items if it.get("layer_tier") == "diorama_prop"),
+        float((all_content_mask > 127).mean()),
+        float(periph_mask.mean()),
     )
     return items, aux_masks
 
@@ -4219,6 +4255,7 @@ def _synthesize_clean_background(
     glass_bar_mask: np.ndarray | None = None,
     solid_text_mask: np.ndarray | None = None,
     wm_mask: np.ndarray | None = None,
+    peripheral_remove_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """거울 타일링 없는 비주기적 텍스처 + 2D 조명 필드 + 광폭 경계 LaMa 융합 배경 복원."""
     h, w = img_rgb.shape[:2]
@@ -4358,66 +4395,86 @@ def _synthesize_clean_background(
             "seam_intercept": round(intercept, 1),
         }
 
-    # 2) 3D 씬(책/대형 보드가 없는 장면: v5.0 2-Stage 순수 빈 책상 배경 복원):
-    # Stage 1A: 상단 보케 위 `ui_glass_bar` 선제 로컬 LaMa 제거
-    # Stage 1B: 중앙 일괄 LaMa 제거
-    # Stage 2: `erase_text_residual_on_bg` 2차 로컬 잔상 정화 (텍스트/워터마크 잔상 0% 보장)
+    # 2) 3D 씬(책/대형 보드가 없는 장면: v7.0 적응형 Single-Pass / 2-Pass Full-Frame LaMa 배경 복원):
+    # - Pass 1 + Pass 2 합집합 점유율 <= 0.42 (또는 외곽 마스크 < 0.4%): 단일 패스 Full-Frame LaMa 1회!
+    #   (2번 겹쳐 뭉개지는 현상 & 경계 단차 0% + 속도 2배 향상!)
+    # - 합집합 점유율 > 0.42: Pass 1(중앙 추출 개체) -> Pass 2(외곽 추출 개체 + 이음새 교차부) 2-Pass 실행!
+    # - Stage 3: `erase_text_residual_on_bg` 2차 로컬 잔상 정화 (텍스트/워터마크 잔상 0% 보장)
     if not has_base_surface:
-        stage_rgb = img_rgb.copy()
-        stage1a_applied = False
-        if glass_bar_mask is not None and int((glass_bar_mask > 127).sum()) >= 200:
-            gb_dil = cv2.dilate(
-                (glass_bar_mask > 127).astype(np.uint8) * 255,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
-                iterations=1,
-            )
-            gys, gxs = np.where(gb_dil > 127)
-            if len(gxs) > 0:
-                pad_y = max(48, int(h * 0.08))
-                pad_x = max(64, int(w * 0.06))
-                gy1 = max(0, int(gys.min()) - pad_y)
-                gy2 = min(h, int(gys.max()) + pad_y + 1)
-                gx1 = max(0, int(gxs.min()) - pad_x)
-                gx2 = min(w, int(gxs.max()) + pad_x + 1)
-                gb_roi_clean = _run_lama_inpaint(
-                    stage_rgb[gy1:gy2, gx1:gx2],
-                    gb_dil[gy1:gy2, gx1:gx2],
-                    max_side=1024,
-                    feather_ksize=11,
-                )
-                stage_rgb[gy1:gy2, gx1:gx2] = gb_roi_clean
-                stage1a_applied = True
+        _ = glass_bar_mask  # 하위 호환 시그니처 유지 (Stage 1A 로컬 크롭 전면 폐기!)
+        mask1_bin = mask_bin > 127
+        periph_bin = np.zeros((h, w), dtype=bool)
+        if peripheral_remove_mask is not None and peripheral_remove_mask.shape[:2] == (h, w):
+            periph_bin = peripheral_remove_mask > 127
+        periph_ratio = float(periph_bin.mean())
+        union_bin = mask1_bin | periph_bin
+        union_ratio = float(union_bin.mean())
 
-        # Stage 1B: 중앙 일괄 LaMa 제거 (Stage 1A에서 이미 복원된 상단 유리바 영역은 중복 손상 방지)
-        if stage1a_applied and glass_bar_mask is not None:
-            gb_done = cv2.dilate(
-                (glass_bar_mask > 127).astype(np.uint8) * 255,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+        if union_ratio <= 0.42 or periph_ratio < 0.004:
+            union_u8 = union_bin.astype(np.uint8) * 255
+            if int(union_bin.sum()) >= 100:
+                clean_bg = _run_lama_inpaint(img_rgb, union_u8, max_side=1024, feather_ksize=15)
+            else:
+                clean_bg = img_rgb.copy()
+            pass2_applied = False
+            pass2_ratio = 0.0
+            strategy_name = "v7_single_pass_fullframe_lama_plus_residual_clean"
+        else:
+            if int(mask1_bin.sum()) >= 100:
+                bg_pass1 = _run_lama_inpaint(img_rgb, mask_bin, max_side=1024, feather_ksize=15)
+            else:
+                bg_pass1 = img_rgb.copy()
+            periph_u8 = periph_bin.astype(np.uint8) * 255
+            mask1_dil15 = cv2.dilate(
+                mask_bin,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
                 iterations=1,
             ) > 127
-            rem_stage1b = ((mask_bin > 127) & (~gb_done)).astype(np.uint8) * 255
-        else:
-            rem_stage1b = mask_bin
+            m_junction = (
+                cv2.dilate(
+                    periph_u8,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35)),
+                    iterations=1,
+                )
+                > 127
+            ) & mask1_dil15
+            m_pass2 = periph_bin | m_junction
+            if float(m_pass2.mean()) > 0.42:
+                m_junction = (
+                    cv2.dilate(
+                        periph_u8,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                        iterations=1,
+                    )
+                    > 127
+                ) & mask1_dil15
+                m_pass2 = periph_bin | m_junction
+            pass2_ratio = float(m_pass2.mean())
+            clean_bg = _run_lama_inpaint(
+                bg_pass1,
+                m_pass2.astype(np.uint8) * 255,
+                max_side=1024,
+                feather_ksize=15,
+            )
+            pass2_applied = True
+            strategy_name = "v7_context_anchored_2pass_fullframe_lama_plus_residual_clean"
 
-        if int((rem_stage1b > 127).sum()) >= 100:
-            clean_bg = _run_lama_inpaint(stage_rgb, rem_stage1b, max_side=1024, feather_ksize=15)
-        else:
-            clean_bg = stage_rgb
-
-        # Stage 2: 배경 텍스트/워터마크 잔상 2차 로컬 검증·정화
+        # Stage 3: 배경 텍스트/워터마크 잔상 2차 로컬 검증·정화
         if solid_text_mask is not None or wm_mask is not None:
             try:
                 from src.text_eraser import erase_text_residual_on_bg
 
                 clean_bg = erase_text_residual_on_bg(clean_bg, solid_text_mask, wm_mask)
             except Exception as exc:
-                logger.warning("v5.0 erase_text_residual_on_bg 실패(1단계 결과 유지): %s", exc)
+                logger.warning("v7.0 erase_text_residual_on_bg 실패(배경 결과 유지): %s", exc)
 
         return clean_bg, {
             "bg_type": "scene_3d",
             "mask_area_ratio": round(mask_area_ratio, 4),
-            "strategy": "v5_2stage_pure_desk_lama_plus_residual_clean",
-            "stage1a_glass_bar": stage1a_applied,
+            "union_mask_ratio": round(union_ratio, 4),
+            "strategy": strategy_name,
+            "pass2_peripheral": pass2_applied,
+            "pass2_mask_ratio": round(pass2_ratio, 4),
         }
 
     # 3) 단일 바닥 텍스처 / 매끄러운 녹색 매트 (slide_008, slide_011, survival/slide_002)
@@ -4580,7 +4637,7 @@ def separate_slide_layers(
     text_mask_path: str | None,
     output_dir: str,
     slide_index: int = 1,
-    engine_mode: str = "v7",
+    engine_mode: str = "auto",
 ) -> dict[str, Any]:
     """슬라이드 1장 이미지에서 순수 배경(L0) + 계층적 비중복 개체(L1~L3) RGBA PNG들을 분리 저장한다."""
     t0 = time.perf_counter()
@@ -4626,20 +4683,12 @@ def separate_slide_layers(
     v6_understanding_path: str | None = None
     v6_clean_bg_rgb: np.ndarray | None = None
     v6_qa_report: dict[str, Any] | None = None
-    v7_synced_texts: list[dict[str, Any]] | None = None
-    v7_graph_path: str | None = None
-    v7_clean_bg_rgb: np.ndarray | None = None
-    v7_bg_remove_mask: np.ndarray | None = None
-    v7_bg_meta: dict[str, Any] | None = None
     routing_mode = "scene_3d_legacy"
-    mode_norm = str(engine_mode or "v7").strip().lower()
-    pre_routing_mode = "scene_3d_legacy"
 
-    if mode_norm != "v5":
+    if engine_mode != "v5":
         try:
             from src.slide_reader import analyze_slide, save_understanding_json
 
-            reader_mode = "auto" if mode_norm == "v7" else engine_mode
             v6_understanding = analyze_slide(
                 img_rgb,
                 texts,
@@ -4647,40 +4696,53 @@ def separate_slide_layers(
                 wm_mask=wm_mask,
                 fastsam_raw=fastsam_raw,
                 isnet_prob=isnet_prob,
-                engine_mode=reader_mode,
+                engine_mode=engine_mode,
             )
-            pre_routing_mode = str(v6_understanding.get("routing_mode", "scene_3d_legacy"))
-            routing_mode = pre_routing_mode
+            routing_mode = str(v6_understanding.get("routing_mode", "scene_3d_legacy"))
             u_file = out_dir / "slide_understanding.json"
             save_understanding_json(v6_understanding, u_file)
             v6_understanding_path = str(u_file)
             logger.info(
-                "Slide %d Slide Reader 1차 라우팅: engine=%s, pre_mode=%s, theme=%s, archetype=%s, regions=%d",
+                "Slide %d v6.0 라우팅: mode=%s, archetype=%s, regions=%d",
                 slide_index,
-                mode_norm,
-                pre_routing_mode,
-                v6_understanding.get("theme_family"),
+                routing_mode,
                 v6_understanding.get("layout_archetype"),
                 len(v6_understanding.get("regions") or []),
             )
-            if mode_norm == "v7":
-                # [v7.0] 명시적 v7 모드: Book 테마만 기존 book_legacy 보존,
-                # 나머지 3D 디오라마·일반 슬라이드는 전원 v7 3-Layer 그래프 엔진(three_layer_v7) 실행!
-                if pre_routing_mode == "book_legacy":
-                    routing_mode = "book_legacy"
-                else:
-                    routing_mode = "three_layer_v7"
-                logger.info(
-                    "Slide %d v7.0 최종 라우팅 확정: routing_mode=%s (pre_mode=%s)",
-                    slide_index,
-                    routing_mode,
-                    pre_routing_mode,
-                )
         except Exception as e:
-            logger.warning("Slide Reader 실행 실패(폴백): %s", e)
+            logger.warning("v6.0 Slide Reader 실행 실패(기존 v5 경로 폴백): %s", e)
             v6_understanding = None
-            pre_routing_mode = "scene_3d_legacy"
-            routing_mode = "three_layer_v7" if mode_norm == "v7" else "scene_3d_legacy"
+            routing_mode = "scene_3d_legacy"
+
+    v6_global_ctx = v6_understanding.get("global_ctx") if isinstance(v6_understanding, dict) else None
+    v6_global_meta = (
+        v6_understanding.get("global_scene_meta")
+        or v6_understanding.get("global_profile")
+        or {}
+    ) if isinstance(v6_understanding, dict) else {}
+    v6_caps = v6_global_meta.get("capabilities") if isinstance(v6_global_meta, dict) else {}
+    if not isinstance(v6_caps, dict):
+        v6_caps = {}
+    if (not v6_caps) and v6_global_ctx is not None and hasattr(v6_global_ctx, "capabilities"):
+        v6_caps = dict(v6_global_ctx.capabilities or {})
+    is_photo_3d = bool(v6_caps.get("is_photorealistic_3d", False))
+    de_bg_map_v6 = getattr(v6_global_ctx, "de_bg_map", None) if v6_global_ctx is not None else None
+    noise_floor_de_v6 = float(
+        getattr(v6_global_ctx, "noise_floor_de", v6_global_meta.get("noise_floor_de", 10.0))
+        if v6_global_ctx is not None
+        else v6_global_meta.get("noise_floor_de", 10.0)
+    )
+    if v6_understanding is not None:
+        is_dark_flat_bg = bool(v6_caps.get("is_dark_bg", False))
+    else:
+        _bg_lab_init = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        _margin_l_init = np.concatenate(
+            [
+                _bg_lab_init[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05), 0].ravel(),
+                _bg_lab_init[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98), 0].ravel(),
+            ]
+        )
+        is_dark_flat_bg = (float(np.median(_margin_l_init)) < 40.0) if _margin_l_init.size > 0 else False
 
     scene_graph: dict[str, Any] | None = None
     scene_graph_path: str | None = None
@@ -4692,85 +4754,7 @@ def separate_slide_layers(
     all_objects_mask = np.zeros((h, w), dtype=np.uint8)
     scene_3d_aux_masks: dict[str, np.ndarray] = {}
 
-    if routing_mode == "three_layer_v7":
-        try:
-            from src.v7_bg_restorer import restore_v7_simple_background
-            from src.v7_graph_engine import build_v7_three_layer_graph
-            from src.v7_object_extractor import extract_v7_objects
-
-            v7_graph_res = build_v7_three_layer_graph(
-                img_rgb,
-                texts,
-                solid_text_mask,
-                wm_mask,
-                isnet_prob,
-                fastsam_raw,
-                out_dir=out_dir,
-            )
-            v7_graph_path = v7_graph_res.get("graph_json_path")
-            if isinstance(v7_graph_res.get("synced_texts"), list) and len(v7_graph_res["synced_texts"]) > 0:
-                v7_synced_texts = v7_graph_res["synced_texts"]
-
-            v7_items, v7_all_obj_mask = extract_v7_objects(
-                img_rgb,
-                v7_graph_res,
-                solid_text_mask,
-                wm_mask,
-                isnet_prob,
-                fastsam_raw,
-                lama_fn=_run_lama_inpaint,
-                birefnet_fn=_run_birefnet_roi,
-                decontam_fn=_decontaminate_rgba_colors,
-            )
-
-            v7_clean_bg_rgb, v7_bg_remove_mask, v7_bg_meta = restore_v7_simple_background(
-                img_rgb,
-                orig_rgb_raw,
-                v7_all_obj_mask,
-                solid_text_mask,
-                wm_mask,
-                isnet_prob,
-                fastsam_raw,
-                v7_graph_res.get("bg_boundary_info"),
-                lama_fn=_run_lama_inpaint,
-                br_corner_fn=_restore_symmetric_br_corner,
-            )
-
-            scene_type = f"v7_{v7_graph_res.get('scene_profile', 'diorama_3d')}"
-            if v7_all_obj_mask is not None and v7_all_obj_mask.shape[:2] == (h, w):
-                all_objects_mask = np.maximum(all_objects_mask, v7_all_obj_mask)
-            for it in v7_items:
-                if "mask" in it and it["mask"] is not None:
-                    all_objects_mask = np.maximum(all_objects_mask, it["mask"])
-                final_items.append(it)
-            logger.info(
-                "Slide %d v7.0 3-Layer 엔진 완료: profile=%s, objects=%d, synced_texts=%d",
-                slide_index,
-                v7_graph_res.get("scene_profile"),
-                len(v7_items),
-                len(v7_synced_texts) if v7_synced_texts is not None else 0,
-            )
-        except Exception as exc:
-            if os.environ.get("V7_STRICT") == "1":
-                raise
-            logger.warning(
-                "Slide %d v7.0 3-Layer 엔진 실행 실패 -> v6/기존 경로 안전 폴백: %s",
-                slide_index,
-                exc,
-                exc_info=True,
-            )
-            v7_synced_texts = None
-            v7_graph_path = None
-            v7_clean_bg_rgb = None
-            v7_bg_remove_mask = None
-            v7_bg_meta = None
-            final_items = []
-            all_objects_mask = np.zeros((h, w), dtype=np.uint8)
-            routing_mode = pre_routing_mode
-
-    if routing_mode == "three_layer_v7":
-        pass
-    elif routing_mode == "universal_v6" and v6_understanding is not None:
+    if routing_mode == "universal_v6" and v6_understanding is not None:
         from src.universal_extractor import extract_universal_layers
 
         v6_items, v6_clean_bg_rgb, v6_qa_report = extract_universal_layers(
@@ -4790,12 +4774,17 @@ def separate_slide_layers(
         try:
             from src.scene_graph import build_scene_graph
 
+            sg_kwargs: dict[str, Any] = {
+                "fastsam_raw": fastsam_raw,
+                "isnet_prob": isnet_prob,
+            }
+            if "is_dark_flat_bg" in inspect.signature(build_scene_graph).parameters:
+                sg_kwargs["is_dark_flat_bg"] = is_dark_flat_bg
             scene_graph = build_scene_graph(
                 img_rgb,
                 texts,
                 solid_text_mask,
-                fastsam_raw=fastsam_raw,
-                isnet_prob=isnet_prob,
+                **sg_kwargs,
             )
             if isinstance(scene_graph, dict):
                 sg_file = out_dir / "scene_graph.json"
@@ -4815,7 +4804,7 @@ def separate_slide_layers(
             else ("book_light" if has_base_surface else "scene_3d")
         )
 
-    if routing_mode in ("three_layer_v7", "universal_v6"):
+    if routing_mode == "universal_v6":
         pass
     elif has_base_surface and base_info is not None:
         # [BOOK / SURFACE 모드] Scene Graph + Amodal Top-Down Peeling (L3 -> book_prop -> L2 -> L1 -> L0)
@@ -5003,7 +4992,7 @@ def separate_slide_layers(
             p["has_text_removed"] = False
             final_items.append(p)
     else:
-        # [v5.0 SCENE_3D 모드] Semantic Scene Graph 기반 UI 4종 + 연결자 + 3D 디오라마 분해
+        # [v7.0 SCENE_3D 모드] Semantic Scene Graph + 게슈탈트 그래프 + 구멍 0% 매팅 통합 분해
         v5_items, scene_3d_aux_masks = _extract_scene_3d_objects_v5(
             img_rgb,
             scene_graph,
@@ -5012,6 +5001,10 @@ def separate_slide_layers(
             wm_mask,
             isnet_prob,
             fastsam_raw,
+            is_dark_flat_bg=is_dark_flat_bg,
+            is_photo_3d=is_photo_3d,
+            de_bg_map=de_bg_map_v6,
+            noise_floor_de=noise_floor_de_v6,
         )
         for it in v5_items:
             all_objects_mask = np.maximum(all_objects_mask, it["mask"])
@@ -5050,6 +5043,7 @@ def separate_slide_layers(
     final_items.sort(key=lambda d: (tier_rank.get(d["layer_tier"], 9), -float((d["mask"] > 127).sum())))
 
     objects_meta: list[dict[str, Any]] = []
+    saved_objects_mask = np.zeros((h, w), dtype=np.uint8)
     l1_assigned_id: str | None = None
     seq_idx = 0
     solid_text_mask_3d = (
@@ -5062,19 +5056,43 @@ def separate_slide_layers(
         else solid_text_mask
     )
 
+    _UI_TIERS_EXACT_TXT = frozenset({"ui_glass_bar", "ui_speech_bubble", "ui_ribbon", "ui_tile_3d"})
+
+    def _slice_photo_lock_roi(pl_raw: Any, ry1_: int, ry2_: int, rx1_: int, rx2_: int) -> np.ndarray | None:
+        if pl_raw is None:
+            return None
+        arr = np.asarray(pl_raw)
+        sh, sw = ry2_ - ry1_, rx2_ - rx1_
+        if sh <= 0 or sw <= 0:
+            return None
+        if arr.shape[:2] == (h, w):
+            return arr[ry1_:ry2_, rx1_:rx2_]
+        if arr.shape[:2] == (sh, sw):
+            return arr
+        return cv2.resize(arr.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST)
+
+    def _resolve_quad_info_roi(qi_raw: Any, rx1_: int, ry1_: int) -> dict[str, Any] | None:
+        if isinstance(qi_raw, dict):
+            return {**qi_raw, "roi_origin": (rx1_, ry1_)}
+        return None
+
     for item in final_items:
-        tier = str(item.get("layer_tier") or "diorama_prop")
-        if tier not in tier_base_z:
-            tier = "diorama_prop"
+        tier = item["layer_tier"]
 
         if not has_base_surface:
-            # [v5.0 Step 4: Universal Text-Overlap Invariant]
-            # scene_3d 경로의 모든 UI 카드 및 diorama_prop(precomputed_rgba 포함)에
-            # solid_text_mask +3px 팽창 마진 + erase_text_on_layer 강제 적용!
-            from src.text_eraser import erase_text_on_layer
+            # [v7.0 Step 4: Universal Text-Overlap Invariant]
+            # UI 4종에는 원본 `solid_text_mask`(+0px), 비-UI에는 `solid_text_mask_3d` 적용 +
+            # `photo_lock` / `quad_info` 전달 + `safe_hybrid_fallback` 단일화 (생 LaMa 폴백 완전 제거!)
+            from src.text_eraser import (
+                LAMA_FORBIDDEN_MATERIALS,
+                _MATERIAL_ALIASES,
+                erase_text_on_layer,
+                safe_hybrid_fallback,
+            )
 
             has_txt_rm = bool(item.get("has_text_removed", False))
             mat_hint = str(item.get("material_type") or tier)
+            txt_src_mask = solid_text_mask if tier in _UI_TIERS_EXACT_TXT else solid_text_mask_3d
 
             if "precomputed_rgba" in item:
                 ox, oy = item["precomputed_origin"]
@@ -5084,13 +5102,15 @@ def separate_slide_layers(
                 rx2, ry2 = min(w, rx1 + rw_p), min(h, ry1 + rh_p)
                 sub_h, sub_w = ry2 - ry1, rx2 - rx1
                 if sub_h > 0 and sub_w > 0:
-                    roi_txt = solid_text_mask_3d[ry1:ry2, rx1:rx2]
+                    roi_txt = txt_src_mask[ry1:ry2, rx1:rx2]
                     roi_wm = wm_mask[ry1:ry2, rx1:rx2]
                     obj_u8 = (rgba_work[:sub_h, :sub_w, 3] >= 30).astype(np.uint8) * 255
                     txt_ov = int(((obj_u8 > 127) & (roi_txt > 127)).sum())
                     wm_ov = int(((obj_u8 > 127) & (roi_wm > 127)).sum())
                     if (not has_txt_rm) and (txt_ov >= 1 or wm_ov >= 1):
                         comb_txt = np.maximum(roi_txt, roi_wm)
+                        item_photo_lock_roi = _slice_photo_lock_roi(item.get("photo_lock"), ry1, ry2, rx1, rx2)
+                        item_quad_info = _resolve_quad_info_roi(item.get("quad_info"), rx1, ry1)
                         cleaned_rgb, _erase_meta = erase_text_on_layer(
                             rgba_work[:sub_h, :sub_w, :3],
                             comb_txt,
@@ -5098,6 +5118,14 @@ def separate_slide_layers(
                             material_type=mat_hint,
                             max_side=768,
                             max_passes=2,
+                            photo_lock=item_photo_lock_roi,
+                            quad_info=item_quad_info,
+                        )
+                        _mat_norm = _MATERIAL_ALIASES.get(mat_hint.strip().lower(), mat_hint.strip().lower())
+                        _is_forbid = (
+                            bool(_erase_meta.get("is_lama_forbidden", False))
+                            or (_mat_norm in LAMA_FORBIDDEN_MATERIALS)
+                            or (str(_erase_meta.get("material", "")) in LAMA_FORBIDDEN_MATERIALS)
                         )
                         if not bool(_erase_meta.get("zero_residual_ok", True)) or int(_erase_meta.get("residual_final", 0)) > 0:
                             comb_extra = cv2.dilate(
@@ -5107,14 +5135,28 @@ def separate_slide_layers(
                             )
                             in_extra = ((obj_u8 > 127) & (comb_extra > 127)).astype(np.uint8) * 255
                             if int((in_extra > 127).sum()) >= 10:
-                                cleaned_rgb = _run_lama_inpaint(cleaned_rgb, in_extra, max_side=768, feather_ksize=5)
-                        # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 완전 소거
+                                cleaned_rgb = safe_hybrid_fallback(
+                                    cleaned_rgb,
+                                    in_extra,
+                                    obj_u8,
+                                    photo_lock=item_photo_lock_roi,
+                                    max_side=768,
+                                    feather_ksize=5,
+                                )
+                        # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거
                         obj_inner = cv2.erode(obj_u8, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
                         edge_txt_p = ((obj_u8 > 127) & (~obj_inner) & (comb_txt > 127)).astype(np.uint8) * 255
-                        if int((edge_txt_p > 127).sum()) >= 12:
+                        if int((edge_txt_p > 127).sum()) >= 12 and (not _is_forbid or tier in _UI_TIERS_EXACT_TXT):
                             edge_txt_dil_p = cv2.dilate(edge_txt_p, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
                             edge_in_p = ((obj_u8 > 127) & (edge_txt_dil_p > 127)).astype(np.uint8) * 255
-                            cleaned_rgb = _run_lama_inpaint(cleaned_rgb, edge_in_p, max_side=768, feather_ksize=5)
+                            cleaned_rgb = safe_hybrid_fallback(
+                                cleaned_rgb,
+                                edge_in_p,
+                                obj_u8,
+                                photo_lock=item_photo_lock_roi,
+                                max_side=768,
+                                feather_ksize=5,
+                            )
                         rgba_work[:sub_h, :sub_w, :3] = cleaned_rgb
                         has_txt_rm = True
                 cropped_rgba, bbox = _tight_crop_rgba(rgba_work, ox, oy, alpha_thr=12)
@@ -5129,13 +5171,15 @@ def separate_slide_layers(
 
                 roi_rgb = item["source_rgb"][ry1:ry2, rx1:rx2].copy()
                 roi_mask = mask_u8[ry1:ry2, rx1:rx2].copy()
-                roi_txt = solid_text_mask_3d[ry1:ry2, rx1:rx2]
+                roi_txt = txt_src_mask[ry1:ry2, rx1:rx2]
                 roi_wm = wm_mask[ry1:ry2, rx1:rx2]
                 txt_ov = int(((roi_mask > 127) & (roi_txt > 127)).sum())
                 wm_ov = int(((roi_mask > 127) & (roi_wm > 127)).sum())
 
                 if txt_ov >= 1 or wm_ov >= 1:
                     comb_txt = np.maximum(roi_txt, roi_wm)
+                    item_photo_lock_roi = _slice_photo_lock_roi(item.get("photo_lock"), ry1, ry2, rx1, rx2)
+                    item_quad_info = _resolve_quad_info_roi(item.get("quad_info"), rx1, ry1)
                     roi_rgb, _erase_meta = erase_text_on_layer(
                         roi_rgb,
                         comb_txt,
@@ -5143,6 +5187,14 @@ def separate_slide_layers(
                         material_type=mat_hint,
                         max_side=768,
                         max_passes=2,
+                        photo_lock=item_photo_lock_roi,
+                        quad_info=item_quad_info,
+                    )
+                    _mat_norm = _MATERIAL_ALIASES.get(mat_hint.strip().lower(), mat_hint.strip().lower())
+                    _is_forbid = (
+                        bool(_erase_meta.get("is_lama_forbidden", False))
+                        or (_mat_norm in LAMA_FORBIDDEN_MATERIALS)
+                        or (str(_erase_meta.get("material", "")) in LAMA_FORBIDDEN_MATERIALS)
                     )
                     if not bool(_erase_meta.get("zero_residual_ok", True)) or int(_erase_meta.get("residual_final", 0)) > 0:
                         comb_extra = cv2.dilate(
@@ -5152,14 +5204,28 @@ def separate_slide_layers(
                         )
                         in_extra = ((roi_mask > 127) & (comb_extra > 127)).astype(np.uint8) * 255
                         if int((in_extra > 127).sum()) >= 10:
-                            roi_rgb = _run_lama_inpaint(roi_rgb, in_extra, max_side=768, feather_ksize=5)
-                    # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상(예: slide_004 말풍선 모서리 겹침)까지 완전 소거!
+                            roi_rgb = safe_hybrid_fallback(
+                                roi_rgb,
+                                in_extra,
+                                roi_mask,
+                                photo_lock=item_photo_lock_roi,
+                                max_side=768,
+                                feather_ksize=5,
+                            )
+                    # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거 (파란/초록 오염 0%!)
                     roi_inner = cv2.erode(roi_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
                     edge_txt = ((roi_mask > 127) & (~roi_inner) & (comb_txt > 127)).astype(np.uint8) * 255
-                    if int((edge_txt > 127).sum()) >= 12:
+                    if int((edge_txt > 127).sum()) >= 12 and (not _is_forbid or tier in _UI_TIERS_EXACT_TXT):
                         edge_txt_dil = cv2.dilate(edge_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
                         edge_in = ((roi_mask > 127) & (edge_txt_dil > 127)).astype(np.uint8) * 255
-                        roi_rgb = _run_lama_inpaint(roi_rgb, edge_in, max_side=768, feather_ksize=5)
+                        roi_rgb = safe_hybrid_fallback(
+                            roi_rgb,
+                            edge_in,
+                            roi_mask,
+                            photo_lock=item_photo_lock_roi,
+                            max_side=768,
+                            feather_ksize=5,
+                        )
                     has_txt_rm = True
 
                 # UI 도형이 정밀 해석적 SDF/AA `alpha_f`를 제공한 경우 그대로 보존
@@ -5247,6 +5313,7 @@ def separate_slide_layers(
 
         obj_path = objects_dir / f"{obj_id}.png"
         save_pil_rgba(obj_path, Image.fromarray(cropped_rgba, mode="RGBA"))
+        saved_objects_mask = np.maximum(saved_objects_mask, item["mask"])
 
         _lvl = int(item.get("layer_level", 2))
         parent_id = l1_assigned_id if (_lvl == 2 and l1_assigned_id is not None) else item.get("parent_id")
@@ -5265,34 +5332,26 @@ def separate_slide_layers(
             src_bg = "dark_wood" if not has_base_surface else "mixed_boundary"
 
         has_int_white = bool(item.get("has_intentional_white", False))
-        obj_entry: dict[str, Any] = {
-            "id": obj_id,
-            "label": str(item.get("label") or tier),
-            "layer_level": _lvl,
-            "layer_tier": tier,
-            "parent_id": parent_id,
-            "image_path": str(obj_path),
-            "bbox": bbox,
-            "z_index": int(z_idx),
-            "has_text_removed": has_txt_rm,
-            "source_bg": src_bg,
-            "has_intentional_white": has_int_white,
-        }
-        if "rotation_deg" in item and item["rotation_deg"] is not None:
-            obj_entry["rotation_deg"] = float(item["rotation_deg"])
-        objects_meta.append(obj_entry)
+        objects_meta.append(
+            {
+                "id": obj_id,
+                "label": str(item.get("label") or tier),
+                "layer_level": _lvl,
+                "layer_tier": tier,
+                "parent_id": parent_id,
+                "image_path": str(obj_path),
+                "bbox": bbox,
+                "rotation_deg": round(float(item.get("rotation_deg", 0.0)), 2),
+                "z_index": int(z_idx),
+                "has_text_removed": has_txt_rm,
+                "source_bg": src_bg,
+                "has_intentional_white": has_int_white,
+            }
+        )
 
     # Step 7 (L0): 순수 배경 복원 (접촉 그림자까지 +22px 충분히 확장해 직사각형 seam 0%)
     bg_mask_path = out_dir / "bg_removal_mask.png"
-    if routing_mode == "three_layer_v7" and v7_clean_bg_rgb is not None:
-        imwrite_unicode(
-            bg_mask_path,
-            v7_bg_remove_mask if v7_bg_remove_mask is not None else np.maximum(all_objects_mask, solid_text_mask),
-        )
-        clean_bg_rgb = v7_clean_bg_rgb
-        bg_meta = dict(v7_bg_meta) if isinstance(v7_bg_meta, dict) else {"bg_type": "v7_simple_bg"}
-        bg_meta.setdefault("routing_mode", routing_mode)
-    elif routing_mode == "universal_v6" and v6_clean_bg_rgb is not None:
+    if routing_mode == "universal_v6" and v6_clean_bg_rgb is not None:
         imwrite_unicode(bg_mask_path, np.maximum(all_objects_mask, solid_text_mask))
         clean_bg_rgb = v6_clean_bg_rgb
         bg_meta = {
@@ -5301,11 +5360,12 @@ def separate_slide_layers(
             "qa_report": v6_qa_report or {},
         }
     elif not has_base_surface:
-        # [v5.0 scene_3d 순수 빈 책상 배경 복원]
-        # 추출 성공/탈락 여부와 무관하게 scene_graph의 모든 중앙 콘텐츠 + all_objects_mask 강제 합집합
-        # [v5.2.4] 어두운 평면 인포그래픽 배경(L < 48, 예: 다크 가죽/네이비 슬라이드) 감지:
-        # 3D 원목 책상(L >= 80)과 달리 25px 드리움 그림자가 없고 1~2px 얇은 황금 구분선이 텍스트 바로 옆에 있으므로,
-        # 실제 추출된 개체(`all_objects_mask`)만 타이트하게 제거(15x15)해 배경 구분선을 100% 보존한다!
+        # [v7.0 scene_3d 순수 심플 배경 복원 — 시각 질량 보존 법칙 (Conservation of Visual Matter)]
+        # 원칙: L0 배경에서 지우는 마스크는 오직 실제 L1 추출·저장 개체(`saved_objects_mask`) +
+        #       L2 텍스트(`solid_text_mask`) + 워터마크(`wm_mask`)와 그 접촉 그림자로만 엄격 제한!
+        all_objects_mask = saved_objects_mask
+
+        # v6 capabilities(`is_dark_bg`) 우선 사용으로 S14 원목 책상(`<48.0`) 오분류 지뢰 완전 제거!
         _bg_lab_chk = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         _margin_l = np.concatenate(
             [
@@ -5313,45 +5373,71 @@ def separate_slide_layers(
                 _bg_lab_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98), 0].ravel(),
             ]
         )
-        is_dark_flat_bg = (float(np.median(_margin_l)) < 48.0) if _margin_l.size > 0 else False
+        is_dark_flat_bg = (
+            bool(v6_caps.get("is_dark_bg", False))
+            if v6_understanding is not None
+            else ((float(np.median(_margin_l)) < 40.0) if _margin_l.size > 0 else False)
+        )
+
+        wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)), iterations=1)
+
+        # 실제 L1으로 추출된 외곽 개체(`periph_extracted`)만 분리 (미추출 픽셀 원천 차단!)
+        periph_raw = scene_3d_aux_masks.get("peripheral_prop_mask")
+        if periph_raw is not None and periph_raw.shape[:2] == (h, w):
+            periph_extracted = (periph_raw > 127) & (all_objects_mask > 127)
+        else:
+            periph_extracted = np.zeros((h, w), dtype=bool)
+
+        # `peripheral_remove_mask`: 오직 실제 추출된 외곽 개체 25x25 팽창 + 워터마크(19x19)로만 구성!
+        peripheral_remove_mask: np.ndarray | None = None
+        if (not is_dark_flat_bg) and int(periph_extracted.sum()) > 0:
+            p_dil = cv2.dilate(
+                periph_extracted.astype(np.uint8) * 255,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+                iterations=1,
+            )
+            peripheral_remove_mask = np.maximum(p_dil, wm_dil)
 
         if is_dark_flat_bg:
-            base_remove_3d = all_objects_mask
-            obj_dil = cv2.dilate(base_remove_3d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
+            obj_dil = cv2.dilate(all_objects_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
             txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), iterations=1)
         else:
-            v5_all_content = scene_3d_aux_masks.get("all_content_mask")
-            base_remove_3d = (
-                np.maximum(all_objects_mask, v5_all_content)
-                if v5_all_content is not None and v5_all_content.shape[:2] == (h, w)
-                else all_objects_mask
+            if peripheral_remove_mask is not None:
+                central_obj_mask = ((all_objects_mask > 127) & (~periph_extracted)).astype(np.uint8) * 255
+            else:
+                central_obj_mask = all_objects_mask
+            # 중앙 추출 개체만 깔끔한 29x29 (+ 하방 25x9 접촉 그림자) 팽창으로 LaMa 점유율 20~42% 최적 구간 유지!
+            obj_dil = cv2.dilate(
+                central_obj_mask,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)),
+                iterations=1,
             )
-            obj_dil = cv2.dilate(base_remove_3d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45)), iterations=1)
-            # 방향성 그림자 팽창 (하단 +20px)
-            k_sh_3d = np.zeros((41, 11), dtype=np.uint8)
-            k_sh_3d[20:, :] = 1
+            k_sh_3d = np.zeros((25, 9), dtype=np.uint8)
+            k_sh_3d[:13, :] = 1  # OpenCV dilate 기준 하방(+12px) 접촉 그림자 확장
             obj_dil = cv2.dilate(obj_dil, k_sh_3d, iterations=1)
             txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
 
-        wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)), iterations=1)
         bg_remove_mask = np.maximum(np.maximum(obj_dil, txt_dil), wm_dil)
 
-        # 외곽 장식 소품(`margin_ambient_prop`) 코어(erode 4px) 보호 (& ~M_ambient_protect)
-        # 단, 추출된 중앙 콘텐츠(유리바/말풍선/리본/타일/3D소품/받침판) 및 그 그림자(+12px)와
-        # 텍스트/워터마크 영역은 절대 보호하지 않고 배경에서 100% 제거한다!
-        amb_raw = scene_3d_aux_masks.get("ambient_protect_mask")
-        if amb_raw is not None and int((amb_raw > 127).sum()) > 0:
-            amb_core = cv2.erode(amb_raw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), iterations=1) > 127
-            no_protect = cv2.dilate(
-                base_remove_3d,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
-                iterations=1,
-            ) > 127
-            protect_safe = amb_core & (~no_protect) & (txt_dil <= 127) & (wm_dil <= 127)
-            bg_remove_mask[protect_safe] = 0
+        # [안전 가드] 어떤 경우에도 (all_objects_mask | solid_text_mask | wm_mask)의 반경 35px(71x71) 팽창
+        # 바깥 픽셀은 절대 제거 마스크에 포함되지 않도록 강제 클립! (공중 증발 물리적 0% 보장)
+        extracted_matter = np.maximum(np.maximum(all_objects_mask, solid_text_mask), wm_mask)
+        conservation_guard = cv2.dilate(
+            (extracted_matter > 127).astype(np.uint8) * 255,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (71, 71)),
+            iterations=1,
+        )
+        bg_remove_mask = cv2.bitwise_and(bg_remove_mask, conservation_guard)
+        if peripheral_remove_mask is not None:
+            peripheral_remove_mask = cv2.bitwise_and(peripheral_remove_mask, conservation_guard)
 
         bg_mask_path = out_dir / "bg_removal_mask.png"
-        imwrite_unicode(bg_mask_path, bg_remove_mask)
+        bg_mask_save = (
+            np.maximum(bg_remove_mask, peripheral_remove_mask)
+            if peripheral_remove_mask is not None
+            else bg_remove_mask
+        )
+        imwrite_unicode(bg_mask_path, bg_mask_save)
 
         clean_bg_rgb, bg_meta = _synthesize_clean_background(
             img_rgb,
@@ -5360,6 +5446,7 @@ def separate_slide_layers(
             glass_bar_mask=scene_3d_aux_masks.get("ui_glass_bar_mask"),
             solid_text_mask=solid_text_mask_3d,
             wm_mask=wm_mask,
+            peripheral_remove_mask=peripheral_remove_mask,
         )
 
         # [v5.2.7] 어두운 평면 배경(bg_L < 48)에서 밝은 인접 박스(크림색 다이어그램 등)의 흰색이
@@ -5429,9 +5516,8 @@ def separate_slide_layers(
 
     elapsed = time.perf_counter() - t0
     logger.info(
-        "슬라이드 %d Magic Layer (%s) 분리 완료: scene=%s, 개체 %d개 (bg=%s), 워터마크제거=%s, 소요=%.2fs",
+        "슬라이드 %d Magic Layer v5.0 분리 완료: scene=%s, 개체 %d개 (bg=%s), 워터마크제거=%s, 소요=%.2fs",
         slide_index,
-        routing_mode,
         scene_type,
         len(objects_meta),
         bg_meta.get("bg_type"),
@@ -5439,7 +5525,7 @@ def separate_slide_layers(
         elapsed,
     )
 
-    result_dict: dict[str, Any] = {
+    return {
         "background_path": str(bg_path),
         "bg_removal_mask_path": str(bg_mask_path),
         "bg_meta_path": str(bg_meta_path),
@@ -5449,9 +5535,5 @@ def separate_slide_layers(
         "routing_mode": routing_mode,
         "scene_graph_path": scene_graph_path,
         "slide_understanding_path": v6_understanding_path,
-        "v7_graph_path": v7_graph_path,
         "objects": objects_meta,
     }
-    if v7_synced_texts is not None:
-        result_dict["texts"] = v7_synced_texts
-    return result_dict

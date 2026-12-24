@@ -97,6 +97,9 @@ ROTATION_SNAP_THRESHOLD_DEG = 2.2
 ROTATION_MAX_DEG = 45.0
 LAB_DELTA_E_THRESHOLD = 25.0
 _LATIN_EXT_ACCENT_RE = re.compile(r"[\u00C0-\u024F]")
+_COLON_HEADING_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:Core|Node\s*[A-Z]|Tier\s*\d+|Step\s*\d+)\b|\d+\.).*:"
+)
 
 
 def _to_rgb_float01(color: str | tuple[int, int, int] | list[float] | np.ndarray) -> np.ndarray:
@@ -209,6 +212,10 @@ def _postprocess_korean_spacing(text: str) -> str:
                     rebuilt.append(qch + (" " + seg_l if need_sp else seg_l))
             s = "".join(rebuilt)
 
+    # 8. 한영 경계 공백 복원 (예: '간Zero-sum경쟁' -> '간 Zero-sum 경쟁')
+    s = re.sub(r"(?<=[가-힣])(?=[A-Z][a-z]{2,})", " ", s)
+    s = re.sub(r"(?<=[a-z]{2})(?=[가-힣])", " ", s)
+
     s = re.sub(r"[ \t]{2,}", " ", s)
     return s.strip()
 
@@ -217,7 +224,7 @@ def _make_deskewed_crop(img_bgr: np.ndarray, pts: np.ndarray, poly_w: float, pol
     """4점 폴리곤을 여백 포함 수평 직사각형 BGR 이미지로 퍼스펙티브 워핑."""
     norm_pts = _normalize_poly_cw(pts)
     pad_x = max(5, int(round(poly_h * 0.25)))
-    pad_y = max(4, int(round(poly_h * 0.22)))
+    pad_y = max(1, int(round(poly_h * 0.05))) if poly_h <= 28.0 else max(4, int(round(poly_h * 0.22)))
     uw = max(12, int(round(poly_w)) + pad_x * 2)
     uh = max(10, int(round(poly_h)) + pad_y * 2)
     dst_pts = np.array(
@@ -802,27 +809,35 @@ def _normalize_poly_cw(pts: np.ndarray) -> np.ndarray:
     return np.roll(cw, -best_i, axis=0).astype(np.float32)
 
 
-def _compute_poly_geometry(pts: np.ndarray) -> tuple[float, float, float, float, float]:
-    """4점 폴리곤을 시계방향(TL→TR→BR→BL) 정규화 후 (cx, cy, poly_w, poly_h, angle_deg) 산출.
+def _compute_poly_geometry(pts: np.ndarray) -> tuple[float, float, float, float, float, float]:
+    """4점 폴리곤을 시계방향(TL→TR→BR→BL) 정규화 후 (cx, cy, poly_w, poly_h, angle_deg, edge_skew) 산출.
 
     angle_deg 규약: 화면 y-down 좌표계 기준 시계방향(+), 반시계방향(-).
+    edge_skew: 상변·하변 각도 차이 |top_ang - bot_ang| (원근 사다리꼴 왜곡 탐지용).
     """
     norm_pts = _normalize_poly_cw(pts)
     top_vec = norm_pts[1] - norm_pts[0]
     bot_vec = norm_pts[2] - norm_pts[3]
     avg_vec = (top_vec + bot_vec) * 0.5
+    top_ang = math.degrees(math.atan2(float(top_vec[1]), float(top_vec[0])))
+    bot_ang = math.degrees(math.atan2(float(bot_vec[1]), float(bot_vec[0])))
+    edge_skew = abs(((top_ang - bot_ang + 180.0) % 360.0) - 180.0)
     angle_deg = math.degrees(math.atan2(float(avg_vec[1]), float(avg_vec[0])))
     poly_w = max(4.0, float((np.linalg.norm(top_vec) + np.linalg.norm(bot_vec)) * 0.5))
     poly_h = max(4.0, float((np.linalg.norm(norm_pts[3] - norm_pts[0]) + np.linalg.norm(norm_pts[2] - norm_pts[1])) * 0.5))
     cx = float(np.mean(norm_pts[:, 0]))
     cy = float(np.mean(norm_pts[:, 1]))
-    return cx, cy, poly_w, poly_h, angle_deg
+    return cx, cy, poly_w, poly_h, angle_deg, edge_skew
 
 
-def _warp_poly_for_rec_48px(img_bgr: np.ndarray, pts: np.ndarray) -> np.ndarray | None:
-    """폴리곤을 로컬 축(u, v)으로 패딩 확장해 48px 타겟 Bicubic 역회전 워핑 + 경량 Unsharp Mask 적용."""
+def _warp_poly_for_rec_48px(
+    img_bgr: np.ndarray,
+    pts: np.ndarray,
+    apply_clahe: bool = False,
+) -> np.ndarray | None:
+    """폴리곤을 로컬 축(u, v)으로 패딩/트리밍해 48px 타겟 Bicubic 역회전 워핑 + 선택적 CLAHE + 경량 Unsharp Mask 적용."""
     norm_pts = _normalize_poly_cw(pts)
-    _, _, poly_w, poly_h, _ = _compute_poly_geometry(norm_pts)
+    _, _, poly_w, poly_h, _, _ = _compute_poly_geometry(norm_pts)
     if poly_w < 4.0 or poly_h < 4.0:
         return None
 
@@ -836,7 +851,7 @@ def _warp_poly_for_rec_48px(img_bgr: np.ndarray, pts: np.ndarray) -> np.ndarray 
     v_hat = v_vec / v_norm
 
     pad_u = max(4.0, poly_h * 0.22)
-    pad_v = max(3.0, poly_h * 0.18)
+    pad_v = (-poly_h * 0.06) if poly_h <= 28.0 else 0.0
     src_pts = np.array(
         [
             norm_pts[0] - pad_u * u_hat - pad_v * v_hat,
@@ -848,7 +863,7 @@ def _warp_poly_for_rec_48px(img_bgr: np.ndarray, pts: np.ndarray) -> np.ndarray 
     )
 
     ext_w = poly_w + 2.0 * pad_u
-    ext_h = poly_h + 2.0 * pad_v
+    ext_h = max(4.0, poly_h + 2.0 * pad_v)
     target_h = 48
     scale = float(target_h) / max(1.0, ext_h)
     target_w = max(16, int(round(ext_w * scale)))
@@ -865,9 +880,15 @@ def _warp_poly_for_rec_48px(img_bgr: np.ndarray, pts: np.ndarray) -> np.ndarray 
     warped = cv2.warpPerspective(
         img_bgr, M, (target_w, target_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
     )
-    # 경량 Unsharp Mask (기울기 보간 블러 복원)
-    blur = cv2.GaussianBlur(warped, (0, 0), sigmaX=1.0)
-    sharpened = cv2.addWeighted(warped, 1.35, blur, -0.35, 0)
+    if apply_clahe:
+        lab = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 4))
+        l_eq = clahe.apply(l_ch)
+        warped = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    # 완화 Unsharp Mask (기울기 보간 블러 복원, 과샤프닝 자모 깨짐 방지)
+    blur = cv2.GaussianBlur(warped, (0, 0), sigmaX=0.9)
+    sharpened = cv2.addWeighted(warped, 1.25, blur, -0.25, 0)
     return sharpened
 
 
@@ -876,7 +897,7 @@ def _re_recognize_tilted_segments(
     segments: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """v7.0: 기울어진(|angle|>=2.2°)/저신뢰(<0.92 한글·소형)/라틴악센트 오타 세그먼트를
-    48px Bicubic 역회전 워핑 + 경량 Unsharp Mask 후 RapidOCR 인식기로 직접 재인식.
+    기본 + CLAHE 2후보 48px Bicubic 역회전 워핑 배치 인식 → 공백 우선 선택 및 공백 붕괴 방지 게이트 적용.
     """
     if not segments:
         return segments
@@ -886,34 +907,83 @@ def _re_recognize_tilted_segments(
     if rec_fn is None:
         return segments
 
-    for seg in segments:
+    cand_jobs: list[tuple[int, bool, bool]] = []  # (seg_idx, is_tilted, has_latin_accent)
+    batch_imgs: list[np.ndarray] = []
+
+    for si, seg in enumerate(segments):
         old_text = str(seg.get("text") or "").strip()
         old_score = float(seg.get("score") or 0.0)
         angle_deg = float(seg.get("angle_deg") or 0.0)
+        edge_skew = float(seg.get("edge_skew") or 0.0)
         poly_h = float(seg.get("poly_h") or 0.0)
 
         has_latin_accent = bool(_LATIN_EXT_ACCENT_RE.search(old_text))
-        is_tilted = abs(angle_deg) >= ROTATION_SNAP_THRESHOLD_DEG
+        is_trapezoid_flat = (edge_skew >= 3.0) and (abs(angle_deg) < 4.5)
+        is_tilted = (abs(angle_deg) >= ROTATION_SNAP_THRESHOLD_DEG) and not is_trapezoid_flat
         is_low_conf_kr_or_small = (old_score < 0.92) and (_has_korean(old_text) or poly_h < 32.0)
 
         if not (is_tilted or is_low_conf_kr_or_small or has_latin_accent):
             continue
 
-        warped = _warp_poly_for_rec_48px(img_bgr, seg["poly"])
-        if warped is None:
+        w_base = _warp_poly_for_rec_48px(img_bgr, seg["poly"], apply_clahe=False)
+        w_clahe = _warp_poly_for_rec_48px(img_bgr, seg["poly"], apply_clahe=True)
+        if w_base is None or w_clahe is None:
             continue
+        cand_jobs.append((si, is_tilted, has_latin_accent))
+        batch_imgs.append(w_base)
+        batch_imgs.append(w_clahe)
 
-        try:
-            rec_out = rec_fn([warped])
-            rec_list = rec_out[0] if isinstance(rec_out, tuple) else rec_out
-            if not rec_list:
-                continue
-            new_text_raw, new_score_raw = rec_list[0][0], rec_list[0][1]
-            new_text = _postprocess_korean_spacing(str(new_text_raw or "").strip())
-            new_score = float(new_score_raw or 0.0)
-        except Exception as e:
-            logger.debug("v7 역회전 재인식 예외: %s", e)
+    if not batch_imgs:
+        return segments
+
+    try:
+        rec_out = rec_fn(batch_imgs)
+        rec_list = rec_out[0] if isinstance(rec_out, tuple) else rec_out
+    except Exception as e:
+        logger.debug("v7 역회전 배치 재인식 예외: %s", e)
+        return segments
+
+    if not rec_list or len(rec_list) < len(batch_imgs):
+        return segments
+
+    for job_i, (si, is_tilted, has_latin_accent) in enumerate(cand_jobs):
+        seg = segments[si]
+        old_text = str(seg.get("text") or "").strip()
+        old_score = float(seg.get("score") or 0.0)
+
+        raw_b, sc_b_raw = rec_list[job_i * 2][0], rec_list[job_i * 2][1]
+        raw_c, sc_c_raw = rec_list[job_i * 2 + 1][0], rec_list[job_i * 2 + 1][1]
+        txt_b = _postprocess_korean_spacing(str(raw_b or "").strip())
+        txt_c = _postprocess_korean_spacing(str(raw_c or "").strip())
+        sc_b = float(sc_b_raw or 0.0)
+        sc_c = float(sc_c_raw or 0.0)
+
+        # 2후보(기본 vs CLAHE) 중 최적 후보 선택
+        comp_b = re.sub(r"\s+", "", txt_b)
+        comp_c = re.sub(r"\s+", "", txt_c)
+        if not comp_b and not comp_c:
             continue
+        if not comp_b:
+            new_text, new_score = txt_c, sc_c
+        elif not comp_c:
+            new_text, new_score = txt_b, sc_b
+        elif comp_b == comp_c:
+            # 무공백 문자열 동일 시 공백 많은 후보 우선
+            if (txt_c.count(" "), sc_c) > (txt_b.count(" "), sc_b):
+                new_text, new_score = txt_c, sc_c
+            else:
+                new_text, new_score = txt_b, sc_b
+        else:
+            acc_b = bool(_LATIN_EXT_ACCENT_RE.search(txt_b))
+            acc_c = bool(_LATIN_EXT_ACCENT_RE.search(txt_c))
+            if acc_b and not acc_c and sc_c >= 0.55:
+                new_text, new_score = txt_c, sc_c
+            elif acc_c and not acc_b and sc_b >= 0.55:
+                new_text, new_score = txt_b, sc_b
+            elif sc_c > sc_b:
+                new_text, new_score = txt_c, sc_c
+            else:
+                new_text, new_score = txt_b, sc_b
 
         if not new_text:
             continue
@@ -927,6 +997,24 @@ def _re_recognize_tilted_segments(
         len_ratio = len(new_compact) / max(1, len(old_compact))
         if not (0.55 <= len_ratio <= 1.75):
             continue
+
+        old_spaces = old_text.count(" ")
+        new_spaces = new_text.count(" ")
+
+        # 공백 붕괴 방지 게이트
+        if new_compact == old_compact:
+            if new_spaces < old_spaces:
+                continue
+            if new_spaces > old_spaces and not new_has_accent and new_score >= old_score - 0.05:
+                seg["text"] = new_text
+                seg["score"] = max(old_score, new_score)
+            continue
+
+        if not has_latin_accent:
+            if old_spaces >= 2 and new_spaces == 0 and new_score < old_score + 0.12:
+                continue
+            if old_spaces >= 3 and new_spaces <= old_spaces - 2 and new_score < old_score + 0.08:
+                continue
 
         old_kr_cnt = sum(1 for c in old_compact if "\uac00" <= c <= "\ud7a3")
         new_kr_cnt = sum(1 for c in new_compact if "\uac00" <= c <= "\ud7a3")
@@ -956,12 +1044,12 @@ def _extract_line_features(
     img_h, img_w = img_bgr.shape[:2]
     pts = _normalize_poly_cw(item["poly"])
     x, y, w, h = item["bbox"]
-    cx, cy, poly_w, poly_h, angle_deg = _compute_poly_geometry(pts)
+    cx, cy, poly_w, poly_h, angle_deg, edge_skew = _compute_poly_geometry(pts)
 
     pad_x = max(4, int(round(poly_h * 0.25)))
     pad_y = max(4, int(round(poly_h * 0.25)))
 
-    if abs(angle_deg) >= ROTATION_SNAP_THRESHOLD_DEG:
+    if abs(angle_deg) >= ROTATION_SNAP_THRESHOLD_DEG and not (edge_skew >= 3.0 and abs(angle_deg) < 4.5):
         uw = int(round(poly_w)) + pad_x * 2
         uh = int(round(poly_h)) + pad_y * 2
         dst_pts = np.array(
@@ -1063,6 +1151,7 @@ def _extract_line_features(
         "contrast_l": float(attrs.get("contrast_l", 180.0)),
         "sub_mask": attrs.get("sub_mask"),
         "angle_deg": round(angle_deg, 2),
+        "edge_skew": round(edge_skew, 2),
         "score": score_val,
         "has_leading_bullet": False,
         "mask_roi": (mx0, my0, mx1, my1),
@@ -1139,7 +1228,11 @@ def _merge_same_line_segments(segments: list[dict[str, Any]]) -> list[dict[str, 
             y0 = int(min(g["bbox"][1] for g in group))
             x1 = int(max(g["bbox"][0] + g["bbox"][2] for g in group))
             y1 = int(max(g["bbox"][1] + g["bbox"][3] for g in group))
-            cx, cy, pw, ph, ang = _compute_poly_geometry(merged_poly)
+            cx, cy, pw, ph, ang, skew = _compute_poly_geometry(merged_poly)
+            merged_skew = float(
+                sum(float(g.get("edge_skew", 0.0)) * float(g["poly_w"]) for g in group)
+                / max(1.0, sum(float(g["poly_w"]) for g in group))
+            )
             longest = max(group, key=lambda g: len(g["text"]))
 
             lines.append(
@@ -1163,8 +1256,10 @@ def _merge_same_line_segments(segments: list[dict[str, Any]]) -> list[dict[str, 
                     "color_hex": longest["color_hex"],
                     "bold": any(g["bold"] for g in group),
                     "stroke_ratio": float(np.median([g["stroke_ratio"] for g in group])),
+                    "contrast_l": float(np.median([float(g.get("contrast_l", 180.0)) for g in group])),
                     "sub_mask": longest.get("sub_mask"),
                     "angle_deg": round(ang, 2),
+                    "edge_skew": round(max(skew, merged_skew), 2),
                     "score": float(np.mean([g["score"] for g in group])),
                 }
             )
@@ -1207,9 +1302,22 @@ def _weighted_median_angle(angles: list[float], weights: list[float]) -> float:
     return pairs[-1][0]
 
 
-def _snap_rotation_angle(raw_ang: float) -> float:
-    """v7.0 각도 스냅: |θ| < 2.2°는 0.0° 스냅, 2.2° <= |θ| <= 45.0°만 회전 유지."""
+def _snap_rotation_angle(
+    raw_ang: float,
+    edge_skew: float = 0.0,
+    poly_w: float | None = None,
+    is_single_line: bool = True,
+) -> float:
+    """v7.0 각도 스냅:
+    - |θ| < 2.2° 또는 |θ| > 45.0° → 0.0° 스냅
+    - 원근 사다리꼴 왜곡(edge_skew >= 3.0 and |θ| < 4.5°) → 0.0° 스냅
+    - 짧은 단일 박스(poly_w < 110.0 and |θ| < 3.0°) → 0.0° 스냅
+    """
     if abs(raw_ang) < ROTATION_SNAP_THRESHOLD_DEG or abs(raw_ang) > ROTATION_MAX_DEG:
+        return 0.0
+    if edge_skew >= 3.0 and abs(raw_ang) < 4.5:
+        return 0.0
+    if is_single_line and poly_w is not None and poly_w < 110.0 and abs(raw_ang) < 3.0:
         return 0.0
     return round(float(raw_ang), 1)
 
@@ -1300,6 +1408,7 @@ def _group_lines_to_clusters(
         for ln in b_lines:
             best_cluster_idx = -1
             best_gap = 1e9
+            best_is_hetero_cell_stack = False
             ln_is_kpi = _is_numeric_kpi_text(ln["text"])
 
             for idx, cl in enumerate(b_clusters):
@@ -1311,16 +1420,16 @@ def _group_lines_to_clusters(
                 if ln_is_kpi != _is_numeric_kpi_text(last["text"]):
                     continue
 
-                # [하드 분리 2] 크기 비율 >= 1.60x
-                pt_ln = max(1.0, float(ln["font_size_pt"]))
-                pt_last = max(1.0, float(last["font_size_pt"]))
-                if max(pt_ln, pt_last) / min(pt_ln, pt_last) >= 1.60:
-                    continue
-
                 # [하드 분리 3] CIE Lab ΔE76 > 25.0
                 delta_e = _color_delta_e_lab(ln["color_hex"], last["color_hex"])
                 if delta_e > LAB_DELTA_E_THRESHOLD:
                     continue
+
+                pt_ln = max(1.0, float(ln["font_size_pt"]))
+                pt_last = max(1.0, float(last["font_size_pt"]))
+                max_pt = max(pt_ln, pt_last)
+                min_pt = min(pt_ln, pt_last)
+                size_ratio = pt_ln / pt_last
 
                 avg_ang = (ln["angle_deg"] + last["angle_deg"]) * 0.5
                 theta = math.radians(avg_ang)
@@ -1331,20 +1440,41 @@ def _group_lines_to_clusters(
                 local_dy = -dx * sin_t + dy * cos_t
 
                 h_ref = max(float(ln["poly_h"]), float(last["poly_h"]), 8.0)
-                # [병합 1] 순수 줄 간격 [-0.15*h, 0.72*h] (동일 줄 배제 위해 local_dy > 0.35*h)
+                ink_h_ref = max(float(ln["ink_h"]), float(last["ink_h"]), 6.0)
                 gap_y = local_dy - (ln["poly_h"] + last["poly_h"]) * 0.5
-                if local_dy <= h_ref * 0.35 or gap_y < -h_ref * 0.15 or gap_y > h_ref * 0.72:
+                ink_gap_y = local_dy - (float(ln["ink_h"]) + float(last["ink_h"])) * 0.5
+                center_diff = abs(local_dx)
+
+                # 신규 카드 셀 스택 판정 (중앙 정렬 밀착 소형 카드 셀: 예 S03 6셀)
+                is_card_cell_stack = (
+                    local_dy > max(h_ref * 0.55, ink_h_ref * 0.85)
+                    and -h_ref * 0.22 <= gap_y <= h_ref * 0.18
+                    and center_diff <= max(6.0, h_ref * 0.30)
+                    and delta_e <= 10.0
+                    and 0.55 <= size_ratio <= 1.75
+                    and max(float(ln["poly_h"]), float(last["poly_h"])) <= 30.0
+                )
+
+                # [하드 분리 2] 크기 비율 >= 1.60x (카드 셀 스택은 1.80x 미만 허용)
+                if (not is_card_cell_stack and max_pt / min_pt >= 1.60) or (max_pt / min_pt >= 1.80):
                     continue
 
-                # [병합 2] 크기 연속성 [0.78, 1.28]
-                size_ratio = pt_ln / pt_last
-                if not (0.78 <= size_ratio <= 1.28):
+                # [병합 1] 순수 줄 간격 및 잉크 간격 조건
+                if (
+                    local_dy <= max(h_ref * 0.52, ink_h_ref * 0.85)
+                    or gap_y < -h_ref * 0.28
+                    or ink_gap_y < -ink_h_ref * 0.12
+                    or gap_y > h_ref * 0.72
+                ):
+                    continue
+
+                # [병합 2] 크기 연속성 [0.78, 1.28] (카드 셀 스택 면제)
+                if not is_card_cell_stack and not (0.78 <= size_ratio <= 1.28):
                     continue
 
                 # 로컬 u축 기준 짧은 후속 줄 포함률(contain_u) 계산
                 min_w = min(ln["poly_w"], last["poly_w"])
                 max_w = max(ln["poly_w"], last["poly_w"])
-                center_diff = abs(local_dx)
                 left_diff = abs((local_dx - ln["poly_w"] * 0.5) - (-last["poly_w"] * 0.5))
 
                 last_u0, last_u1 = -last["poly_w"] * 0.5, last["poly_w"] * 0.5
@@ -1382,15 +1512,28 @@ def _group_lines_to_clusters(
                 ):
                     continue
 
-                # [가드 4] 윗줄 Bold / 아랫줄 Regular 분리 (소제목-본문 보호)
-                if last["bold"] and not ln["bold"] and len(cl) == 1:
+                # [가드 4] 윗줄 Bold / 아랫줄 Regular 분리 (소제목-본문 보호, 카드 셀 스택 면제)
+                if (
+                    not is_card_cell_stack
+                    and last["bold"]
+                    and not ln["bold"]
+                    and len(cl) == 1
+                    and pt_last >= pt_ln * 0.98
+                ):
                     same_style_para = (
-                        0.88 <= size_ratio <= 1.14
+                        0.85 <= size_ratio <= 1.20
                         and delta_e <= 18.0
                         and gap_y <= h_ref * 0.40
                     )
                     if not same_style_para:
                         continue
+
+                # [가드 4b] 콜론(:) 구분 헤딩 패턴(Core/Node A/Tier 1/Step 1/1.)과 본문 과병합 방지
+                if (
+                    _COLON_HEADING_PREFIX_RE.match(last["text"])
+                    and (pt_last > pt_ln * 1.05 or len(cl) == 1)
+                ):
+                    continue
 
                 # 카드 경계선 여부
                 if abs(avg_ang) < 2.5 and _has_strong_separator_between(img_bgr, last["bbox"], ln["bbox"]):
@@ -1399,8 +1542,14 @@ def _group_lines_to_clusters(
                 if local_dy < best_gap:
                     best_gap = local_dy
                     best_cluster_idx = idx
+                    best_is_hetero_cell_stack = bool(
+                        is_card_cell_stack and not (0.78 <= size_ratio <= 1.28)
+                    )
 
             if best_cluster_idx >= 0:
+                if best_is_hetero_cell_stack:
+                    ln["_from_card_cell_stack"] = True
+                    b_clusters[best_cluster_idx][-1]["_from_card_cell_stack"] = True
                 b_clusters[best_cluster_idx].append(ln)
             else:
                 b_clusters.append([ln])
@@ -1408,10 +1557,10 @@ def _group_lines_to_clusters(
         clusters.extend(b_clusters)
 
     # 3) 후처리 분리: 3줄 이상 클러스터에서 첫 줄-둘째 줄 간격이 이후 줄간격 평균보다 1.28배 이상 크거나
-    #    첫 줄 크기가 둘째 줄보다 1.18배 이상 크면 첫 줄(카드 소제목)을 독립 분리 (본문 오분리 방지)
+    #    첫 줄 크기가 둘째 줄보다 1.18배 이상 크면 첫 줄(카드 소제목)을 독립 분리 (카드 셀 스택 및 본문 오분리 방지)
     refined_clusters: list[list[dict[str, Any]]] = []
     for cl in clusters:
-        if len(cl) >= 3:
+        if len(cl) >= 3 and not any(c.get("_from_card_cell_stack") for c in cl):
             ang = _weighted_median_angle(
                 [c["angle_deg"] for c in cl],
                 [c["poly_w"] for c in cl],
@@ -1441,6 +1590,7 @@ def _sync_adjacent_cluster_angles(
 ) -> None:
     """v7.0: 같은 타일 내 인접 텍스트 박스(거리 근접 + |Δθ| <= 4.5°)의 회전 각도를
     폭 가중 중앙값으로 동기화하고 역회전 bbox 및 줄 정렬을 갱신.
+    회전 임계 이상(|angle| >= 2.2°) 라인 폭 합이 그룹 전체 폭 합의 60% 미만이면 0.0° 강제 스냅.
     """
     n = len(clusters_meta)
     if n < 2:
@@ -1488,12 +1638,31 @@ def _sync_adjacent_cluster_angles(
             continue
         all_angs: list[float] = []
         all_ws: list[float] = []
+        all_skews: list[float] = []
+        tilted_w_sum = 0.0
+        total_w_sum = 0.0
         for idx in idxs:
             for c in clusters_meta[idx]["cl"]:
-                all_angs.append(float(c["angle_deg"]))
-                all_ws.append(float(c["poly_w"]))
+                c_ang = float(c["angle_deg"])
+                c_w = float(c["poly_w"])
+                c_skew = float(c.get("edge_skew", 0.0))
+                all_angs.append(c_ang)
+                all_ws.append(c_w)
+                all_skews.append(c_skew)
+                total_w_sum += c_w
+                if abs(c_ang) >= ROTATION_SNAP_THRESHOLD_DEG and not (c_skew >= 3.0 and abs(c_ang) < 4.5):
+                    tilted_w_sum += c_w
         synced_raw = _weighted_median_angle(all_angs, all_ws)
-        synced_rot = _snap_rotation_angle(synced_raw)
+        synced_skew = _weighted_median_angle(all_skews, all_ws)
+        if total_w_sum <= 0.0 or (tilted_w_sum / total_w_sum) < 0.60:
+            synced_rot = 0.0
+        else:
+            synced_rot = _snap_rotation_angle(
+                synced_raw,
+                edge_skew=synced_skew,
+                poly_w=max(all_ws) if all_ws else None,
+                is_single_line=(len(all_angs) == 1),
+            )
         for idx in idxs:
             meta = clusters_meta[idx]
             if meta["rotation_deg"] != synced_rot:
@@ -1516,6 +1685,130 @@ def _is_numeric_kpi_text(text: str) -> bool:
         return False
     num_chars = sum(1 for ch in clean if ch.isdigit() or ch in ".%+-~,/()")
     return (num_chars / len(clean)) >= 0.70
+
+
+def _role_peer_family(role: str) -> str:
+    """Typographic Peer Group 비교용 역할군 정규화 (body/caption 동일군)."""
+    if role in ("body", "caption"):
+        return "body"
+    return role
+
+
+def _harmonize_slide_bold_consistency(styled_blocks: list[dict[str, Any]]) -> None:
+    """v7.0 슬라이드 내 Typographic Peer Group Bold 일관성 통일 및 시각 위계 역전 방지.
+
+    1) Peer Group 통일 조건: not is_title, detected_style == 'gothic', not KPI, not card_cell_stack,
+       크기비 <= 1.22, Lab ΔE <= 20.0, 동일 역할군.
+       그룹 중앙값(g_sr >= g_thresh or g_ih <= 17.0 or g_cl < 118.0)으로 Bold를 통일하고,
+       Malgun Gothic의 ttf_path(malgun.ttf / malgunbd.ttf)까지 동기화한다.
+    2) Hierarchy Monotonicity Guard: 본문(body) 중 Bold가 존재할 때 제목/소제목이 Regular로
+       역전되어 있으면 무조건 Bold=True 및 system(Malgun Gothic) TTF 경로로 동기화한다.
+    """
+    n = len(styled_blocks)
+    if n < 2:
+        return
+
+    eligible = [
+        i
+        for i, b in enumerate(styled_blocks)
+        if (not b["is_title"])
+        and (b["style_info"].get("detected_style") == "gothic")
+        and (not b["is_kpi"])
+        and (not b["is_cell_stack"])
+    ]
+    if len(eligible) >= 2:
+        parent = {i: i for i in eligible}
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a: int, b: int) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        for idx_a in range(len(eligible)):
+            i = eligible[idx_a]
+            ba = styled_blocks[i]
+            fam_a = _role_peer_family(str(ba["style_info"].get("role") or "body"))
+            ih_a = max(1.0, float(ba["avg_ink_h"]))
+            col_a = ba["rep_color"]
+            for idx_b in range(idx_a + 1, len(eligible)):
+                j = eligible[idx_b]
+                bb = styled_blocks[j]
+                fam_b = _role_peer_family(str(bb["style_info"].get("role") or "body"))
+                if fam_a != fam_b:
+                    continue
+                ih_b = max(1.0, float(bb["avg_ink_h"]))
+                if (max(ih_a, ih_b) / min(ih_a, ih_b)) > 1.22:
+                    continue
+                if _color_delta_e_lab(col_a, bb["rep_color"]) > 20.0:
+                    continue
+                _union(i, j)
+
+        groups: dict[int, list[int]] = {}
+        for i in eligible:
+            groups.setdefault(_find(i), []).append(i)
+
+        for idxs in groups.values():
+            if len(idxs) < 2:
+                continue
+            g_ih = float(np.median([styled_blocks[i]["avg_ink_h"] for i in idxs]))
+            g_sr = float(np.median([styled_blocks[i]["avg_stroke_ratio"] for i in idxs]))
+            g_cl = float(np.median([styled_blocks[i]["avg_contrast_l"] for i in idxs]))
+            g_thresh = float(np.interp(g_ih, [14.0, 20.0, 28.0], [0.138, 0.130, 0.112]))
+            group_bold = bool((g_sr >= g_thresh) or (g_ih <= 17.0) or (g_cl < 118.0))
+            malgun_sync = get_system_malgun_font(bold=group_bold)
+
+            for i in idxs:
+                si = styled_blocks[i]["style_info"]
+                si["bold"] = group_bold
+                if str(si.get("font_name") or "").strip().lower() == "malgun gothic":
+                    si["ttf_path"] = malgun_sync["ttf_path"]
+                    si["font_id"] = malgun_sync["font_id"]
+
+    # 시각 위계 역전 방지 규칙 (Hierarchy Monotonicity Guard)
+    body_blocks = [
+        b
+        for b in styled_blocks
+        if (not b["is_title"])
+        and (not b["is_kpi"])
+        and str(b["style_info"].get("role") or "") == "body"
+    ]
+    if body_blocks:
+        body_med_pt = float(np.median([float(b["meta"]["init_pt"]) for b in body_blocks]))
+        body_any_bold = any(bool(b["style_info"].get("bold")) for b in body_blocks)
+        if body_any_bold and body_med_pt > 0.0:
+            malgun_bold_sync = get_system_malgun_font(bold=True)
+            pt_threshold = body_med_pt * 1.12
+            for b in styled_blocks:
+                if b["is_kpi"]:
+                    continue
+                si = b["style_info"]
+                role = str(si.get("role") or "")
+                cl = b["meta"]["cl"]
+                init_pt = float(b["meta"]["init_pt"])
+                first_line_pt = float(cl[0]["font_size_pt"]) if cl else init_pt
+                is_heading_or_title = b["is_title"] or role in ("heading", "title")
+                is_subhead_by_size = (len(cl) <= 2) and (
+                    init_pt >= pt_threshold
+                    or (b["is_cell_stack"] and first_line_pt >= pt_threshold)
+                )
+                if (is_heading_or_title or is_subhead_by_size) and not bool(si.get("bold")):
+                    si["bold"] = True
+                    if (
+                        str(si.get("font_source") or "").strip().lower() == "system"
+                        or str(si.get("font_name") or "").strip().lower() == "malgun gothic"
+                    ):
+                        si["ttf_path"] = malgun_bold_sync["ttf_path"]
+                        si["font_id"] = malgun_bold_sync["font_id"]
+                    if b["is_cell_stack"]:
+                        for c in cl:
+                            if float(c["font_size_pt"]) >= pt_threshold:
+                                c["bold"] = True
 
 
 def _detect_title_flags(
@@ -1705,14 +1998,24 @@ def extract_text_layers(
     lines = _merge_same_line_segments(valid_segments)
     clusters = _group_lines_to_clusters(img_bgr, lines)
 
-    # 1차 클러스터 메타 구성 (폭 가중 중앙값 각도 + 2.2° 스냅 + 타일 인접 각도 동기화)
+    # 1차 클러스터 메타 구성 (폭 가중 중앙값 각도 + 2.2°/원근/짧은박스 스냅 + 타일 인접 각도 동기화)
     clusters_meta: list[dict[str, Any]] = []
     for cl in clusters:
         raw_ang = _weighted_median_angle(
             [c["angle_deg"] for c in cl],
             [c["poly_w"] for c in cl],
         )
-        rot_deg = _snap_rotation_angle(raw_ang)
+        cl_edge_skew = _weighted_median_angle(
+            [float(c.get("edge_skew", 0.0)) for c in cl],
+            [c["poly_w"] for c in cl],
+        )
+        cl_max_w = max(float(c["poly_w"]) for c in cl)
+        rot_deg = _snap_rotation_angle(
+            raw_ang,
+            edge_skew=cl_edge_skew,
+            poly_w=cl_max_w,
+            is_single_line=(len(cl) == 1),
+        )
         theta = math.radians(rot_deg)
         cos_t, sin_t = math.cos(theta), math.sin(theta)
         cl.sort(key=lambda c: -c["cx"] * sin_t + c["cy"] * cos_t)
@@ -1735,16 +2038,10 @@ def extract_text_layers(
 
     title_flags = _detect_title_flags(clusters_meta, img_w, img_h)
 
-    # 최종 TextBox 생성 (스마트 서체 매칭 + 실제 결정 TTF 기준 폰트 크기 정밀 재보정)
-    textboxes: list[dict[str, Any]] = []
-    for idx, (meta, is_title) in enumerate(zip(clusters_meta, title_flags), start=1):
+    # Phase 1: 스마트 서체 매칭 및 블록별 시각 특징 수집
+    styled_blocks: list[dict[str, Any]] = []
+    for meta, is_title in zip(clusters_meta, title_flags):
         cl = meta["cl"]
-        rot_deg = meta["rotation_deg"]
-        bbox = meta["bbox"]
-        ink_bbox = meta["ink_bbox"]
-        theta = math.radians(rot_deg)
-        cos_t, sin_t = math.cos(theta), math.sin(theta)
-
         bold_votes = sum(1 for c in cl if c["bold"])
         est_bold = bold_votes >= math.ceil(len(cl) * 0.5)
         rep_line = max(cl, key=lambda c: len(c["text"]))
@@ -1752,11 +2049,17 @@ def extract_text_layers(
         avg_ink_h = float(np.median([c["ink_h"] for c in cl]))
         avg_stroke_ratio = float(np.median([c["stroke_ratio"] for c in cl]))
         avg_contrast_l = float(np.median([float(c.get("contrast_l", 180.0)) for c in cl]))
+        total_chars = sum(len(c["text"].strip()) for c in cl)
+        first_txt = cl[0]["text"].lstrip() if cl else ""
+        starts_bullet = bool(first_txt and first_txt[0] in "•·▪-–—") or bool(cl[0].get("has_leading_bullet"))
+        is_cell_stack = any(bool(c.get("_from_card_cell_stack")) for c in cl)
 
-        # 역할(role) 추정
+        # 역할(role) 추정 (22px 절벽 해소)
         if is_title:
             role_hint = "title"
-        elif avg_ink_h >= 22.0:
+        elif (avg_ink_h >= 24.5 and len(cl) <= 2) or (
+            avg_ink_h >= 22.0 and len(cl) <= 2 and total_chars <= 26 and not starts_bullet
+        ):
             role_hint = "heading"
         elif len(cl) == 1 and len(rep_line["text"]) <= 12:
             role_hint = "label"
@@ -1800,28 +2103,70 @@ def extract_text_layers(
                 "font_reason": f_reason,
             }
 
+        styled_blocks.append(
+            {
+                "meta": meta,
+                "is_title": bool(is_title),
+                "is_kpi": _is_numeric_kpi_text(meta["text"]),
+                "is_cell_stack": is_cell_stack,
+                "rep_color": rep_color,
+                "avg_ink_h": avg_ink_h,
+                "avg_stroke_ratio": avg_stroke_ratio,
+                "avg_contrast_l": avg_contrast_l,
+                "style_info": style_info,
+            }
+        )
+
+    # Phase 2: 최종 calibrate_font_size_pt 직전 슬라이드 내 Typographic Peer Group Bold 일관성 통일
+    _harmonize_slide_bold_consistency(styled_blocks)
+
+    # Phase 3: 최종 TextBox 생성 (실제 결정 TTF 기준 폰트 크기 정밀 재보정)
+    malgun_reg_ttf = get_system_malgun_font(bold=False)["ttf_path"]
+    malgun_bld_ttf = get_system_malgun_font(bold=True)["ttf_path"]
+    textboxes: list[dict[str, Any]] = []
+    for idx, sb in enumerate(styled_blocks, start=1):
+        meta = sb["meta"]
+        is_title = sb["is_title"]
+        is_cell_stack = sb["is_cell_stack"]
+        rep_color = sb["rep_color"]
+        style_info = sb["style_info"]
+        cl = meta["cl"]
+        rot_deg = meta["rotation_deg"]
+        bbox = meta["bbox"]
+        ink_bbox = meta["ink_bbox"]
+        theta = math.radians(rot_deg)
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+
         final_ttf = style_info["ttf_path"]
         final_font_name = style_info["font_name"]
         final_bold = bool(style_info["bold"])
+        is_malgun = str(final_font_name).strip().lower() == "malgun gothic"
 
         # 최종 결정된 실제 TTF 파일로 각 줄의 폰트 크기 정밀 재보정 (원본 1:1 근접 safety_factor=0.995)
         recalibrated_lines: list[dict[str, Any]] = []
         for c in cl:
+            line_bold = bool(c["bold"]) if is_cell_stack else final_bold
+            line_ttf = (
+                (malgun_bld_ttf if line_bold else malgun_reg_ttf)
+                if (is_cell_stack and is_malgun)
+                else final_ttf
+            )
             re_pt = calibrate_font_size_pt(
                 text=c["text"],
                 ink_h_px=c["ink_h"],
                 ink_w_px=c["ink_w"],
                 slide_height_in=slide_height_in,
                 img_height_px=img_h,
-                font_ttf_path=final_ttf,
+                font_ttf_path=line_ttf,
                 safety_factor=0.995,
-                is_bold=final_bold,
+                is_bold=line_bold,
             )
             recalibrated_lines.append(
                 {
                     "text": c["text"],
                     "bbox": [int(v) for v in c["bbox"]],
                     "font_size_pt": float(re_pt),
+                    "bold": line_bold,
                 }
             )
 
@@ -1888,6 +2233,7 @@ def extract_text_layers(
                 "bbox": bbox,
                 "ink_bbox": ink_bbox,
                 "rotation_deg": rot_deg,
+                "ocr_raw_angle_deg": round(float(meta["raw_angle"]), 2),
                 "is_title": bool(is_title),
                 "role": style_info["role"],
                 "detected_style": style_info["detected_style"],
