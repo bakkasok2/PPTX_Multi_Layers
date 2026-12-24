@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import time
 import urllib.request
@@ -4579,7 +4580,7 @@ def separate_slide_layers(
     text_mask_path: str | None,
     output_dir: str,
     slide_index: int = 1,
-    engine_mode: str = "auto",
+    engine_mode: str = "v7",
 ) -> dict[str, Any]:
     """슬라이드 1장 이미지에서 순수 배경(L0) + 계층적 비중복 개체(L1~L3) RGBA PNG들을 분리 저장한다."""
     t0 = time.perf_counter()
@@ -4625,12 +4626,20 @@ def separate_slide_layers(
     v6_understanding_path: str | None = None
     v6_clean_bg_rgb: np.ndarray | None = None
     v6_qa_report: dict[str, Any] | None = None
+    v7_synced_texts: list[dict[str, Any]] | None = None
+    v7_graph_path: str | None = None
+    v7_clean_bg_rgb: np.ndarray | None = None
+    v7_bg_remove_mask: np.ndarray | None = None
+    v7_bg_meta: dict[str, Any] | None = None
     routing_mode = "scene_3d_legacy"
+    mode_norm = str(engine_mode or "v7").strip().lower()
+    pre_routing_mode = "scene_3d_legacy"
 
-    if engine_mode != "v5":
+    if mode_norm != "v5":
         try:
             from src.slide_reader import analyze_slide, save_understanding_json
 
+            reader_mode = "auto" if mode_norm == "v7" else engine_mode
             v6_understanding = analyze_slide(
                 img_rgb,
                 texts,
@@ -4638,23 +4647,40 @@ def separate_slide_layers(
                 wm_mask=wm_mask,
                 fastsam_raw=fastsam_raw,
                 isnet_prob=isnet_prob,
-                engine_mode=engine_mode,
+                engine_mode=reader_mode,
             )
-            routing_mode = str(v6_understanding.get("routing_mode", "scene_3d_legacy"))
+            pre_routing_mode = str(v6_understanding.get("routing_mode", "scene_3d_legacy"))
+            routing_mode = pre_routing_mode
             u_file = out_dir / "slide_understanding.json"
             save_understanding_json(v6_understanding, u_file)
             v6_understanding_path = str(u_file)
             logger.info(
-                "Slide %d v6.0 라우팅: mode=%s, archetype=%s, regions=%d",
+                "Slide %d Slide Reader 1차 라우팅: engine=%s, pre_mode=%s, theme=%s, archetype=%s, regions=%d",
                 slide_index,
-                routing_mode,
+                mode_norm,
+                pre_routing_mode,
+                v6_understanding.get("theme_family"),
                 v6_understanding.get("layout_archetype"),
                 len(v6_understanding.get("regions") or []),
             )
+            if mode_norm == "v7":
+                # [v7.0] 명시적 v7 모드: Book 테마만 기존 book_legacy 보존,
+                # 나머지 3D 디오라마·일반 슬라이드는 전원 v7 3-Layer 그래프 엔진(three_layer_v7) 실행!
+                if pre_routing_mode == "book_legacy":
+                    routing_mode = "book_legacy"
+                else:
+                    routing_mode = "three_layer_v7"
+                logger.info(
+                    "Slide %d v7.0 최종 라우팅 확정: routing_mode=%s (pre_mode=%s)",
+                    slide_index,
+                    routing_mode,
+                    pre_routing_mode,
+                )
         except Exception as e:
-            logger.warning("v6.0 Slide Reader 실행 실패(기존 v5 경로 폴백): %s", e)
+            logger.warning("Slide Reader 실행 실패(폴백): %s", e)
             v6_understanding = None
-            routing_mode = "scene_3d_legacy"
+            pre_routing_mode = "scene_3d_legacy"
+            routing_mode = "three_layer_v7" if mode_norm == "v7" else "scene_3d_legacy"
 
     scene_graph: dict[str, Any] | None = None
     scene_graph_path: str | None = None
@@ -4666,7 +4692,85 @@ def separate_slide_layers(
     all_objects_mask = np.zeros((h, w), dtype=np.uint8)
     scene_3d_aux_masks: dict[str, np.ndarray] = {}
 
-    if routing_mode == "universal_v6" and v6_understanding is not None:
+    if routing_mode == "three_layer_v7":
+        try:
+            from src.v7_bg_restorer import restore_v7_simple_background
+            from src.v7_graph_engine import build_v7_three_layer_graph
+            from src.v7_object_extractor import extract_v7_objects
+
+            v7_graph_res = build_v7_three_layer_graph(
+                img_rgb,
+                texts,
+                solid_text_mask,
+                wm_mask,
+                isnet_prob,
+                fastsam_raw,
+                out_dir=out_dir,
+            )
+            v7_graph_path = v7_graph_res.get("graph_json_path")
+            if isinstance(v7_graph_res.get("synced_texts"), list) and len(v7_graph_res["synced_texts"]) > 0:
+                v7_synced_texts = v7_graph_res["synced_texts"]
+
+            v7_items, v7_all_obj_mask = extract_v7_objects(
+                img_rgb,
+                v7_graph_res,
+                solid_text_mask,
+                wm_mask,
+                isnet_prob,
+                fastsam_raw,
+                lama_fn=_run_lama_inpaint,
+                birefnet_fn=_run_birefnet_roi,
+                decontam_fn=_decontaminate_rgba_colors,
+            )
+
+            v7_clean_bg_rgb, v7_bg_remove_mask, v7_bg_meta = restore_v7_simple_background(
+                img_rgb,
+                orig_rgb_raw,
+                v7_all_obj_mask,
+                solid_text_mask,
+                wm_mask,
+                isnet_prob,
+                fastsam_raw,
+                v7_graph_res.get("bg_boundary_info"),
+                lama_fn=_run_lama_inpaint,
+                br_corner_fn=_restore_symmetric_br_corner,
+            )
+
+            scene_type = f"v7_{v7_graph_res.get('scene_profile', 'diorama_3d')}"
+            if v7_all_obj_mask is not None and v7_all_obj_mask.shape[:2] == (h, w):
+                all_objects_mask = np.maximum(all_objects_mask, v7_all_obj_mask)
+            for it in v7_items:
+                if "mask" in it and it["mask"] is not None:
+                    all_objects_mask = np.maximum(all_objects_mask, it["mask"])
+                final_items.append(it)
+            logger.info(
+                "Slide %d v7.0 3-Layer 엔진 완료: profile=%s, objects=%d, synced_texts=%d",
+                slide_index,
+                v7_graph_res.get("scene_profile"),
+                len(v7_items),
+                len(v7_synced_texts) if v7_synced_texts is not None else 0,
+            )
+        except Exception as exc:
+            if os.environ.get("V7_STRICT") == "1":
+                raise
+            logger.warning(
+                "Slide %d v7.0 3-Layer 엔진 실행 실패 -> v6/기존 경로 안전 폴백: %s",
+                slide_index,
+                exc,
+                exc_info=True,
+            )
+            v7_synced_texts = None
+            v7_graph_path = None
+            v7_clean_bg_rgb = None
+            v7_bg_remove_mask = None
+            v7_bg_meta = None
+            final_items = []
+            all_objects_mask = np.zeros((h, w), dtype=np.uint8)
+            routing_mode = pre_routing_mode
+
+    if routing_mode == "three_layer_v7":
+        pass
+    elif routing_mode == "universal_v6" and v6_understanding is not None:
         from src.universal_extractor import extract_universal_layers
 
         v6_items, v6_clean_bg_rgb, v6_qa_report = extract_universal_layers(
@@ -4711,7 +4815,7 @@ def separate_slide_layers(
             else ("book_light" if has_base_surface else "scene_3d")
         )
 
-    if routing_mode == "universal_v6":
+    if routing_mode in ("three_layer_v7", "universal_v6"):
         pass
     elif has_base_surface and base_info is not None:
         # [BOOK / SURFACE 모드] Scene Graph + Amodal Top-Down Peeling (L3 -> book_prop -> L2 -> L1 -> L0)
@@ -4959,7 +5063,9 @@ def separate_slide_layers(
     )
 
     for item in final_items:
-        tier = item["layer_tier"]
+        tier = str(item.get("layer_tier") or "diorama_prop")
+        if tier not in tier_base_z:
+            tier = "diorama_prop"
 
         if not has_base_surface:
             # [v5.0 Step 4: Universal Text-Overlap Invariant]
@@ -5159,25 +5265,34 @@ def separate_slide_layers(
             src_bg = "dark_wood" if not has_base_surface else "mixed_boundary"
 
         has_int_white = bool(item.get("has_intentional_white", False))
-        objects_meta.append(
-            {
-                "id": obj_id,
-                "label": str(item.get("label") or tier),
-                "layer_level": _lvl,
-                "layer_tier": tier,
-                "parent_id": parent_id,
-                "image_path": str(obj_path),
-                "bbox": bbox,
-                "z_index": int(z_idx),
-                "has_text_removed": has_txt_rm,
-                "source_bg": src_bg,
-                "has_intentional_white": has_int_white,
-            }
-        )
+        obj_entry: dict[str, Any] = {
+            "id": obj_id,
+            "label": str(item.get("label") or tier),
+            "layer_level": _lvl,
+            "layer_tier": tier,
+            "parent_id": parent_id,
+            "image_path": str(obj_path),
+            "bbox": bbox,
+            "z_index": int(z_idx),
+            "has_text_removed": has_txt_rm,
+            "source_bg": src_bg,
+            "has_intentional_white": has_int_white,
+        }
+        if "rotation_deg" in item and item["rotation_deg"] is not None:
+            obj_entry["rotation_deg"] = float(item["rotation_deg"])
+        objects_meta.append(obj_entry)
 
     # Step 7 (L0): 순수 배경 복원 (접촉 그림자까지 +22px 충분히 확장해 직사각형 seam 0%)
     bg_mask_path = out_dir / "bg_removal_mask.png"
-    if routing_mode == "universal_v6" and v6_clean_bg_rgb is not None:
+    if routing_mode == "three_layer_v7" and v7_clean_bg_rgb is not None:
+        imwrite_unicode(
+            bg_mask_path,
+            v7_bg_remove_mask if v7_bg_remove_mask is not None else np.maximum(all_objects_mask, solid_text_mask),
+        )
+        clean_bg_rgb = v7_clean_bg_rgb
+        bg_meta = dict(v7_bg_meta) if isinstance(v7_bg_meta, dict) else {"bg_type": "v7_simple_bg"}
+        bg_meta.setdefault("routing_mode", routing_mode)
+    elif routing_mode == "universal_v6" and v6_clean_bg_rgb is not None:
         imwrite_unicode(bg_mask_path, np.maximum(all_objects_mask, solid_text_mask))
         clean_bg_rgb = v6_clean_bg_rgb
         bg_meta = {
@@ -5314,8 +5429,9 @@ def separate_slide_layers(
 
     elapsed = time.perf_counter() - t0
     logger.info(
-        "슬라이드 %d Magic Layer v5.0 분리 완료: scene=%s, 개체 %d개 (bg=%s), 워터마크제거=%s, 소요=%.2fs",
+        "슬라이드 %d Magic Layer (%s) 분리 완료: scene=%s, 개체 %d개 (bg=%s), 워터마크제거=%s, 소요=%.2fs",
         slide_index,
+        routing_mode,
         scene_type,
         len(objects_meta),
         bg_meta.get("bg_type"),
@@ -5323,7 +5439,7 @@ def separate_slide_layers(
         elapsed,
     )
 
-    return {
+    result_dict: dict[str, Any] = {
         "background_path": str(bg_path),
         "bg_removal_mask_path": str(bg_mask_path),
         "bg_meta_path": str(bg_meta_path),
@@ -5333,5 +5449,9 @@ def separate_slide_layers(
         "routing_mode": routing_mode,
         "scene_graph_path": scene_graph_path,
         "slide_understanding_path": v6_understanding_path,
+        "v7_graph_path": v7_graph_path,
         "objects": objects_meta,
     }
+    if v7_synced_texts is not None:
+        result_dict["texts"] = v7_synced_texts
+    return result_dict

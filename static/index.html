@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PPTX Magic Layer Studio v5.1</title>
+  <title>PPTX Magic Layer Studio v7.0</title>
   <style>
     :root {
       --bg-app: #0f1117;
@@ -529,7 +529,7 @@
   <header>
     <div style="display:flex;align-items:center;gap:12px;">
       <div class="brand">
-        <span class="brand-badge">v5.1</span>
+        <span class="brand-badge">v7.0</span>
         <span>PPTX Magic Layer Studio</span>
       </div>
       <div class="file-pill" id="filePill">업로드된 파일 없음</div>
@@ -541,6 +541,11 @@
       <select class="scope-select" id="scopeSelect" title="처리 범위">
         <option value="all" selected>전체 슬라이드 분리</option>
         <option value="current">현재 슬라이드만 분리</option>
+      </select>
+      <select class="scope-select" id="engineModeSelect" title="분리 엔진 모드">
+        <option value="v7" selected>v7 (3-Layer 정밀 분리)</option>
+        <option value="v6">v6 (다크 인포그래픽)</option>
+        <option value="v5">v5 (클래식)</option>
       </select>
       <button class="btn btn-primary" id="btnProcess" disabled>매직레이어 분리 시작</button>
       <button class="btn btn-danger" id="btnCancel" style="display:none;">중단</button>
@@ -960,6 +965,7 @@
     async function startProcessing() {
       if (!state.jobId) return;
       const scope = $("scopeSelect").value;
+      const engineMode = $("engineModeSelect").value || "v7";
       const slideIndices = scope === "current" ? [state.currentSlide] : null;
       $("btnProcess").disabled = true;
       $("btnDownload").disabled = true;
@@ -967,7 +973,7 @@
       $("btnCancel").disabled = false;
       $("btnCancel").textContent = "중단";
       startElapsedTimer();
-      setStatus(5, "v5.1 Semantic Scene Graph 매직레이어 분리 작업을 시작합니다...");
+      setStatus(5, `v7.0 (${engineMode}) 매직레이어 분리 작업을 시작합니다...`);
 
       try {
         const res = await fetch(`/api/jobs/${state.jobId}/process`, {
@@ -977,6 +983,7 @@
             font_mode: state.fontMode,
             font_id: state.fontMode === "override" ? state.selectedFontId : null,
             slide_indices: slideIndices,
+            engine_mode: engineMode,
           }),
         });
         const data = await res.json();

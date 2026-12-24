@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ _ALIGN_MAP = {
 # PowerPoint 미세 줄바꿈 방지용 텍스트박스 폭 여유 비율 (9%, 원본 1:1 폰트 크기 지원)
 TEXTBOX_WIDTH_PAD_RATIO = 0.09
 TEXTBOX_WIDTH_PAD_MIN_PX = 6.0
+# v7.0 회전 텍스트 적용 임계 각도 (text_ocr.py 스냅 임계 2.2°와 통일)
+ROTATION_THRESHOLD_DEG = 2.2
 
 # v2.0~v5.0 계층형 개체 Z-Order 티어 우선순위 (L1 -> L2 -> L3)
 _TIER_RANK = {
@@ -180,18 +183,29 @@ def _add_textbox(
     except (TypeError, ValueError):
         rotation_deg = 0.0
 
-    if abs(rotation_deg) >= 1.5:
-        # 회전 텍스트는 중심점 (cx, cy) 기준으로 좌우 균등 여유(+3.5%)를 부여해 회전 시 위치 틀어짐 방지
+    if abs(rotation_deg) >= ROTATION_THRESHOLD_DEG:
+        # v7.0: 정렬(left/center/right) 기준점을 고정한 채 회전 축 u=(cos φ, sin φ) 방향으로
+        # 폭 여유 패딩(pad) 중심 보정하여 회전 시 텍스트 시작/끝 위치 틀어짐 방지
         x, y, w, h = [float(v) for v in bbox]
         w = max(1.0, w)
         h = max(1.0, h)
         pad = max(w * TEXTBOX_WIDTH_PAD_RATIO, TEXTBOX_WIDTH_PAD_MIN_PX)
         cx = x + w * 0.5
         cy = y + h * 0.5
+        phi = math.radians(rotation_deg)
+        ux, uy = math.cos(phi), math.sin(phi)
+        if align_key == "left":
+            shift_u = pad * 0.5
+        elif align_key == "right":
+            shift_u = -pad * 0.5
+        else:
+            shift_u = 0.0
+        new_cx = cx + shift_u * ux
+        new_cy = cy + shift_u * uy
         px_w = w + pad
         px_h = h
-        px_x = cx - px_w * 0.5
-        px_y = cy - px_h * 0.5
+        px_x = new_cx - px_w * 0.5
+        px_y = new_cy - px_h * 0.5
     else:
         px_x, px_y, px_w, px_h = _compute_padded_text_bbox(bbox, align_key, img_w, img_h)
 
@@ -201,7 +215,7 @@ def _add_textbox(
     height = Emu(max(1, _px_to_emu(px_h, img_h, slide_h_emu)))
 
     tx_box = slide.shapes.add_textbox(left, top, width, height)
-    if abs(rotation_deg) >= 1.5:
+    if abs(rotation_deg) >= ROTATION_THRESHOLD_DEG:
         tx_box.rotation = float(rotation_deg)
     # 기본 테두리/채우기 없음 명시
     tx_box.fill.background()

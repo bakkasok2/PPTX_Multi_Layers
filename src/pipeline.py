@@ -51,6 +51,7 @@ def process_single_slide(
     font_family_name: str | None = None,
     font_mode: str = "auto",
     force_font_id: str | None = None,
+    engine_mode: str = "v7",
 ) -> dict[str, Any]:
     """단일 슬라이드 PNG에 대해 OCR/스마트 서체 보정(개발자3) + v2 계층형 Magic Layer 분리(개발자2)를
     수행하고 layer_data.json을 저장한 뒤 통합 메타데이터를 반환한다.
@@ -84,14 +85,20 @@ def process_single_slide(
     img_h = int(ocr_res.get("image_height") or 768)
     mask_path = ocr_res.get("text_mask_path") or (str(text_mask_out) if text_mask_out.exists() else None)
 
-    # 2) 개발자 2: v2 계층형 비중복 개체 분리 + 부품 통합 + 순수 배경 복원
+    # 2) 개발자 2/5: v7.0 3-Layer / v6 / v5 계층형 비중복 개체 분리 + 부품 통합 + 순수 배경 복원
+    normalized_engine = str(engine_mode or "v7").strip().lower()
+    if normalized_engine not in ("v7", "v6", "v5", "auto"):
+        normalized_engine = "v7"
+
     layer_res = separate_slide_layers(
         image_path=str(image_path),
         texts=texts,
         text_mask_path=mask_path,
         output_dir=str(slide_layer_dir),
         slide_index=slide_index,
+        engine_mode=normalized_engine,
     )
+    final_texts = layer_res.get("texts") or texts
 
     slide_data: dict[str, Any] = {
         "slide_index": slide_index,
@@ -101,15 +108,18 @@ def process_single_slide(
         "slide_width_emu": int(slide_width_emu),
         "slide_height_emu": int(slide_height_emu),
         "font_mode": font_mode,
+        "engine_mode": normalized_engine,
+        "routing_mode": layer_res.get("routing_mode"),
         "text_mask_path": mask_path,
         "background_path": layer_res.get("background_path"),
         "bg_removal_mask_path": layer_res.get("bg_removal_mask_path"),
         "bg_meta": layer_res.get("bg_meta"),
         "scene_type": layer_res.get("scene_type"),
         "scene_graph_path": layer_res.get("scene_graph_path"),
+        "v7_graph_path": layer_res.get("v7_graph_path"),
         "watermark_removed": bool(layer_res.get("watermark_removed", False)),
         "objects": layer_res.get("objects") or [],
-        "texts": texts,
+        "texts": final_texts,
     }
 
     write_json(slide_layer_dir / "layer_data.json", slide_data)
@@ -125,8 +135,9 @@ def run_pipeline(
     slide_range: tuple[int, int] | None = None,
     slide_indices: list[int] | None = None,
     progress_cb: ProgressCallback | None = None,
+    engine_mode: str = "v7",
 ) -> dict[str, Any]:
-    """업로드된 PPTX를 v2 Magic Layer로 분리하고 편집 가능한 새 PPTX로 저장하는 E2E 파이프라인."""
+    """업로드된 PPTX를 v7.0 Magic Layer로 분리하고 편집 가능한 새 PPTX로 저장하는 E2E 파이프라인."""
     from src.font_manager import ensure_font_installed
 
     t0 = time.time()
@@ -139,6 +150,10 @@ def run_pipeline(
     normalized_mode = (font_mode or "auto").strip().lower()
     if normalized_mode not in ("auto", "override"):
         normalized_mode = "auto"
+
+    normalized_engine = str(engine_mode or "v7").strip().lower()
+    if normalized_engine not in ("v7", "v6", "v5", "auto"):
+        normalized_engine = "v7"
 
     # 1단계: 서체 정책 준비
     font_info: dict[str, Any]
@@ -226,6 +241,7 @@ def run_pipeline(
             font_family_name=font_family_name,
             font_mode=normalized_mode,
             force_font_id=force_font_id,
+            engine_mode=normalized_engine,
         )
         processed_slides_data.append(s_data)
 
@@ -261,6 +277,7 @@ def run_pipeline(
         "total_slides": extract_info["total_slides"],
         "processed_slides": len(processed_slides_data),
         "font_mode": normalized_mode,
+        "engine_mode": normalized_engine,
         "font": font_info,
         "elapsed_sec": elapsed,
         "slides": processed_slides_data,
@@ -304,6 +321,7 @@ def run_pipeline(
         "slides": slides_public,
         "processed_slides": sorted(int(s["slide_index"]) for s in processed_slides_data),
         "font_mode": normalized_mode,
+        "engine_mode": normalized_engine,
         "selected_font": font_info,
         "output_pptx_path": final_pptx,
     }
@@ -362,6 +380,12 @@ def main() -> None:
         default=None,
         help="처리할 슬라이드 지정 예: '1-3', '6', '1,2,6,8,11'",
     )
+    parser.add_argument(
+        "--engine-mode",
+        choices=["v7", "v6", "v5"],
+        default="v7",
+        help="분리 엔진 모드: v7(3-Layer 정밀 분리, 기본) | v6(다크 인포그래픽) | v5(클래식)",
+    )
     args = parser.parse_args()
 
     # 하위 호환: --font-mode 미지정 시 --font가 'auto'가 아닌 구체 폰트면 override, 아니면 auto
@@ -386,10 +410,11 @@ def main() -> None:
         slide_range=slide_range,
         slide_indices=slide_indices,
         progress_cb=_cli_progress,
+        engine_mode=args.engine_mode,
     )
     print(
         f"\n[성공] 저장 경로: {res['output_pptx_path']} "
-        f"(총 {res['processed_slides']}장, 모드: {res['font_mode']}, {res['elapsed_sec']}초)"
+        f"(총 {res['processed_slides']}장, 엔진: {res['engine_mode']}, 모드: {res['font_mode']}, {res['elapsed_sec']}초)"
     )
 
 
