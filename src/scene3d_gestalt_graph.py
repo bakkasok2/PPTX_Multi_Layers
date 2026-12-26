@@ -25,6 +25,7 @@ __all__ = [
     "boundary_aware_fill_holes",
     "enforce_zero_hole_alpha",
     "post_decontam_zero_hole_fix",
+    "trim_cast_shadow_and_refine_contour",
     "is_valid_margin_prop",
     "filter_megablobs_and_collapse_parts",
     "build_gestalt_affinity_groups",
@@ -122,8 +123,24 @@ def _compute_inner_edge_density(
     return float((sub_e[eval_m] > 0).mean())
 
 
+def _lab_chroma_hue(lab_vec: np.ndarray) -> tuple[float, float, float]:
+    """OpenCV Lab 벡터 (L, a, b)에서 (L, C_ab, hue_deg)를 반환한다."""
+    l_val = float(lab_vec[0])
+    a_val = float(lab_vec[1]) - 128.0
+    b_val = float(lab_vec[2]) - 128.0
+    chroma = math.hypot(a_val, b_val)
+    hue = math.degrees(math.atan2(b_val, a_val)) % 360.0
+    return l_val, chroma, hue
+
+
+def _hue_diff_deg(h1: float, h2: float) -> float:
+    """두 색상각(deg) 사이의 최소 원형 각도 차 [0, 180]을 반환한다."""
+    d = abs(h1 - h2) % 360.0
+    return min(d, 360.0 - d)
+
+
 def _compute_shape_metrics(mask_bool: np.ndarray, bbox: tuple[int, int, int, int]) -> dict[str, float]:
-    """단일 마스크의 면적·둘레·solidity·circularity·충실도 등 기하 지표를 계산한다."""
+    """단일 마스크의 면적·둘레·solidity·circularity·충실도 및 회전 불변 OBB 기하 지표를 계산한다."""
     x1, y1, x2, y2 = bbox
     sub = mask_bool[y1 : y2 + 1, x1 : x2 + 1]
     bw = x2 - x1 + 1
@@ -138,6 +155,11 @@ def _compute_shape_metrics(mask_bool: np.ndarray, bbox: tuple[int, int, int, int
             "hull_circularity": 0.0,
             "enc_fill": 0.0,
             "extent": 0.0,
+            "obb_min": 0.0,
+            "obb_max": 0.0,
+            "obb_extent": 0.0,
+            "obb_aspect": 1.0,
+            "obb_angle": 0.0,
             "eq_r": 0.0,
             "cx": float(x1),
             "cy": float(y1),
@@ -153,6 +175,8 @@ def _compute_shape_metrics(mask_bool: np.ndarray, bbox: tuple[int, int, int, int
     contours, _ = cv2.findContours(sub_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
         perim = float(2 * (bw + bh))
+        obb_min_fb = float(min(bw, bh))
+        obb_max_fb = float(max(bw, bh))
         return {
             "area": area,
             "perim": max(1.0, perim),
@@ -161,6 +185,11 @@ def _compute_shape_metrics(mask_bool: np.ndarray, bbox: tuple[int, int, int, int
             "hull_circularity": 0.0,
             "enc_fill": 0.0,
             "extent": extent,
+            "obb_min": obb_min_fb,
+            "obb_max": obb_max_fb,
+            "obb_extent": extent,
+            "obb_aspect": float(obb_max_fb / max(1.0, obb_min_fb)),
+            "obb_angle": 0.0,
             "eq_r": eq_r,
             "cx": cx,
             "cy": cy,
@@ -172,6 +201,13 @@ def _compute_shape_metrics(mask_bool: np.ndarray, bbox: tuple[int, int, int, int
     hull_area = float(cv2.contourArea(hull))
     hull_perim = float(cv2.arcLength(hull, True))
     (_, _), enc_r = cv2.minEnclosingCircle(all_pts)
+
+    # 회전 불변 OBB 기하 지표 (회전된 카드·마름모 및 45° 대각선 지지대/연결봉 대응)
+    (_, _), (rw_obb, rh_obb), obb_angle = cv2.minAreaRect(all_pts)
+    obb_min = float(min(rw_obb, rh_obb))
+    obb_max = float(max(rw_obb, rh_obb))
+    obb_extent = float(np.clip(area / max(1.0, obb_min * obb_max), 0.0, 1.0))
+    obb_aspect = float(obb_max / max(1.0, obb_min))
 
     solidity = float(np.clip(area / max(hull_area, area, 1.0), 0.0, 1.0))
     circularity = float(np.clip(4.0 * math.pi * area / max(perim * perim, 1.0), 0.0, 1.0))
@@ -186,10 +222,87 @@ def _compute_shape_metrics(mask_bool: np.ndarray, bbox: tuple[int, int, int, int
         "hull_circularity": hull_circularity,
         "enc_fill": enc_fill,
         "extent": extent,
+        "obb_min": obb_min,
+        "obb_max": obb_max,
+        "obb_extent": obb_extent,
+        "obb_aspect": obb_aspect,
+        "obb_angle": float(obb_angle),
         "eq_r": eq_r,
         "cx": cx,
         "cy": cy,
     }
+
+
+def _evaluate_e6_pair(
+    mask_a: np.ndarray,
+    bbox_a: tuple[int, int, int, int],
+    lab_a: np.ndarray,
+    sol_a: float,
+    is_bg_a: bool,
+    mask_b: np.ndarray,
+    bbox_b: tuple[int, int, int, int],
+    lab_b: np.ndarray,
+    sol_b: float,
+    is_bg_b: bool,
+    ci: dict[str, Any],
+    lab_c: np.ndarray,
+    bg_lab: np.ndarray,
+    h: int,
+    w: int,
+) -> tuple[bool, float, str]:
+    """E6: 3D Face-Bevel Extrusion Binding (조건 A) & 금속/기계 3D 구조체 연속성 결합 (조건 B) 판별.
+
+    Returns:
+        `(is_e6, weight, mode)` — mode는 `"E6A"`, `"E6B"`, 또는 `""`.
+    """
+    if is_bg_a or is_bg_b:
+        return False, 0.0, ""
+    if not ci["touch"] or ci["d_min"] > 2.0 or ci["contact_ratio"] < 0.18:
+        return False, 0.0, ""
+
+    l_a, c_a, h_a = _lab_chroma_hue(lab_a)
+    l_b, c_b, h_b = _lab_chroma_hue(lab_b)
+    dl = abs(l_a - l_b)
+    dc = abs(c_a - c_b)
+    dh = _hue_diff_deg(h_a, h_b)
+    min_c = min(c_a, c_b)
+
+    # 국소 union bbox에서 합집합 견고도(solidity_U) 및 배경 누수 비율(bg_leak_ratio) 계산
+    ux1 = max(0, min(bbox_a[0], bbox_b[0]))
+    uy1 = max(0, min(bbox_a[1], bbox_b[1]))
+    ux2 = min(w - 1, max(bbox_a[2], bbox_b[2]))
+    uy2 = min(h - 1, max(bbox_a[3], bbox_b[3]))
+
+    sub_u = mask_a[uy1 : uy2 + 1, ux1 : ux2 + 1] | mask_b[uy1 : uy2 + 1, ux1 : ux2 + 1]
+    area_u = float(sub_u.sum())
+    if area_u <= 0.0:
+        return False, 0.0, ""
+
+    # 조건 A: 3D 면-베벨 압출 결합 (g_p75 상한 제한 없음!)
+    color_keep_a = (dh <= 24.0 and dc <= 24.0) or (min_c <= 15.0 and dc <= 11.0 and dl <= 68.0)
+    if ci["contact_ratio"] >= 0.25 and 8.0 <= dl <= 72.0 and color_keep_a:
+        contours_u, _ = cv2.findContours(
+            sub_u.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+        )
+        if contours_u:
+            hull_u = cv2.convexHull(np.vstack(contours_u))
+            hull_area_u = float(cv2.contourArea(hull_u))
+            solidity_u = float(np.clip(area_u / max(hull_area_u, area_u, 1.0), 0.0, 1.0))
+            if solidity_u >= 0.72 and solidity_u >= min(sol_a, sol_b) - 0.06:
+                w_e6a = 1.90 + ci["contact_ratio"] + 0.25 * solidity_u
+                return True, w_e6a, "E6A"
+
+    # 조건 B: 금속/기계 3D 구조체 연속성 결합 (기어 / 오러리 / 파이프)
+    color_keep_b = (dh <= 28.0 and dc <= 28.0) or (min_c <= 16.0 and dc <= 14.0)
+    if color_keep_b:
+        sub_lab = lab_c[uy1 : uy2 + 1, ux1 : ux2 + 1]
+        de_bg_u = np.linalg.norm(sub_lab - bg_lab[None, None, :], axis=2)
+        bg_leak_ratio = float((sub_u & (de_bg_u < 13.0)).sum()) / max(area_u, 1.0)
+        if bg_leak_ratio < 0.12:
+            w_e6b = 1.80 + ci["contact_ratio"] - 0.5 * bg_leak_ratio
+            return True, w_e6b, "E6B"
+
+    return False, 0.0, ""
 
 
 def _sample_line_coords(
@@ -445,6 +558,8 @@ def enforce_zero_hole_alpha(
     isnet_roi: np.ndarray | None,
     border_touch: tuple[bool, bool, bool, bool],
     decontam_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    *,
+    bg_lab: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """기존 `is_open_frame_3d` 오판을 완전 폐기하고 4조건 True Void Test 기반 구멍 0% 알파를 생성한다.
 
@@ -456,6 +571,7 @@ def enforce_zero_hole_alpha(
         isnet_roi: (rh, rw) float32 IS-Net 전경 확률 [0, 1] 또는 None.
         border_touch: `(touch_l, touch_r, touch_t, touch_b)` 경계 접촉 튜플.
         decontam_fn: 선택적 Post-Decontamination 콜백 `(roi_rgb, alpha_f32) -> rgba_u8`.
+        bg_lab: 선택적 배경 대표 Lab 색 `(3,)` (미제공 시 ROI 외곽 확정 배경 링에서 자동 추정).
 
     Returns:
         `(alpha_use_f32, true_void_mask_bool)`.
@@ -563,12 +679,54 @@ def enforce_zero_hole_alpha(
                     v_true |= h_k
 
     # -------------------------------------------------------------------------
+    # shadow_or_bg 가드 계산 (개체 외부 투영 그림자/배경 삼각형 강제 복원 차단; 내부 닫힌 구멍은 유지)
+    # -------------------------------------------------------------------------
+    shadow_or_bg = np.zeros((rh, rw), dtype=bool)
+    if roi_rgb.ndim == 3 and roi_rgb.shape[2] >= 3:
+        lab_roi_guard = cv2.cvtColor(roi_rgb[:, :, :3], cv2.COLOR_RGB2LAB).astype(np.float32)
+        bg_lab_use: np.ndarray | None = None
+        if bg_lab is not None:
+            bg_lab_use = np.asarray(bg_lab, dtype=np.float32).reshape(3)
+        else:
+            m_ref_u8 = (m_bi_filled if m_bi_filled.any() else m_inst_solid).astype(np.uint8) * 255
+            k_g25 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))
+            k_g7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+            bg_ring_g = (
+                (cv2.dilate(m_ref_u8, k_g25) > 127)
+                & (~(cv2.dilate(m_ref_u8, k_g7) > 127))
+                & (b_a_f < 0.08)
+            )
+            if int(bg_ring_g.sum()) < 15:
+                bg_ring_g = (~m_inst_solid) & (b_a_f < 0.08)
+            if int(bg_ring_g.sum()) < 15:
+                bg_ring_g = b_a_f < 0.08
+            if int(bg_ring_g.sum()) >= 15:
+                bg_lab_use = np.median(lab_roi_guard[bg_ring_g], axis=0).astype(np.float32)
+
+        if bg_lab_use is not None:
+            gray_roi_g = cv2.cvtColor(roi_rgb[:, :, :3], cv2.COLOR_RGB2GRAY)
+            gx_g = cv2.Sobel(gray_roi_g, cv2.CV_32F, 1, 0, ksize=3)
+            gy_g = cv2.Sobel(gray_roi_g, cv2.CV_32F, 0, 1, ksize=3)
+            edge_mag_g = np.hypot(gx_g, gy_g)
+
+            de_bg_g = np.linalg.norm(lab_roi_guard - bg_lab_use[None, None, :], axis=2)
+            c_ab_g = np.hypot(lab_roi_guard[:, :, 1] - 128.0, lab_roi_guard[:, :, 2] - 128.0)
+            l_g = lab_roi_guard[:, :, 0]
+            bg_l_val = float(bg_lab_use[0])
+
+            shadow_or_bg = (
+                (de_bg_g < 16.0)
+                | ((l_g < (bg_l_val - 8.0)) & (c_ab_g < 14.0) & (edge_mag_g < 18.0))
+            )
+
+    # -------------------------------------------------------------------------
     # BiRefNet 파먹힘(survival < 0.62) 0% 복원 vs 정상 FastSAM 내부 코어 보존 하한선
     # -------------------------------------------------------------------------
     if inst_solid_cnt > 0 and survival < 0.62:
         # BiRefNet이 흰 머그컵·하늘·원목 원판 등의 38% 이상을 파먹은 경우:
-        # m_inst_solid 전체(외곽 2px만 GaussianBlur(5,5) 스무딩)를 1차 알파 하한선으로 채택 (v_true 제외)
-        m_inst_keep = (m_inst_solid | (h_all & (~v_true))) & (~v_true) & gate_b
+        # 외부 투영 그림자/배경 삼각형(shadow_or_bg)은 강제 복원에서 제외하되, 내부 닫힌 구멍은 100% 유지!
+        m_inst_no_shadow = boundary_aware_fill_holes(m_inst_solid & (~shadow_or_bg), border_touch)
+        m_inst_keep = (m_inst_no_shadow | (h_all & (~v_true))) & (~v_true) & gate_b
         a_inst_floor = cv2.GaussianBlur(m_inst_keep.astype(np.float32), (5, 5), 0.0)
         if v_true.any():
             a_inst_floor[v_true] = 0.0
@@ -582,7 +740,7 @@ def enforce_zero_hole_alpha(
             bh = int(ys_i.max()) - int(ys_i.min()) + 1
             min_dim = min(bw, bh)
             r_core = 1 if min_dim < 24 else int(np.clip(int(0.03 * min_dim), 2, 4))
-            m_core = _border_aware_erode(m_inst_solid, r_core, border_touch) & (~v_true)
+            m_core = _border_aware_erode(m_inst_solid, r_core, border_touch) & (~v_true) & (~shadow_or_bg)
 
         m_fill = ((h_all & (~v_true)) | m_core) & gate_b
         a_floor = cv2.GaussianBlur(m_fill.astype(np.float32), (3, 3), 0.0)
@@ -602,6 +760,112 @@ def enforce_zero_hole_alpha(
             logger.warning("enforce_zero_hole_alpha 내 decontam_fn 검증 실패(무시): %s", exc)
 
     return alpha_use, v_true
+
+
+def trim_cast_shadow_and_refine_contour(
+    roi_rgb: np.ndarray,
+    alpha_f: np.ndarray,
+    *,
+    bg_lab: np.ndarray | None = None,
+) -> np.ndarray:
+    """개체 최외곽 6~10px 밴드에서 반투명/짙은 바닥 투영 그림자만 선택적으로 0으로 제거한다.
+
+    - 대상: 최외곽 8px 밴드 내 `alpha < 0.85`이면서 저채도(`C_ab < 15`), 배경보다 어둡고(`L < bg_L - 6`),
+      개체 본체 색과 `ΔE > 24`, 경계 그래디언트가 낮은(`edge_mag < 22`) 투영 그림자 픽셀.
+    - 보호: 얇은 3D 테두리·베벨·나뭇가지(강한 에지 또는 본체 코어와 떨어진 얇은 구조체)는 절대 침식 금지.
+    - 불변식: 트리밍 후 원래 전경 내부에 새로 생긴 닫힌 구멍은 100% 복원하여 내부 구멍 0% 유지.
+    """
+    a = _to_unit_float(alpha_f)
+    if a.size == 0 or roi_rgb.ndim < 3 or roi_rgb.shape[2] < 3:
+        return a.copy()
+
+    rh, rw = a.shape[:2]
+    fg_orig = a >= 0.35
+    if not fg_orig.any():
+        return a.copy()
+
+    rgb3 = roi_rgb[:, :, :3]
+    lab_roi = cv2.cvtColor(rgb3, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    # 배경 대표 Lab 추정
+    bg_lab_use: np.ndarray | None = None
+    if bg_lab is not None:
+        bg_lab_use = np.asarray(bg_lab, dtype=np.float32).reshape(3)
+    else:
+        bg_sel = a < 0.05
+        if int(bg_sel.sum()) < 15:
+            bg_sel = a < 0.15
+        if int(bg_sel.sum()) >= 15:
+            bg_lab_use = np.median(lab_roi[bg_sel], axis=0).astype(np.float32)
+        else:
+            border_m = np.zeros((rh, rw), dtype=bool)
+            border_m[:2, :] = True
+            border_m[-2:, :] = True
+            border_m[:, :2] = True
+            border_m[:, -2:] = True
+            if border_m.any():
+                bg_lab_use = np.median(lab_roi[border_m], axis=0).astype(np.float32)
+
+    if bg_lab_use is None:
+        return a.copy()
+
+    # 개체 본체 코어(불투명 영역) 추출 및 대표 Lab 계산
+    core_mask = a >= 0.85
+    if int(core_mask.sum()) < 25:
+        core_mask = a >= 0.70
+    if int(core_mask.sum()) < 15:
+        # 얇은 구조체/반투명 개체만 있는 경우 침식 위험 방지를 위해 원형 보존
+        return a.copy()
+
+    fg_lab_med = np.median(lab_roi[core_mask], axis=0).astype(np.float32)
+
+    # 최외곽 8px 밴드 정의:
+    # 1) 전체 알파 외곽 8px 이내 (~erode(a > 0.05, r=8))
+    # 2) 본체 코어 바로 바깥 10px 이내 (core_edt <= 10.0) -> 본체 없이 뻗은 얇은 나뭇가지/와이어 침식 차단!
+    fg_any = a > 0.05
+    k_band = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))  # radius 8px
+    inner_deep = cv2.erode(fg_any.astype(np.uint8) * 255, k_band) > 127
+    core_edt = ndimage.distance_transform_edt(~core_mask)
+    outer_band = fg_any & (~inner_deep) & (a < 0.85) & (core_edt <= 10.0)
+
+    if not outer_band.any():
+        return a.copy()
+
+    # 에지 강도(얇은 3D 테두리·베벨 보호용)
+    gray_roi = cv2.cvtColor(rgb3, cv2.COLOR_RGB2GRAY)
+    gx = cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3)
+    edge_mag = np.hypot(gx, gy)
+
+    c_ab = np.hypot(lab_roi[:, :, 1] - 128.0, lab_roi[:, :, 2] - 128.0)
+    l_val = lab_roi[:, :, 0]
+    bg_l = float(bg_lab_use[0])
+    de_fg = np.linalg.norm(lab_roi - fg_lab_med[None, None, :], axis=2)
+
+    cast_shadow = (
+        outer_band
+        & (c_ab < 15.0)
+        & (l_val < (bg_l - 6.0))
+        & (de_fg > 24.0)
+        & (edge_mag < 22.0)
+    )
+
+    if not cast_shadow.any():
+        return a.copy()
+
+    out_a = a.copy()
+    out_a[cast_shadow] = 0.0
+
+    # 경계 1px 부드러운 전환 (급격한 계단 완화, 단 0으로 깎인 그림자 영역은 재오염 방지)
+    fg_after = out_a >= 0.35
+    if fg_after.any():
+        # 내부 구멍 0% 불변식 유지: 원래 전경 내부에 새로 생긴 닫힌 구멍은 즉시 복원
+        fg_filled = ndimage.binary_fill_holes(fg_after)
+        new_holes = fg_filled & (~fg_after) & fg_orig
+        if new_holes.any():
+            out_a[new_holes] = np.maximum(out_a[new_holes], a[new_holes])
+
+    return np.clip(out_a, 0.0, 1.0).astype(np.float32)
 
 
 # =============================================================================
@@ -832,6 +1096,49 @@ def filter_megablobs_and_collapse_parts(
     rejected = [False] * n
     flat_bg_rejected = [False] * n
 
+    # 각 후보의 배경 유사 여부 사전 계산 (E6 3D 구조체 면제 판정용)
+    is_bg_like_arr: list[bool] = []
+    for i in range(n):
+        de_bg_i = float(np.linalg.norm(items[i]["lab"] - bg_lab))
+        ied_i = _compute_inner_edge_density(items[i]["mask"], items[i]["bbox"], edges_c)
+        ar_i = float(items[i]["area"]) / img_area
+        is_bg_like_arr.append((de_bg_i < 15.0 and ied_i < 0.035) or (de_bg_i < 12.0 and ar_i > 0.12))
+
+    def _is_e6_exempt_pair(idx_a: int, idx_b: int, ci_pre: dict[str, Any] | None = None) -> bool:
+        """두 서브마스크가 E6(3D 상단+베벨 / 금속 3D 구조체) 결합 쌍이면 True 반환 (Phase 0 기각 면제)."""
+        ci_use = ci_pre
+        if ci_use is None:
+            ci_use = _pair_contact_and_interface(
+                items[idx_a]["mask"],
+                items[idx_a]["bbox"],
+                metrics[idx_a]["perim"],
+                items[idx_b]["mask"],
+                items[idx_b]["bbox"],
+                metrics[idx_b]["perim"],
+                grad_mag,
+                lab_c,
+                h,
+                w,
+            )
+        ok_e6, _, _ = _evaluate_e6_pair(
+            items[idx_a]["mask"],
+            items[idx_a]["bbox"],
+            items[idx_a]["lab"],
+            metrics[idx_a]["solidity"],
+            is_bg_like_arr[idx_a],
+            items[idx_b]["mask"],
+            items[idx_b]["bbox"],
+            items[idx_b]["lab"],
+            metrics[idx_b]["solidity"],
+            is_bg_like_arr[idx_b],
+            ci_use,
+            lab_c,
+            bg_lab,
+            h,
+            w,
+        )
+        return ok_e6
+
     def _bbox_overlap_area(b1: tuple[int, int, int, int], b2: tuple[int, int, int, int]) -> int:
         ix1 = max(b1[0], b2[0])
         iy1 = max(b1[1], b2[1])
@@ -866,10 +1173,10 @@ def filter_megablobs_and_collapse_parts(
         x1_b, y1_b, x2_b, y2_b = b_big
         m_bool = items[i]["mask"]
 
-        # 1) 초거대 마스크 (> 0.42) 무조건 기각
-        if area_ratio > 0.42:
+        # 1) 초거대 마스크 (> 0.45, 진짜 책상 바닥/전체 배경) 무조건 기각
+        if area_ratio > 0.45:
             rejected[i] = True
-            logger.debug("Phase 0 초거대 Mega-Blob 기각 (>0.42): idx=%d ratio=%.3f", i, area_ratio)
+            logger.debug("Phase 0 초거대 Mega-Blob 기각 (>0.45): idx=%d ratio=%.3f", i, area_ratio)
             continue
 
         # 2) 외곽 2변 이상 접촉 + 면적 > 0.24 테이블/배경 포함 거대 마스크 무조건 기각
@@ -985,6 +1292,9 @@ def filter_megablobs_and_collapse_parts(
                     inter_ab = _mask_inter(a, b)
                     union_ab = aa + ab - float(inter_ab)
                     if (float(inter_ab) / max(union_ab, 1.0)) < 0.08:
+                        # E6로 결합되는 3D 상단+베벨/구조체 쌍은 Phase 0 과대 블롭 기각에서 면제
+                        if _is_e6_exempt_pair(a, b):
+                            continue
                         has_two_indep = True
                         break
             if has_two_indep:
@@ -1035,6 +1345,10 @@ def filter_megablobs_and_collapse_parts(
                 union_ab = aa + ab - float(inter_ab)
                 iou_ab = float(inter_ab) / max(union_ab, 1.0)
                 if iou_ab >= 0.08:
+                    continue
+
+                # E6(3D 상단면+측면 베벨 / 금속 3D 구조체) 쌍은 단일 3D 입체 개체이므로 기각 면제
+                if _is_e6_exempt_pair(a, b):
                     continue
 
                 ly, lx = _sample_line_coords(meta_a["cx"], meta_a["cy"], meta_b["cx"], meta_b["cy"], h, w, step_px=2.0)
@@ -1125,7 +1439,7 @@ def filter_megablobs_and_collapse_parts(
             )
             if (float(inter) / max(ca, 1.0)) >= 0.72:
                 merged_m = host["mask"] | cm
-                if (float(merged_m.sum()) / img_area) > 0.42:
+                if (float(merged_m.sum()) / img_area) > 0.45:
                     continue
                 # 색상 ΔE와 무관하게 호스트에 즉시 흡수
                 host["mask"] = merged_m
@@ -1232,13 +1546,22 @@ def build_gestalt_affinity_groups(
             (sm["circularity"] >= 0.60 and sm["hull_circularity"] >= 0.82 and aspect_min_max >= 0.72)
             or (sm["hull_circularity"] >= 0.86 and sm["enc_fill"] >= 0.58 and aspect_min_max >= 0.75)
         )
-        # 독립 직사각형 폴라로이드 판별
+        # 회전 불변 OBB 기반 독립 직사각형 폴라로이드/카드 판별
         is_rect = (
-            sm["extent"] >= 0.76
-            and sm["solidity"] >= 0.88
-            and 0.55 <= (float(bw) / float(max(1, bh))) <= 1.85
+            (sm["obb_extent"] >= 0.78 or sm["extent"] >= 0.76)
+            and sm["solidity"] >= 0.86
+            and sm["obb_aspect"] <= 2.1
             and area_ratio >= 0.006
             and green_ratio < 0.18
+        )
+        # 회전된 마름모/사변형/아이소메트릭 평면 타일 판별
+        is_diamond_or_quad = (
+            sm["solidity"] >= 0.84
+            and (
+                (0.42 <= sm["extent"] <= 0.75 and sm["obb_extent"] >= 0.70 and sm["obb_aspect"] <= 2.6)
+                or (sm["obb_extent"] >= 0.72 and sm["obb_aspect"] <= 2.4 and sm["extent"] < 0.76)
+            )
+            and area_ratio >= 0.004
         )
         # 독립 화분 본체 판별
         is_pot_body = (
@@ -1247,10 +1570,22 @@ def build_gestalt_affinity_groups(
             and area_ratio >= 0.004
             and 0.45 <= (float(bw) / float(max(1, bh))) <= 2.2
         )
-        # 가늘고 긴 지지대/기둥 판별 (데스크 램프 기둥/팔 등)
+        # 회전 불변 OBB 기반 가늘고 긴 지지대/기둥/45° 대각선 연결봉 판별
         is_slender_support = (
             (min(bw, bh) <= max(28, int(0.12 * min(h, w))) and aspect_max_min >= 2.0)
             or aspect_max_min >= 3.2
+            or (
+                sm["obb_min"] <= max(32.0, 0.12 * float(min(h, w)))
+                and sm["obb_aspect"] >= 2.4
+                and sm["obb_extent"] >= 0.40
+            )
+            or (sm["obb_aspect"] >= 3.4 and sm["obb_extent"] >= 0.38)
+        )
+        # 배경 유사 조각 여부 (E6 조건 B 배경 패치 차단용)
+        de_bg_node = float(np.linalg.norm(med_lab - margin_bg_lab))
+        inner_edge_node = _compute_inner_edge_density(m, bbox, edges_c)
+        is_bg_like = (de_bg_node < 15.0 and inner_edge_node < 0.035) or (
+            de_bg_node < 12.0 and area_ratio > 0.12
         )
 
         norm_nodes.append(
@@ -1279,8 +1614,10 @@ def build_gestalt_affinity_groups(
                 "aspect_max_min": aspect_max_min,
                 "is_circular": is_circular,
                 "is_rect": is_rect,
+                "is_diamond_or_quad": is_diamond_or_quad,
                 "is_pot_body": is_pot_body,
                 "is_slender_support": is_slender_support,
+                "is_bg_like": is_bg_like,
             }
         )
 
@@ -1467,6 +1804,29 @@ def build_gestalt_affinity_groups(
                 semantic_cuts.add(_pair_key(i, j))
                 continue
 
+            # E6: 3D Face-Bevel Extrusion Binding & 금속/기계 3D 구조체 연속성 결합
+            # (Cut-4 / Cut-3 평가 이전에 선제 평가하여 Hard-Cut을 우회하고 동일 3D 입체 개체로 강결합)
+            is_e6, w_e6, _ = _evaluate_e6_pair(
+                mi,
+                bi,
+                lab_i,
+                fi["solidity"],
+                fi["is_bg_like"],
+                mj,
+                bj,
+                lab_j,
+                fj["solidity"],
+                fj["is_bg_like"],
+                ci,
+                lab_c,
+                margin_bg_lab,
+                h,
+                w,
+            )
+            if is_e6:
+                phase1_edges.append((w_e6, "E6", i, j, None))
+                continue
+
             # E3 화분+식물 수직 결합 확인 (Cut-3 대상에서 보호)
             e3_res = _check_e3_pot_plant(i, j, ci)
 
@@ -1622,7 +1982,7 @@ def build_gestalt_affinity_groups(
 
     e1_e4_nodes: set[int] = set()
     for _, etype, u, v, _ in phase1_edges:
-        if etype in ("E1", "E4"):
+        if etype in ("E1", "E4", "E6"):
             e1_e4_nodes.add(u)
             e1_e4_nodes.add(v)
 

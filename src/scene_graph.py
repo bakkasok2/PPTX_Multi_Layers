@@ -831,6 +831,21 @@ def _build_edges_and_plan(
 # =============================================================================
 
 
+def _lazy_geom_helpers():
+    """`ui_card_extractor`의 기하 분류 및 로컬 마스크 헬퍼를 지연 임포트한다."""
+    try:
+        from src.ui_card_extractor import (
+            _extract_local_object_mask,
+            classify_object_geometry,
+        )
+    except ImportError:
+        from ui_card_extractor import (
+            _extract_local_object_mask,
+            classify_object_geometry,
+        )
+    return classify_object_geometry, _extract_local_object_mask
+
+
 def _compute_rim_and_edge_maps(
     img_rgb: np.ndarray,
     text_mask_u8: np.ndarray,
@@ -842,8 +857,10 @@ def _compute_rim_and_edge_maps(
     lab = cv2.cvtColor(blur, cv2.COLOR_RGB2LAB).astype(np.float32)
     hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
 
-    sx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-    sy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    sx = np.abs(gx)
+    sy = np.abs(gy)
 
     # 밝은 반투명 림 응답 R_rim: 국소 평균보다 밝은 얇은 테두리 + 높은 휘도
     l_ch = lab[:, :, 0]
@@ -877,6 +894,8 @@ def _compute_rim_and_edge_maps(
         "gray": gray,
         "lab": lab,
         "hsv": hsv,
+        "gx": gx,
+        "gy": gy,
         "sx": sx,
         "sy": sy,
         "sx_clean": sx_clean,
@@ -1067,8 +1086,13 @@ def _snap_host_rect_around_cluster(
     maps: dict[str, np.ndarray],
     h: int,
     w: int,
+    *,
+    fastsam_raw: Any = None,
+    text_mask_u8: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """텍스트 클러스터 바깥쪽으로 방향성 Sobel + R_rim + Lab ΔE를 이용해 호스트 사각 경계를 스냅한다."""
+    """텍스트 클러스터 바깥쪽으로 방향성 Sobel + R_rim + Lab ΔE를 이용해 호스트 사각 경계를 스냅하고,
+    로컬 객체 마스크 기하 분류(`geom_type`, `quad_init`, `rotation_deg`) 및 폴라로이드 프레임 보호를 수행한다.
+    """
     tx1, ty1, tx2, ty2 = cluster["x1"], cluster["y1"], cluster["x2"], cluster["y2"]
     tw, th = max(1, tx2 - tx1), max(1, ty2 - ty1)
     cy_ratio = cluster["cy"] / float(h)
@@ -1194,6 +1218,86 @@ def _snap_host_rect_around_cluster(
                 else:
                     run = 0
 
+    # [v7.0] 로컬 객체 마스크 기하 분류(마름모·회전 사각형·원근 사변형·원형) + 폴라로이드 프레임 보호
+    geom_type = "axis_rect"
+    quad_init_list: list[list[float]] | None = None
+    rotation_deg = 0.0
+
+    try:
+        classify_object_geometry, _extract_local_object_mask = _lazy_geom_helpers()
+        snap_area = max(1, (x2 - x1) * (y2 - y1))
+        img_area = float(h * w)
+        anchor_area = max(1, (tx2 - tx1) * (ty2 - ty1))
+        polaroid_ginfo: dict[str, Any] | None = None
+
+        # 폴라로이드 프레임 보호 (s11 등): 텍스트가 하단 캡션 띠에 갇혔을 때
+        # FastSAM에서 전체 폴라로이드 외곽 마스크가 rotated_rect_or_quad로 탐지되면 전체 프레임을 quad_init으로 채택
+        if fastsam_raw and not is_top_band and not is_bot_band:
+            best_pol_sc = 0.0
+            for item in fastsam_raw:
+                fm = item[0] if isinstance(item, (tuple, list)) else item
+                if not isinstance(fm, np.ndarray) or fm.shape[:2] != (h, w):
+                    continue
+                fm_b = fm > 127
+                f_area = int(fm_b.sum())
+                area_r = f_area / img_area
+                if area_r < 0.012 or area_r > 0.35:
+                    continue
+                cov_t = float(fm_b[ty1:ty2, tx1:tx2].sum()) / float(anchor_area)
+                if cov_t < 0.65:
+                    continue
+                if f_area < int(snap_area * 1.45) or f_area > int(snap_area * 9.0):
+                    continue
+                ys_f, xs_f = np.where(fm_b)
+                if len(xs_f) < 400:
+                    continue
+                fy1, fy2 = int(ys_f.min()), int(ys_f.max()) + 1
+                fx1, fx2 = int(xs_f.min()), int(xs_f.max()) + 1
+                fw_f, fh_f = fx2 - fx1, fy2 - fy1
+                if fw_f > int(w * 0.55) or fh_f > int(h * 0.65):
+                    continue
+                # 캡션 띠 위쪽으로 확장되는 폴라로이드 프레임 형태 확인
+                if (y1 - fy1) < max(24, int(th * 0.8)):
+                    continue
+                g_pol = classify_object_geometry(fm_b.astype(np.uint8) * 255)
+                if g_pol.get("geom_type") == "rotated_rect_or_quad" and float(g_pol.get("iou_quad", 0.0)) >= 0.84:
+                    sc_p = float(g_pol["iou_quad"]) * cov_t
+                    if sc_p > best_pol_sc:
+                        best_pol_sc = sc_p
+                        polaroid_ginfo = g_pol
+
+        if polaroid_ginfo is not None and polaroid_ginfo.get("quad_init") is not None:
+            ginfo = polaroid_ginfo
+        else:
+            # 일반 로컬 마스크 추출 (FastSAM 우선 -> Lab CC 폴백)
+            dummy_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+            local_mask = _extract_local_object_mask(
+                dummy_rgb,
+                maps,
+                (x1, y1, x2, y2),
+                anchor_bbox=(tx1, ty1, tx2, ty2),
+                solid_text_mask=text_mask_u8,
+                fastsam_raw=fastsam_raw,
+            )
+            ginfo = classify_object_geometry(local_mask) if local_mask is not None else None
+
+        if isinstance(ginfo, dict):
+            geom_type = str(ginfo.get("geom_type", "axis_rect"))
+            rotation_deg = float(ginfo.get("angle_deg", 0.0))
+            q_arr = ginfo.get("quad_init")
+            if q_arr is not None:
+                q_np = np.asarray(q_arr, dtype=np.float32).reshape(4, 2)
+                quad_init_list = [[round(float(px), 2), round(float(py), 2)] for px, py in q_np]
+                if geom_type in ("diamond", "rotated_rect_or_quad"):
+                    qx1 = max(0, int(np.floor(float(q_np[:, 0].min()))))
+                    qy1 = max(0, int(np.floor(float(q_np[:, 1].min()))))
+                    qx2 = min(w, int(np.ceil(float(q_np[:, 0].max()))))
+                    qy2 = min(h, int(np.ceil(float(q_np[:, 1].max()))))
+                    if (qx2 - qx1) >= 16 and (qy2 - qy1) >= 16:
+                        x1, y1, x2, y2 = qx1, qy1, qx2, qy2
+    except Exception as exc:
+        logger.debug("로컬 기하 분류 스킵(기본 axis_rect 유지): %s", exc)
+
     return {
         "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
         "x1": int(x1),
@@ -1208,6 +1312,9 @@ def _snap_host_rect_around_cluster(
         },
         "rim_score": round(rim_score, 2),
         "rim_min": round(rim_top3_min, 2),
+        "geom_type": geom_type,
+        "quad_init": quad_init_list,
+        "rotation_deg": round(rotation_deg, 2),
     }
 
 
@@ -1360,13 +1467,14 @@ def _has_real_card_container(
     w: int,
     rim_score: float = 0.0,
     rim_min: float = 0.0,
+    quad_init: Any = None,
+    geom_type: str | None = None,
 ) -> tuple[bool, float, int]:
     """텍스트 주변에 실제로 시각적 카드/타일/유리바/테두리 박스가 존재하는지 4변 독립 검증한다.
 
-    각 4변(상·하·좌·우)마다 독립적으로 (a) 내부-외부 Lab 색차(de_side >= 9.0) 또는
-    (b) 연속 테두리/베벨/림(cov >= 0.50)이 존재하는지 측정해, 최소 3변 이상에서
-    실제 경계가 확인될 때만 진짜 카드로 인정한다.
-    (배경 위 맨 텍스트가 인접 코인/금색바 1변만 스쳐 생기는 가짜 사각 카드 환각을 100% 차단!)
+    - `quad_init`이 있고 `geom_type in ("diamond", "rotated_rect_or_quad")`이면 AABB 4변 대신
+      `quad_init`의 4개 실제 빗변 스트립에서 Lab 색차(`de_s >= 13.0`) 또는 방향성 에지(`|∇I · n_k| >= 28.0`)를 검증한다.
+    - 그 외는 기존 AABB 4변 독립 검증을 수행한다.
     """
     bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
     lab = maps["lab"]
@@ -1374,48 +1482,109 @@ def _has_real_card_container(
     sx = maps["sx_clean"]
     r_rim = maps["r_rim"]
 
-    ix1, iy1 = min(bx2 - 1, bx1 + 4), min(by2 - 1, by1 + 4)
-    ix2, iy2 = max(ix1 + 1, bx2 - 4), max(iy1 + 1, by2 - 4)
-    in_nt = text_mask_u8[iy1:iy2, ix1:ix2] < 127
-    if int(in_nt.sum()) < 25:
-        return False, 0.0, 0
-    in_med = np.median(lab[iy1:iy2, ix1:ix2][in_nt], axis=0)
+    use_quad_sides = (
+        quad_init is not None
+        and geom_type in ("diamond", "rotated_rect_or_quad")
+    )
 
-    pad_m = max(4, min(14, int(min(bw, bh) * 0.12)))
-    side_specs = [
-        # (name, edge_band_slice, outer_slice, is_horiz)
-        ("top", (max(0, by1 - 2), min(h, by1 + 3), bx1 + pad_m, bx2 - pad_m), (max(0, by1 - 20), max(0, by1 - 5), bx1, bx2), True),
-        ("bot", (max(0, by2 - 3), min(h, by2 + 2), bx1 + pad_m, bx2 - pad_m), (min(h, by2 + 5), min(h, by2 + 20), bx1, bx2), True),
-        ("left", (by1 + pad_m, by2 - pad_m, max(0, bx1 - 2), min(w, bx1 + 3)), (by1, by2, max(0, bx1 - 20), max(0, bx1 - 5)), False),
-        ("right", (by1 + pad_m, by2 - pad_m, max(0, bx2 - 3), min(w, bx2 + 2)), (by1, by2, min(w, bx2 + 5), min(w, bx2 + 20)), False),
-    ]
+    if use_quad_sides:
+        q_np = np.asarray(quad_init, dtype=np.float32).reshape(4, 2)
+        poly_m = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(poly_m, [np.round(q_np).astype(np.int32)], 255)
+        in_nt_q = (poly_m > 127) & (text_mask_u8 < 127)
+        if int(in_nt_q.sum()) < 25:
+            return False, 0.0, 0
+        in_med = np.median(lab[in_nt_q], axis=0)
 
-    valid_sides = 0
-    side_des: list[float] = []
-    for _sname, (ey1, ey2, ex1, ex2), (oy1, oy2, ox1, ox2), is_h in side_specs:
-        # (a) 해당 변 바깥 스트립과의 Lab 색차
-        de_s = 0.0
-        if oy2 > oy1 and ox2 > ox1:
-            ont = text_mask_u8[oy1:oy2, ox1:ox2] < 127
-            if int(ont.sum()) >= 20:
-                out_med = np.median(lab[oy1:oy2, ox1:ox2][ont], axis=0)
+        gx_map = maps.get("gx")
+        gy_map = maps.get("gy")
+        if gx_map is None or gy_map is None:
+            gx_map = cv2.Sobel(maps["gray"], cv2.CV_32F, 1, 0, ksize=3)
+            gy_map = cv2.Sobel(maps["gray"], cv2.CV_32F, 0, 1, ksize=3)
+
+        centroid = np.mean(q_np, axis=0)
+        valid_sides = 0
+        side_des: list[float] = []
+        for k in range(4):
+            pa = q_np[k].astype(np.float64)
+            pb = q_np[(k + 1) % 4].astype(np.float64)
+            lk = max(1.0, float(np.linalg.norm(pb - pa)))
+            tk = (pb - pa) / lk
+            nk = np.array([tk[1], -tk[0]], dtype=np.float64)
+            mid_k = 0.5 * (pa + pb)
+            if float(np.dot(mid_k - centroid, nk)) < 0.0:
+                nk = -nk
+
+            m_s = max(14, min(40, int(round(lk / 3.0))))
+            s_vals = np.linspace(0.12, 0.88, m_s)
+            pts = pa[None, :] + s_vals[:, None] * (pb - pa)[None, :]
+
+            # (a) 빗변 바깥쪽 스트립(+4..+16px) Lab 색차
+            t_out = np.array([5.0, 9.0, 13.0, 16.0], dtype=np.float64)
+            ox = np.clip(np.round(pts[:, 0:1] + t_out[None, :] * nk[0]).astype(np.int32), 0, w - 1)
+            oy = np.clip(np.round(pts[:, 1:2] + t_out[None, :] * nk[1]).astype(np.int32), 0, h - 1)
+            ont = text_mask_u8[oy, ox] < 127
+            de_s = 0.0
+            if int(ont.sum()) >= 12:
+                out_med = np.median(lab[oy, ox][ont], axis=0)
                 de_s = float(np.linalg.norm(in_med - out_med))
-        side_des.append(de_s)
+            side_des.append(de_s)
 
-        # (b) 해당 변의 연속 에지/림 비율 (가죽/나무 미세 노이즈 16~25 제외, 진짜 직선 경계 >= 32.0만 인정)
-        edge_ok = False
-        if ey2 > ey1 and ex2 > ex1:
-            e_map = sy if is_h else sx
-            band_e = np.maximum(e_map[ey1:ey2, ex1:ex2], r_rim[ey1:ey2, ex1:ex2] * 1.5)
-            band_t = text_mask_u8[ey1:ey2, ex1:ex2] < 127
-            if band_e.size > 0:
-                axis = 0 if is_h else 1
-                line_max = np.max(band_e * band_t, axis=axis)
-                if float(np.mean(line_max >= 32.0)) >= 0.55:
-                    edge_ok = True
+            # (b) 빗변 위(±2px) 방향성 에지 |∇I · n_k| >= 28.0 검증
+            t_band = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float64)
+            ex = np.clip(np.round(pts[:, 0:1] + t_band[None, :] * nk[0]).astype(np.int32), 0, w - 1)
+            ey = np.clip(np.round(pts[:, 1:2] + t_band[None, :] * nk[1]).astype(np.int32), 0, h - 1)
+            g_dir = np.abs(gx_map[ey, ex] * nk[0] + gy_map[ey, ex] * nk[1])
+            band_e = np.maximum(g_dir, r_rim[ey, ex] * 1.5)
+            band_t = (text_mask_u8[ey, ex] < 127).astype(np.float32)
+            line_max = np.max(band_e * band_t, axis=1)
+            edge_ok = float(np.mean(line_max >= 28.0)) >= 0.50
 
-        if de_s >= 13.0 or edge_ok:
-            valid_sides += 1
+            if de_s >= 13.0 or edge_ok:
+                valid_sides += 1
+    else:
+        ix1, iy1 = min(bx2 - 1, bx1 + 4), min(by2 - 1, by1 + 4)
+        ix2, iy2 = max(ix1 + 1, bx2 - 4), max(iy1 + 1, by2 - 4)
+        in_nt = text_mask_u8[iy1:iy2, ix1:ix2] < 127
+        if int(in_nt.sum()) < 25:
+            return False, 0.0, 0
+        in_med = np.median(lab[iy1:iy2, ix1:ix2][in_nt], axis=0)
+
+        pad_m = max(4, min(14, int(min(bw, bh) * 0.12)))
+        side_specs = [
+            # (name, edge_band_slice, outer_slice, is_horiz)
+            ("top", (max(0, by1 - 2), min(h, by1 + 3), bx1 + pad_m, bx2 - pad_m), (max(0, by1 - 20), max(0, by1 - 5), bx1, bx2), True),
+            ("bot", (max(0, by2 - 3), min(h, by2 + 2), bx1 + pad_m, bx2 - pad_m), (min(h, by2 + 5), min(h, by2 + 20), bx1, bx2), True),
+            ("left", (by1 + pad_m, by2 - pad_m, max(0, bx1 - 2), min(w, bx1 + 3)), (by1, by2, max(0, bx1 - 20), max(0, bx1 - 5)), False),
+            ("right", (by1 + pad_m, by2 - pad_m, max(0, bx2 - 3), min(w, bx2 + 2)), (by1, by2, min(w, bx2 + 5), min(w, bx2 + 20)), False),
+        ]
+
+        valid_sides = 0
+        side_des = []
+        for _sname, (ey1, ey2, ex1, ex2), (oy1, oy2, ox1, ox2), is_h in side_specs:
+            # (a) 해당 변 바깥 스트립과의 Lab 색차
+            de_s = 0.0
+            if oy2 > oy1 and ox2 > ox1:
+                ont = text_mask_u8[oy1:oy2, ox1:ox2] < 127
+                if int(ont.sum()) >= 20:
+                    out_med = np.median(lab[oy1:oy2, ox1:ox2][ont], axis=0)
+                    de_s = float(np.linalg.norm(in_med - out_med))
+            side_des.append(de_s)
+
+            # (b) 해당 변의 연속 에지/림 비율 (가죽/나무 미세 노이즈 16~25 제외, 진짜 직선 경계 >= 32.0만 인정)
+            edge_ok = False
+            if ey2 > ey1 and ex2 > ex1:
+                e_map = sy if is_h else sx
+                band_e = np.maximum(e_map[ey1:ey2, ex1:ex2], r_rim[ey1:ey2, ex1:ex2] * 1.5)
+                band_t = text_mask_u8[ey1:ey2, ex1:ex2] < 127
+                if band_e.size > 0:
+                    axis = 0 if is_h else 1
+                    line_max = np.max(band_e * band_t, axis=axis)
+                    if float(np.mean(line_max >= 32.0)) >= 0.55:
+                        edge_ok = True
+
+            if de_s >= 13.0 or edge_ok:
+                valid_sides += 1
 
     # 전역 배경 대표색과의 비교: 배경 위 맨 텍스트가 인접 카드 1~2변만 스쳐 통과하는 현상 차단
     margin_samples = np.concatenate(
@@ -1464,6 +1633,13 @@ def _classify_ui_host(
     cy_ratio = (by1 + by2) * 0.5 / float(h)
     rim_score = float(snap["rim_score"])
     rim_min = float(snap.get("rim_min", 0.0))
+    geom_type = str(snap.get("geom_type") or "axis_rect")
+    quad_init = snap.get("quad_init")
+    rotation_deg = float(snap.get("rotation_deg", 0.0))
+
+    # [v7.0] 원형/타원형(ellipse_circle)으로 판정된 객체는 사각 UI 카드로 절단 금지
+    if geom_type == "ellipse_circle":
+        return None
 
     # [v5.2 핵심 가드 1] 원형 숫자 메달/배지("1","2","3" 등 단일 숫자)는 사각 ui_tile_3d가 아닌 3D/원형 소품(diorama_prop)으로 보존
     joined_txt = str(cluster.get("text_preview") or "").replace("/", "").strip()
@@ -1512,7 +1688,18 @@ def _classify_ui_host(
 
     # [v5.2 핵심 가드 2] 배경 위 맨 텍스트(floating bare text)에 가짜 사각 카드가 환각 생성되는 것을 원천 차단
     has_container, de_io, border_sides = _has_real_card_container(
-        bx1, by1, bx2, by2, maps, text_mask_u8, h, w, rim_score=rim_score, rim_min=rim_min
+        bx1,
+        by1,
+        bx2,
+        by2,
+        maps,
+        text_mask_u8,
+        h,
+        w,
+        rim_score=rim_score,
+        rim_min=rim_min,
+        quad_init=quad_init,
+        geom_type=geom_type,
     )
     if not has_container:
         return None
@@ -1528,6 +1715,12 @@ def _classify_ui_host(
     else:
         med_s, med_l, std_l = 40.0, 150.0, 20.0
 
+    geom_attrs: dict[str, Any] = {
+        "geom_type": geom_type,
+        "quad_init": quad_init,
+        "rotation_deg": round(rotation_deg, 2),
+    }
+
     # 1) ui_glass_bar: 상단(cy < 0.25H) 가로 반투명 유리 제목바 (w/h >= 2.2, 어두운 배경 위 맨 텍스트 오탐 차단 위해 med_l >= 75)
     if cy_ratio < 0.25 and aspect >= 2.2 and med_l >= 75.0 and (bw >= int(w * 0.24) or rim_score >= 6.0):
         return {
@@ -1541,6 +1734,7 @@ def _classify_ui_host(
                 "grid_group": None,
                 "pointer_dir": None,
                 "rim_score": rim_score,
+                **geom_attrs,
             },
         }
 
@@ -1574,6 +1768,7 @@ def _classify_ui_host(
                 "pointer_dir": None,
                 "med_sat": round(med_s, 1),
                 "med_L": round(med_l, 1),
+                **geom_attrs,
             },
         }
 
@@ -1614,11 +1809,13 @@ def _classify_ui_host(
                 "rim_score": rim_score,
                 "rim_min": rim_min,
                 "tail_score": tail_score,
+                **geom_attrs,
             },
         }
 
     # 4) ui_tile_3d: 3D 입체 사각 타일 / 소형 라벨 타일
-    bevel_y2 = min(h, by2 + 6)
+    # 마름모/회전 사변형은 추출기 Stage C가 하향 빗변 베벨을 직접 확장하므로 하드 패딩(+6) 생략!
+    bevel_y2 = by2 if geom_type in ("diamond", "rotated_rect_or_quad") else min(h, by2 + 6)
     return {
         "kind": "ui_tile_3d",
         "semantic_type": "ui_tile_3d",
@@ -1635,6 +1832,7 @@ def _classify_ui_host(
             "med_sat": round(med_s, 1),
             "med_L": round(med_l, 1),
             "std_L": round(std_l, 1),
+            **geom_attrs,
         },
     }
 
@@ -2408,6 +2606,12 @@ def _detect_diorama_base_and_props(
 
     num, labels, stats, _ = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
     img_area = float(h * w)
+    lab_map = maps["lab"]
+    try:
+        classify_object_geometry, _ = _lazy_geom_helpers()
+    except Exception:
+        classify_object_geometry = None
+
     for cid in range(1, num):
         area = int(stats[cid, cv2.CC_STAT_AREA])
         area_r = area / img_area
@@ -2417,6 +2621,24 @@ def _detect_diorama_base_and_props(
         py = int(stats[cid, cv2.CC_STAT_TOP])
         pw = int(stats[cid, cv2.CC_STAT_WIDTH])
         ph = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        p_attrs: dict[str, Any] = {"area_ratio": round(area_r, 4)}
+
+        # 텍스트 없는 마름모/회전 사변형 도형 -> ui_tile_3d 승격 후보 판정
+        if classify_object_geometry is not None:
+            comp_mask = (labels == cid).astype(np.uint8) * 255
+            g_prop = classify_object_geometry(comp_mask)
+            g_type = str(g_prop.get("geom_type", "freeform_3d"))
+            if g_type in ("diamond", "rotated_rect_or_quad") and float(g_prop.get("iou_quad", 0.0)) >= 0.86:
+                comp_lab = lab_map[labels == cid]
+                lab_std = float(np.mean(np.std(comp_lab, axis=0))) if comp_lab.size > 0 else 999.0
+                if lab_std < 45.0 and g_prop.get("quad_init") is not None:
+                    q_np = np.asarray(g_prop["quad_init"], dtype=np.float32).reshape(4, 2)
+                    p_attrs["_promote_to_ui_tile"] = True
+                    p_attrs["geom_type"] = g_type
+                    p_attrs["quad_init"] = [[round(float(qx), 2), round(float(qy), 2)] for qx, qy in q_np]
+                    p_attrs["rotation_deg"] = round(float(g_prop.get("angle_deg", 0.0)), 2)
+                    p_attrs["lab_std"] = round(lab_std, 2)
+
         props.append(
             {
                 "id": f"n_diorama_prop_{len(props)}",
@@ -2424,7 +2646,7 @@ def _detect_diorama_base_and_props(
                 "semantic_type": "diorama_prop",
                 "level": 2,
                 "bbox": [px, py, pw, ph],
-                "attrs": {"area_ratio": round(area_r, 4)},
+                "attrs": p_attrs,
             }
         )
 
@@ -2644,7 +2866,9 @@ def _build_scene_3d_graph(
 
     kind_counters: dict[str, int] = defaultdict(int)
     for c_idx, cluster in enumerate(clusters):
-        snap = _snap_host_rect_around_cluster(cluster, maps, h, w)
+        snap = _snap_host_rect_around_cluster(
+            cluster, maps, h, w, fastsam_raw=fastsam_raw, text_mask_u8=text_mask_u8
+        )
         ui_info = _classify_ui_host(cluster, snap, maps, text_mask_u8, h, w)
         tc_id = f"n_text_cluster_{c_idx}"
         host_id: str | None = None
@@ -2704,6 +2928,44 @@ def _build_scene_3d_graph(
     diorama_base, diorama_props = _detect_diorama_base_and_props(
         img_rgb, maps, ui_nodes, ambient_nodes, fastsam_raw, isnet_prob, h, w
     )
+
+    # 3-B) 텍스트 없는 마름모/회전 사변형 diorama_prop -> ui_tile_3d 승격
+    kept_props: list[dict[str, Any]] = []
+    for prop in diorama_props:
+        p_attrs = prop.get("attrs") or {}
+        if p_attrs.get("_promote_to_ui_tile") and p_attrs.get("quad_init") is not None:
+            q_np = np.asarray(p_attrs["quad_init"], dtype=np.float32).reshape(4, 2)
+            qx1 = max(0, int(np.floor(float(q_np[:, 0].min()))))
+            qy1 = max(0, int(np.floor(float(q_np[:, 1].min()))))
+            qx2 = min(w, int(np.ceil(float(q_np[:, 0].max()))))
+            qy2 = min(h, int(np.ceil(float(q_np[:, 1].max()))))
+            nid = f"n_ui_tile_3d_{kind_counters['ui_tile_3d']}"
+            kind_counters["ui_tile_3d"] += 1
+            promoted_tile = {
+                "id": nid,
+                "kind": "ui_tile_3d",
+                "semantic_type": "ui_tile_3d",
+                "level": 2,
+                "bbox": [qx1, qy1, max(2, qx2 - qx1), max(2, qy2 - qy1)],
+                "attrs": {
+                    "text_indices": [],
+                    "material": "matte_tile",
+                    "grid_group": None,
+                    "pointer_dir": None,
+                    "grid_row": None,
+                    "grid_col": None,
+                    "is_amodal_interpolated": False,
+                    "geom_type": str(p_attrs["geom_type"]),
+                    "quad_init": p_attrs["quad_init"],
+                    "rotation_deg": float(p_attrs.get("rotation_deg", 0.0)),
+                    "promoted_from_diorama_prop": True,
+                },
+            }
+            ui_nodes.append(promoted_tile)
+            tile_nodes.append(promoted_tile)
+        else:
+            kept_props.append(prop)
+    diorama_props = kept_props
 
     # 4) 연결자(connector_arrow) 탐지 + CONNECTS 엣지
     connector_nodes, conn_edges = _detect_connector_arrows(

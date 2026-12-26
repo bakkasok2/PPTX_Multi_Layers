@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import math
 from typing import Any, Optional
 
 import cv2
@@ -671,6 +673,189 @@ def _extract_smooth_plaque(
     return rgba, (rx1, ry1), full_mask, qa_info
 
 
+def _extract_quad_shape(
+    img_rgb: np.ndarray,
+    region: dict[str, Any],
+    texts: list[dict[str, Any]],
+    solid_text_mask: np.ndarray,
+    wm_mask: np.ndarray,
+    global_ctx: Any,
+) -> Optional[tuple[np.ndarray, tuple[int, int], np.ndarray, dict[str, Any]]]:
+    """`quad_shape`: 마름모·회전 사각형·원근 사변형 도형을 1px 등방성 AA 4변 폴리곤 알파로 정밀 추출한다."""
+    h, w = img_rgb.shape[:2]
+    quad_init_raw = region.get("quad_init")
+    if quad_init_raw is None:
+        return _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+
+    try:
+        quad_pts = np.asarray(quad_init_raw, dtype=np.float32).reshape(4, 2)
+        if not np.all(np.isfinite(quad_pts)):
+            return _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+    except Exception:
+        return _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+
+    pad = 16
+    rx1 = max(0, int(math.floor(float(quad_pts[:, 0].min()))) - pad)
+    ry1 = max(0, int(math.floor(float(quad_pts[:, 1].min()))) - pad)
+    rx2 = min(w, int(math.ceil(float(quad_pts[:, 0].max()))) + pad + 1)
+    ry2 = min(h, int(math.ceil(float(quad_pts[:, 1].max()))) + pad + 1)
+    if rx2 - rx1 < 8 or ry2 - ry1 < 8:
+        return _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+
+    roi_rgb = img_rgb[ry1:ry2, rx1:rx2].copy()
+    roi_h, roi_w = roi_rgb.shape[:2]
+    quad_local = quad_pts - np.array([[float(rx1), float(ry1)]], dtype=np.float32)
+
+    full_txt_u8 = _build_region_text_mask(
+        (h, w), region, texts, solid_text_mask, wm_mask, only_bound_texts=False
+    )
+    roi_txt_u8 = full_txt_u8[ry1:ry2, rx1:rx2]
+
+    # ui_card_extractor 공개 함수 lazy import (순환 참조 방지)
+    try:
+        from src.ui_card_extractor import (
+            _compute_edge_and_rim_maps,
+            _draw_quad_rounded_rect_alpha,
+            _trim_exterior_mat_fringe,
+        )
+    except ImportError:
+        from ui_card_extractor import (
+            _compute_edge_and_rim_maps,
+            _draw_quad_rounded_rect_alpha,
+            _trim_exterior_mat_fringe,
+        )
+
+    _snap_fn = None
+    try:
+        from src.ui_card_extractor import _snap_quad_edges_subpixel as _snap_fn
+    except Exception:
+        try:
+            from ui_card_extractor import _snap_quad_edges_subpixel as _snap_fn
+        except Exception:
+            _snap_fn = None
+
+    _est_r_fn = None
+    try:
+        from src.ui_card_extractor import _estimate_quad_corner_radius as _est_r_fn
+    except Exception:
+        try:
+            from ui_card_extractor import _estimate_quad_corner_radius as _est_r_fn
+        except Exception:
+            _est_r_fn = None
+
+    maps = _compute_edge_and_rim_maps(roi_rgb, roi_txt_u8)
+
+    # 서브픽셀 4변 에지 스냅 (시그니처 유연 대응 + 안전 폴백)
+    quad_snapped = quad_local.copy()
+    if _snap_fn is not None:
+        try:
+            params = list(inspect.signature(_snap_fn).parameters.keys())
+            if params and params[0] in ("img_rgb", "img", "rgb", "roi_rgb"):
+                snap_res = _snap_fn(roi_rgb, maps, quad_local)
+            else:
+                snap_res = _snap_fn(maps, quad_local)
+            cand_q = snap_res[0] if isinstance(snap_res, tuple) and len(snap_res) >= 1 else snap_res
+            cand_arr = np.asarray(cand_q, dtype=np.float32).reshape(4, 2)
+            if (
+                np.all(np.isfinite(cand_arr))
+                and float(cv2.contourArea(cand_arr)) >= 100.0
+                and float(cand_arr[:, 0].min()) >= -4.0
+                and float(cand_arr[:, 1].min()) >= -4.0
+                and float(cand_arr[:, 0].max()) <= float(roi_w + 4)
+                and float(cand_arr[:, 1].max()) <= float(roi_h + 4)
+            ):
+                quad_snapped = cand_arr
+        except Exception:
+            quad_snapped = quad_local.copy()
+
+    # 정규 좌표계 크기 및 호모그래피 계산
+    w_top = float(np.linalg.norm(quad_snapped[1] - quad_snapped[0]))
+    w_bot = float(np.linalg.norm(quad_snapped[2] - quad_snapped[3]))
+    h_left = float(np.linalg.norm(quad_snapped[3] - quad_snapped[0]))
+    h_right = float(np.linalg.norm(quad_snapped[2] - quad_snapped[1]))
+    wc = max(8, int(round(0.5 * (w_top + w_bot))))
+    hc = max(8, int(round(0.5 * (h_left + h_right))))
+
+    dst_rect = np.array(
+        [[0.0, 0.0], [float(wc - 1), 0.0], [float(wc - 1), float(hc - 1)], [0.0, float(hc - 1)]],
+        dtype=np.float32,
+    )
+    try:
+        homography_H = cv2.getPerspectiveTransform(quad_snapped.astype(np.float32), dst_rect)
+    except Exception:
+        return _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+
+    geom_type = str(region.get("geom_type") or "")
+    if geom_type == "diamond":
+        radius = 2.0
+        if _est_r_fn is not None:
+            try:
+                radius = float(_est_r_fn(maps, homography_H, (wc, hc), min_r=0, max_r=12, default_r=2.0))
+            except Exception:
+                radius = 2.0
+    else:
+        radius = 6.0
+        if _est_r_fn is not None:
+            try:
+                radius = float(_est_r_fn(maps, homography_H, (wc, hc), min_r=2, max_r=20, default_r=6.0))
+            except Exception:
+                radius = 6.0
+
+    alpha_f, sdf_img = _draw_quad_rounded_rect_alpha(
+        roi_h,
+        roi_w,
+        quad_snapped,
+        homography_H,
+        (wc, hc),
+        radius,
+        return_sdf=True,
+    )
+    alpha_f = _trim_exterior_mat_fringe(
+        roi_rgb,
+        maps,
+        alpha_f,
+        roi_txt_u8,
+        sdf_img=sdf_img,
+    )
+
+    roi_obj_b = alpha_f >= 0.35
+    if int(roi_obj_b.sum()) < 32:
+        return _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+
+    roi_obj_u8 = roi_obj_b.astype(np.uint8) * 255
+    roi_txt_b = (roi_txt_u8 > 127) & roi_obj_b
+
+    mat_hint = str(region.get("material_hint") or "smooth_solid")
+    cleaned_rgb = roi_rgb.copy()
+    qa_info: dict[str, Any] = {
+        "gate_a_residual_before": 0.0,
+        "gate_a_residual_after": 0.0,
+        "gate_a_repaired": False,
+        "gate_c_border_damage_before": 0.0,
+        "gate_c_border_damage_after": 0.0,
+        "gate_c_repaired": False,
+        "border_lock_px": 0,
+    }
+    if int(roi_txt_b.sum()) >= 8:
+        cleaned_rgb, _ = erase_text_on_layer(
+            roi_rgb,
+            roi_txt_u8,
+            roi_obj_u8,
+            material_type=mat_hint,
+            max_side=768,
+            max_passes=2,
+        )
+        cleaned_rgb, qa_info = _run_object_qa_closed_loop(
+            roi_rgb, cleaned_rgb, roi_obj_b, roi_txt_b, mat_hint
+        )
+
+    rgba = _median_decontaminate_rgba(cleaned_rgb, alpha_f, alpha_cut=0.14)
+
+    full_mask = np.zeros((h, w), dtype=np.uint8)
+    full_mask[ry1:ry2, rx1:rx2] = (rgba[:, :, 3] >= 60).astype(np.uint8) * 255
+    return rgba, (rx1, ry1), full_mask, qa_info
+
+
 def _extract_cc_network(
     img_rgb: np.ndarray,
     region: dict[str, Any],
@@ -1194,6 +1379,8 @@ def extract_universal_layers(
             extracted = _extract_rect_frame(img_rgb, region, texts, solid_text_mask, wm_mask)
         elif strategy == "smooth_plaque":
             extracted = _extract_smooth_plaque(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
+        elif strategy == "quad_shape":
+            extracted = _extract_quad_shape(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
         elif strategy == "cc_network":
             extracted = _extract_cc_network(img_rgb, region, texts, solid_text_mask, wm_mask, global_ctx)
         elif strategy == "cc_pipe":

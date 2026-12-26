@@ -415,6 +415,113 @@ def _snap_rect_edges_1px(
     return [int(x1), int(y1), int(x2 - x1 + 1), int(y2 - y1 + 1)]
 
 
+def _classify_mask_geometry_roi(
+    mask_u8: np.ndarray,
+    bbox: list[int] | None = None,
+) -> dict[str, Any] | None:
+    """`ui_card_extractor.classify_object_geometry`를 ROI 기준으로 지연 호출해 기하 타입과 전체 좌표계 `quad_init`을 반환한다."""
+    try:
+        from src.ui_card_extractor import classify_object_geometry
+    except Exception:
+        try:
+            from ui_card_extractor import classify_object_geometry
+        except Exception:
+            return None
+
+    h, w = mask_u8.shape[:2]
+    if bbox is not None and len(bbox) == 4:
+        bx, by, bw, bh = [int(v) for v in bbox]
+        x0 = max(0, bx - 2)
+        y0 = max(0, by - 2)
+        x1 = min(w, bx + bw + 2)
+        y1 = min(h, by + bh + 2)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        roi_u8 = mask_u8[y0:y1, x0:x1]
+    else:
+        x0, y0 = 0, 0
+        roi_u8 = mask_u8
+
+    try:
+        res = classify_object_geometry(roi_u8)
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+
+    out = dict(res)
+    qi = out.get("quad_init")
+    if qi is not None:
+        try:
+            q_arr = np.asarray(qi, dtype=np.float32).reshape(4, 2)
+            q_arr[:, 0] += float(x0)
+            q_arr[:, 1] += float(y0)
+            out["quad_init"] = [[float(p[0]), float(p[1])] for p in q_arr]
+        except Exception:
+            out["quad_init"] = None
+    return out
+
+
+def _verify_quad_4edges_de(
+    de_bg: np.ndarray,
+    cc_mask_bool: np.ndarray | None,
+    txt_bool: np.ndarray | None,
+    quad_init: list[list[float]] | np.ndarray,
+    *,
+    inset_px: int = 2,
+    strip_px: int = 5,
+    min_med_de: float = 20.0,
+    min_cov_de: float = 18.0,
+    min_cov_ratio: float = 0.62,
+    min_samples: int = 8,
+) -> bool:
+    """`quad_init` 4변 안쪽 스트립을 따라 배경 대비 색차(ΔE) 연속성을 검증한다."""
+    h, w = de_bg.shape[:2]
+    try:
+        pts = np.asarray(quad_init, dtype=np.float32).reshape(4, 2)
+    except Exception:
+        return False
+
+    centroid = np.mean(pts, axis=0)
+    depths = np.arange(max(0, inset_px), max(1, inset_px + strip_px), dtype=np.float32)
+
+    for k in range(4):
+        p0 = pts[k]
+        p1 = pts[(k + 1) % 4]
+        edge = p1 - p0
+        elen = float(np.linalg.norm(edge))
+        if elen < 8.0:
+            return False
+        t_vec = edge / elen
+        n_vec = np.array([-t_vec[1], t_vec[0]], dtype=np.float32)
+        mid = 0.5 * (p0 + p1)
+        if float(np.dot(n_vec, centroid - mid)) < 0.0:
+            n_vec = -n_vec
+
+        n_steps = max(12, int(round(elen)))
+        us = np.linspace(0.10, 0.90, n_steps, dtype=np.float32)
+        base_xy = p0[None, :] + us[:, None] * edge[None, :]  # (N, 2)
+        sample_xy = base_xy[:, None, :] + depths[None, :, None] * n_vec[None, None, :]  # (N, D, 2)
+        xs = np.clip(np.round(sample_xy[:, :, 0]).astype(np.int32), 0, w - 1).reshape(-1)
+        ys = np.clip(np.round(sample_xy[:, :, 1]).astype(np.int32), 0, h - 1).reshape(-1)
+
+        valid = np.ones(xs.shape[0], dtype=bool)
+        if cc_mask_bool is not None:
+            valid &= cc_mask_bool[ys, xs]
+        if txt_bool is not None:
+            valid &= ~txt_bool[ys, xs]
+
+        if int(valid.sum()) < min_samples:
+            return False
+        vals = de_bg[ys[valid], xs[valid]]
+        if min_med_de > 0.0 and float(np.median(vals)) < min_med_de:
+            return False
+        if float((vals >= min_cov_de).mean()) < min_cov_ratio:
+            return False
+
+    return True
+
+
 def _detect_embedded_panels(
     img_rgb: np.ndarray,
     lab_f: np.ndarray,
@@ -485,8 +592,22 @@ def _detect_embedded_panels(
 
         filled_area = float((cand_u8 > 127).sum())
         rect_fidelity = filled_area / max(1.0, bbox_area)
+        is_quad_panel = False
+        quad_geom_type = ""
+        quad_init_list: list[list[float]] | None = None
         if rect_fidelity < 0.85:
-            continue
+            if rect_fidelity >= 0.38:
+                geom_info = _classify_mask_geometry_roi(cand_u8, bbox)
+                if geom_info is not None:
+                    gt = str(geom_info.get("geom_type") or "")
+                    iq = float(geom_info.get("iou_quad", 0.0))
+                    qi = geom_info.get("quad_init")
+                    if gt in ("diamond", "rotated_rect_or_quad") and iq >= 0.85 and qi is not None:
+                        is_quad_panel = True
+                        quad_geom_type = gt
+                        quad_init_list = qi
+            if not is_quad_panel:
+                continue
 
         if _coincides_with_page_frame(bbox, global_ctx.page_frame_bbox, tol_px=18):
             continue
@@ -494,26 +615,44 @@ def _detect_embedded_panels(
             continue
 
         # 4변 직선 경계 고대비 검증 (안쪽 5px 스트립 de_bg 검사)
-        strip = 5
-        top_in = de_bg[y : min(h, y + strip), x : x + bw]
-        bot_in = de_bg[max(0, y + bh - strip) : y + bh, x : x + bw]
-        left_in = de_bg[y : y + bh, x : min(w, x + strip)]
-        right_in = de_bg[y : y + bh, max(0, x + bw - strip) : x + bw]
-
-        side_covs = [
-            float((s >= max(16.0, noise_floor * 2.5)).mean()) if s.size > 0 else 0.0
-            for s in (top_in, bot_in, left_in, right_in)
-        ]
-        if min(side_covs) < 0.65:
-            continue
-
-        # 1px 정밀 스냅 (외곽 한 픽셀도 잘리지 않도록 보정)
-        snapped = _snap_rect_edges_1px(de_bg, gray_f, bbox, search_px=8)
-        sx, sy, sw, sh = snapped
-        snap_ratio = (sw * sh) / total_area
-        if snap_ratio < 0.075 or snap_ratio > 0.44:
+        if is_quad_panel and quad_init_list is not None:
+            if not _verify_quad_4edges_de(
+                de_bg,
+                None,
+                None,
+                quad_init_list,
+                inset_px=1,
+                strip_px=5,
+                min_med_de=0.0,
+                min_cov_de=max(16.0, noise_floor * 2.5),
+                min_cov_ratio=0.65,
+                min_samples=8,
+            ):
+                continue
             snapped = bbox
             sx, sy, sw, sh = snapped
+            snap_ratio = (sw * sh) / total_area
+        else:
+            strip = 5
+            top_in = de_bg[y : min(h, y + strip), x : x + bw]
+            bot_in = de_bg[max(0, y + bh - strip) : y + bh, x : x + bw]
+            left_in = de_bg[y : y + bh, x : min(w, x + strip)]
+            right_in = de_bg[y : y + bh, max(0, x + bw - strip) : x + bw]
+
+            side_covs = [
+                float((s >= max(16.0, noise_floor * 2.5)).mean()) if s.size > 0 else 0.0
+                for s in (top_in, bot_in, left_in, right_in)
+            ]
+            if min(side_covs) < 0.65:
+                continue
+
+            # 1px 정밀 스냅 (외곽 한 픽셀도 잘리지 않도록 보정)
+            snapped = _snap_rect_edges_1px(de_bg, gray_f, bbox, search_px=8)
+            sx, sy, sw, sh = snapped
+            snap_ratio = (sw * sh) / total_area
+            if snap_ratio < 0.075 or snap_ratio > 0.44:
+                snapped = bbox
+                sx, sy, sw, sh = snapped
 
         # 내부 그래픽/도표 포함 여부 및 재질 판별 (+ 중공 프레임 카드 배제!)
         pad_in = max(6, min(14, min(sw, sh) // 16))
@@ -522,6 +661,21 @@ def _detect_embedded_panels(
         in_non_txt = ~txt_dil[iy1:iy2, ix1:ix2]
         in_lab = lab_f[iy1:iy2, ix1:ix2]
         in_edges = edges_canny[iy1:iy2, ix1:ix2]
+
+        poly_m: np.ndarray | None = None
+        if is_quad_panel and quad_init_list is not None:
+            poly_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(poly_m, [np.round(np.asarray(quad_init_list, dtype=np.float32)).astype(np.int32)], 255)
+            k_in = max(3, pad_in * 2 + 1)
+            in_poly = (
+                cv2.erode(
+                    poly_m[iy1:iy2, ix1:ix2],
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_in, k_in)),
+                )
+                > 127
+            )
+            if int(in_poly.sum()) > 100:
+                in_non_txt = in_non_txt & in_poly
 
         in_de_roi = de_bg[iy1:iy2, ix1:ix2]
         if int(in_non_txt.sum()) > 100:
@@ -547,8 +701,8 @@ def _detect_embedded_panels(
         if not (has_internal_graphic or (snap_ratio >= 0.14 and panel_med_de >= 28.0)):
             continue
 
-        # 정밀 사각 마스크 생성 (둥근 모서리가 있으면 contour 유지, 직각이면 완벽 사각)
-        rect_m = _rect_mask((h, w), snapped)
+        # 정밀 마스크 생성 (마름모/회전 사각형은 fillPoly 마스크, 수평 직사각형은 _rect_mask)
+        rect_m = poly_m if (is_quad_panel and poly_m is not None) else _rect_mask((h, w), snapped)
         # 중복 패널 제거
         dup = False
         for prev in panels:
@@ -558,22 +712,24 @@ def _detect_embedded_panels(
         if dup:
             continue
 
-        panels.append(
-            {
-                "kind": "EMBEDDED_PANEL",
-                "subtype": "diagram_panel",
-                "layer_tier": "content_card",
-                "layer_level": 2,
-                "bbox": snapped,
-                "mask": rect_m,
-                "extraction_strategy": "rect_panel",
-                "material_hint": "smooth_solid",
-                "is_dark_framed": False,
-                "keep_thin": False,
-                "sub_hubs": [],
-                "priority": 1,
-            }
-        )
+        panel_item: dict[str, Any] = {
+            "kind": "EMBEDDED_PANEL",
+            "subtype": "diagram_panel",
+            "layer_tier": "content_card",
+            "layer_level": 2,
+            "bbox": snapped,
+            "mask": rect_m,
+            "extraction_strategy": "quad_shape" if is_quad_panel else "rect_panel",
+            "material_hint": "smooth_solid",
+            "is_dark_framed": False,
+            "keep_thin": False,
+            "sub_hubs": [],
+            "priority": 1,
+        }
+        if is_quad_panel and quad_init_list is not None:
+            panel_item["geom_type"] = quad_geom_type
+            panel_item["quad_init"] = quad_init_list
+        panels.append(panel_item)
 
     return panels
 
@@ -916,6 +1072,128 @@ def _detect_framed_cards(
             }
         )
 
+    # 3) 닫힌 마름모·회전 사각형 테두리 프레임 추가 수집 (de_line 기반 RETR_CCOMP 내부 홀 >= 400px)
+    quad_border_u8 = (de_line & (~excl)).astype(np.uint8) * 255
+    quad_border_closed = cv2.morphologyEx(
+        quad_border_u8,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+    contours_q, hierarchy_q = cv2.findContours(
+        quad_border_closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if hierarchy_q is not None and len(contours_q) > 0:
+        hier = hierarchy_q[0]
+        for c_idx, cnt_q in enumerate(contours_q):
+            # 최외곽 폐곡선이며 내부 홀 자식이 있는 경우만 검사
+            if hier[c_idx][3] != -1 or hier[c_idx][2] == -1:
+                continue
+            max_hole_area = 0.0
+            best_hole_idx = -1
+            child_idx = int(hier[c_idx][2])
+            while child_idx != -1:
+                h_area = float(cv2.contourArea(contours_q[child_idx]))
+                if h_area > max_hole_area:
+                    max_hole_area = h_area
+                    best_hole_idx = child_idx
+                child_idx = int(hier[child_idx][0])
+            if max_hole_area < 400.0 or best_hole_idx < 0:
+                continue
+
+            qx, qy, qbw, qbh = cv2.boundingRect(cnt_q)
+            q_ratio = (qbw * qbh) / total_area
+            if q_ratio < 0.005 or q_ratio >= 0.62:
+                continue
+            if qbw < min_h_len or qbh < min_v_len:
+                continue
+
+            qbbox = [int(qx), int(qy), int(qbw), int(qbh)]
+            if _coincides_with_page_frame(qbbox, global_ctx.page_frame_bbox, tol_px=18):
+                continue
+            if _perimeter_barrier_ratio(qbbox, m_barrier, band=3) > 0.42:
+                continue
+
+            # 외곽 컨투어를 채운 로컬 마스크로 기하 타입 분류
+            rx0, ry0 = max(0, qx - 2), max(0, qy - 2)
+            rx1, ry1 = min(w, qx + qbw + 2), min(h, qy + qbh + 2)
+            local_fill = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.uint8)
+            cv2.drawContours(
+                local_fill,
+                [cnt_q - np.array([[[rx0, ry0]]], dtype=np.int32)],
+                -1,
+                255,
+                thickness=cv2.FILLED,
+            )
+            geom_info = _classify_mask_geometry_roi(local_fill, None)
+            if geom_info is None:
+                continue
+            gt = str(geom_info.get("geom_type") or "")
+            qi_local = geom_info.get("quad_init")
+            if gt not in ("diamond", "rotated_rect_or_quad") or qi_local is None:
+                continue
+
+            # 전체 좌표계로 quad_init 변환
+            qi_full = [[float(p[0] + rx0), float(p[1] + ry0)] for p in qi_local]
+
+            px1, py1 = max(0, qx - 2), max(0, qy - 2)
+            px2, py2 = min(w, qx + qbw + 2), min(h, qy + qbh + 2)
+            pbbox = [int(px1), int(py1), int(px2 - px1), int(py2 - py1)]
+
+            # 기존 framed_cards와 중복 IoU > 0.5 배제
+            is_dup_q = False
+            for prev in framed_cards:
+                if _bbox_iou(pbbox, prev["bbox"]) > 0.5:
+                    is_dup_q = True
+                    break
+            if is_dup_q:
+                continue
+
+            # 내부 홀 기반 재질 판별
+            hole_local = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.uint8)
+            cv2.drawContours(
+                hole_local,
+                [contours_q[best_hole_idx] - np.array([[[rx0, ry0]]], dtype=np.int32)],
+                -1,
+                255,
+                thickness=cv2.FILLED,
+            )
+            hole_bool = hole_local > 127
+            hole_non_txt = hole_bool & (~txt_dil[ry0:ry1, rx0:rx1])
+            if int(hole_non_txt.sum()) < 40:
+                hole_non_txt = hole_bool
+            in_med_de_q = float(np.median(de_bg[ry0:ry1, rx0:rx1][hole_non_txt]))
+            in_med_L_q = float(np.median(lab_f[ry0:ry1, rx0:rx1, 0][hole_non_txt]))
+            is_dark_q = bool(is_dark_bg and in_med_L_q < 105.0)
+            if is_dark_q:
+                mat_hint_q = "smooth_dark_card"
+            elif in_med_de_q >= 12.0:
+                mat_hint_q = "frosted_glass"
+            else:
+                mat_hint_q = "smooth_solid"
+
+            poly_m_q = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(poly_m_q, [np.round(np.asarray(qi_full, dtype=np.float32)).astype(np.int32)], 255)
+            poly_m_q = cv2.dilate(poly_m_q, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+
+            framed_cards.append(
+                {
+                    "kind": "CONTAINER_CARD",
+                    "subtype": "framed",
+                    "layer_tier": "content_card",
+                    "layer_level": 2,
+                    "bbox": pbbox,
+                    "mask": poly_m_q,
+                    "extraction_strategy": "quad_shape",
+                    "geom_type": gt,
+                    "quad_init": qi_full,
+                    "material_hint": mat_hint_q,
+                    "is_dark_framed": is_dark_q,
+                    "keep_thin": True,
+                    "sub_hubs": [],
+                    "priority": 2,
+                }
+            )
+
     return framed_cards
 
 
@@ -974,15 +1252,36 @@ def _detect_solid_plaques(
         if area_ratio < 0.0025 or area_ratio > 0.35:
             continue
 
-        # 사각/필/리본 충실도 검증 (파이프·네트워크 등 비정형 구조 배제)
+        # 사각/필/리본 및 회전 불변 마름모·사변형 충실도 검증 (파이프·네트워크 등 비정형 구조 배제)
         rect_fidelity = cc_area / float(max(1, bbox_area))
+        is_quad_plaque = False
+        quad_geom_type = ""
+        quad_init_list: list[list[float]] | None = None
         if rect_fidelity < 0.72:
-            continue
+            if rect_fidelity >= 0.38:
+                cc_mask_u8_full = (labels == i).astype(np.uint8) * 255
+                geom_info = _classify_mask_geometry_roi(cc_mask_u8_full, [x, y, bw, bh])
+                if geom_info is not None:
+                    gt = str(geom_info.get("geom_type") or "")
+                    ext_rot = float(geom_info.get("extent_rot", 0.0))
+                    iq = float(geom_info.get("iou_quad", 0.0))
+                    qi = geom_info.get("quad_init")
+                    if (
+                        gt in ("diamond", "rotated_rect_or_quad")
+                        and ext_rot >= 0.78
+                        and iq >= 0.84
+                        and qi is not None
+                    ):
+                        is_quad_plaque = True
+                        quad_geom_type = gt
+                        quad_init_list = qi
+            if not is_quad_plaque:
+                continue
 
         # 원형 코인/배지(예: ①②③ 원형 동전: rect_fidelity ≈ π/4 ≈ 0.785, 원형도 >= 0.78)는
         # single_prop(birefnet_prop)으로 위임
         aspect_min = min(bw, bh) / float(max(1, max(bw, bh)))
-        if aspect_min >= 0.80 and rect_fidelity < 0.86:
+        if (not is_quad_plaque) and aspect_min >= 0.80 and rect_fidelity < 0.86:
             cc_roi_u8 = (labels[y : y + bh, x : x + bw] == i).astype(np.uint8) * 255
             cnts_c, _ = cv2.findContours(cc_roi_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if cnts_c:
@@ -1014,28 +1313,43 @@ def _detect_solid_plaques(
         # 4변 모두 ΔE >= 20.0 검증 (둥근 베벨 외곽 2px 제외 안쪽 6px 띠)
         inset_s = min(3, min(bw, bh) // 10)
         strip = max(3, min(6, min(bw, bh) // 5))
-        top_m = cc_mask_bool[y + inset_s : min(h, y + inset_s + strip), x : x + bw] & (~txt_bool[y + inset_s : min(h, y + inset_s + strip), x : x + bw])
-        bot_m = cc_mask_bool[max(0, y + bh - inset_s - strip) : max(1, y + bh - inset_s), x : x + bw] & (~txt_bool[max(0, y + bh - inset_s - strip) : max(1, y + bh - inset_s), x : x + bw])
-        left_m = cc_mask_bool[y : y + bh, x + inset_s : min(w, x + inset_s + strip)] & (~txt_bool[y : y + bh, x + inset_s : min(w, x + inset_s + strip)])
-        right_m = cc_mask_bool[y : y + bh, max(0, x + bw - inset_s - strip) : max(1, x + bw - inset_s)] & (~txt_bool[y : y + bh, max(0, x + bw - inset_s - strip) : max(1, x + bw - inset_s)])
+        if is_quad_plaque and quad_init_list is not None:
+            if not _verify_quad_4edges_de(
+                de_bg,
+                cc_mask_bool,
+                txt_bool,
+                quad_init_list,
+                inset_px=inset_s,
+                strip_px=strip,
+                min_med_de=20.0,
+                min_cov_de=18.0,
+                min_cov_ratio=0.62,
+                min_samples=8,
+            ):
+                continue
+        else:
+            top_m = cc_mask_bool[y + inset_s : min(h, y + inset_s + strip), x : x + bw] & (~txt_bool[y + inset_s : min(h, y + inset_s + strip), x : x + bw])
+            bot_m = cc_mask_bool[max(0, y + bh - inset_s - strip) : max(1, y + bh - inset_s), x : x + bw] & (~txt_bool[max(0, y + bh - inset_s - strip) : max(1, y + bh - inset_s), x : x + bw])
+            left_m = cc_mask_bool[y : y + bh, x + inset_s : min(w, x + inset_s + strip)] & (~txt_bool[y : y + bh, x + inset_s : min(w, x + inset_s + strip)])
+            right_m = cc_mask_bool[y : y + bh, max(0, x + bw - inset_s - strip) : max(1, x + bw - inset_s)] & (~txt_bool[y : y + bh, max(0, x + bw - inset_s - strip) : max(1, x + bw - inset_s)])
 
-        side_pairs = [
-            (de_bg[y + inset_s : min(h, y + inset_s + strip), x : x + bw], top_m),
-            (de_bg[max(0, y + bh - inset_s - strip) : max(1, y + bh - inset_s), x : x + bw], bot_m),
-            (de_bg[y : y + bh, x + inset_s : min(w, x + inset_s + strip)], left_m),
-            (de_bg[y : y + bh, max(0, x + bw - inset_s - strip) : max(1, x + bw - inset_s)], right_m),
-        ]
-        all_four_ok = True
-        for s_de, s_mask in side_pairs:
-            if int(s_mask.sum()) < 8:
-                all_four_ok = False
-                break
-            vals = s_de[s_mask]
-            if float(np.median(vals)) < 20.0 or float((vals >= 18.0).mean()) < 0.62:
-                all_four_ok = False
-                break
-        if not all_four_ok:
-            continue
+            side_pairs = [
+                (de_bg[y + inset_s : min(h, y + inset_s + strip), x : x + bw], top_m),
+                (de_bg[max(0, y + bh - inset_s - strip) : max(1, y + bh - inset_s), x : x + bw], bot_m),
+                (de_bg[y : y + bh, x + inset_s : min(w, x + inset_s + strip)], left_m),
+                (de_bg[y : y + bh, max(0, x + bw - inset_s - strip) : max(1, x + bw - inset_s)], right_m),
+            ]
+            all_four_ok = True
+            for s_de, s_mask in side_pairs:
+                if int(s_mask.sum()) < 8:
+                    all_four_ok = False
+                    break
+                vals = s_de[s_mask]
+                if float(np.median(vals)) < 20.0 or float((vals >= 18.0).mean()) < 0.62:
+                    all_four_ok = False
+                    break
+            if not all_four_ok:
+                continue
 
         # 내부 색상 균일도 (금속 하이라이트/베벨 그라데이션 허용, 복잡한 사진/다이어그램 배제)
         lab_std = float(np.mean(np.std(lab_f[non_txt_in], axis=0)))
@@ -1045,22 +1359,24 @@ def _detect_solid_plaques(
         is_metal = _is_metallic_surface(img_rgb, non_txt_in)
         mat_hint = "smooth_metallic" if is_metal else "smooth_solid"
 
-        plaques.append(
-            {
-                "kind": "CONTAINER_CARD",
-                "subtype": "solid",
-                "layer_tier": "content_card",
-                "layer_level": 2,
-                "bbox": bbox,
-                "mask": cc_mask_bool.astype(np.uint8) * 255,
-                "extraction_strategy": "smooth_plaque",
-                "material_hint": mat_hint,
-                "is_dark_framed": False,
-                "keep_thin": False,
-                "sub_hubs": [],
-                "priority": 5,
-            }
-        )
+        plaque_item: dict[str, Any] = {
+            "kind": "CONTAINER_CARD",
+            "subtype": "solid",
+            "layer_tier": "content_card",
+            "layer_level": 2,
+            "bbox": bbox,
+            "mask": cc_mask_bool.astype(np.uint8) * 255,
+            "extraction_strategy": "quad_shape" if is_quad_plaque else "smooth_plaque",
+            "material_hint": mat_hint,
+            "is_dark_framed": False,
+            "keep_thin": False,
+            "sub_hubs": [],
+            "priority": 5,
+        }
+        if is_quad_plaque and quad_init_list is not None:
+            plaque_item["geom_type"] = quad_geom_type
+            plaque_item["quad_init"] = quad_init_list
+        plaques.append(plaque_item)
 
     return plaques
 
@@ -1725,8 +2041,8 @@ def _resolve_global_ownership(
                 claimed_mask |= rmask_bool
             continue
 
-        # 부분 겹침이 있으면 이미 점유된 상위 영역 차감 (단, rect_panel / rect_frame / cc_network는 경계 보존)
-        if overlap_ratio > 0.05 and reg["extraction_strategy"] not in ("rect_panel", "rect_frame", "cc_network"):
+        # 부분 겹침이 있으면 이미 점유된 상위 영역 차감 (단, rect_panel / rect_frame / cc_network / quad_shape는 경계 보존)
+        if overlap_ratio > 0.05 and reg["extraction_strategy"] not in ("rect_panel", "rect_frame", "cc_network", "quad_shape"):
             clean_bool = rmask_bool & (~claimed_mask)
             if int(clean_bool.sum()) < max(350, int(area_orig * 0.30)):
                 continue
@@ -1757,24 +2073,27 @@ def _resolve_global_ownership(
             hub_copy["id"] = f"{reg_id}_hub_{h_idx:02d}"
             sub_hubs_named.append(hub_copy)
 
-        final_regions.append(
-            {
-                "id": reg_id,
-                "kind": reg["kind"],
-                "subtype": reg["subtype"],
-                "layer_tier": reg["layer_tier"],
-                "layer_level": int(reg["layer_level"]),
-                "z_level": float(z_base_map.get(reg["kind"], 30.0) + idx * 0.1),
-                "bbox": [int(v) for v in reg["bbox"]],
-                "mask": reg["mask"],
-                "extraction_strategy": reg["extraction_strategy"],
-                "material_hint": reg["material_hint"],
-                "text_indices": [],
-                "sub_hubs": sub_hubs_named,
-                "is_dark_framed": bool(reg.get("is_dark_framed", False)),
-                "keep_thin": bool(reg.get("keep_thin", False)),
-            }
-        )
+        reg_out: dict[str, Any] = {
+            "id": reg_id,
+            "kind": reg["kind"],
+            "subtype": reg["subtype"],
+            "layer_tier": reg["layer_tier"],
+            "layer_level": int(reg["layer_level"]),
+            "z_level": float(z_base_map.get(reg["kind"], 30.0) + idx * 0.1),
+            "bbox": [int(v) for v in reg["bbox"]],
+            "mask": reg["mask"],
+            "extraction_strategy": reg["extraction_strategy"],
+            "material_hint": reg["material_hint"],
+            "text_indices": [],
+            "sub_hubs": sub_hubs_named,
+            "is_dark_framed": bool(reg.get("is_dark_framed", False)),
+            "keep_thin": bool(reg.get("keep_thin", False)),
+        }
+        if reg.get("geom_type") is not None:
+            reg_out["geom_type"] = reg["geom_type"]
+        if reg.get("quad_init") is not None:
+            reg_out["quad_init"] = reg["quad_init"]
+        final_regions.append(reg_out)
 
     # 5) 텍스트 단일 호스트 귀속 (가장 구체적인 호스트 우선)
     reg_by_id = {r["id"]: r for r in final_regions}

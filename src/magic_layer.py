@@ -3493,6 +3493,11 @@ def _extract_scene_3d_objects_v5(
             continue
 
         extent = clean_area / float(max(1, bw * bh))
+        pts_obb = np.stack([xs, ys], axis=1).astype(np.float32)
+        (_, _), (obb_w, obb_h), _ = cv2.minAreaRect(pts_obb)
+        obb_extent = clean_area / max(1.0, float(obb_w) * float(obb_h))
+        eff_extent = max(extent, obb_extent)
+
         txt_ov = float((m_clean & (solid_text_mask > 127)).sum())
         txt_ratio = txt_ov / max(clean_area, 1.0)
         isnet_mean = float(isnet_prob[m_clean].mean()) if isnet_prob is not None else 0.0
@@ -3500,16 +3505,16 @@ def _extract_scene_3d_objects_v5(
 
         is_small_prop = 0.00055 <= clean_ratio < 0.0020
         if is_small_prop:
-            # 소형 0.00055~0.0020 구간 정밀 통과 조건
-            if extent < 0.22 or txt_ratio > 0.12:
+            # 소형 0.00055~0.0020 구간 정밀 통과 조건 (OBB 충실도 반영으로 45° 대각선 소품 보호)
+            if eff_extent < 0.22 or txt_ratio > 0.12:
                 continue
             if not (isnet_mean >= 0.40 or conf_val >= 0.45):
                 continue
         else:
-            # 타일 사이 얇은 수평/수직 베벨·틈새 잔해 차단
-            if (bw / float(max(1, bh))) > 4.2 and extent < 0.45:
+            # 타일 사이 얇은 수평/수직 베벨·틈새 잔해 차단 (45° 대각선 3D 베벨·연결봉은 OBB로 보호)
+            if (bw / float(max(1, bh))) > 4.2 and eff_extent < 0.45:
                 continue
-            if extent < 0.18:
+            if eff_extent < 0.18:
                 continue
             # 텍스트 자체만 감싸는 조각 제외
             if txt_ratio > 0.30:
@@ -3541,9 +3546,15 @@ def _extract_scene_3d_objects_v5(
                 cbw_c = int(cc_st[cid, cv2.CC_STAT_WIDTH])
                 cbh_c = int(cc_st[cid, cv2.CC_STAT_HEIGHT])
                 c_ext = c_area / float(max(1, cbw_c * cbh_c))
+                c_ys, c_xs = np.where(comp)
+                if c_xs.size >= 3:
+                    (_, _), (c_ow, c_oh), _ = cv2.minAreaRect(np.stack([c_xs, c_ys], axis=1).astype(np.float32))
+                    c_obb_ext = c_area / max(1.0, float(c_ow) * float(c_oh))
+                else:
+                    c_obb_ext = c_ext
                 c_txt = float((comp & (solid_text_mask > 127)).sum()) / max(float(c_area), 1.0)
                 c_isnet = float(isnet_prob[comp].mean()) if isnet_prob is not None else 0.0
-                if c_ext < 0.22 or c_txt > 0.12 or not (c_isnet >= 0.40 or conf_val >= 0.45):
+                if max(c_ext, c_obb_ext) < 0.22 or c_txt > 0.12 or not (c_isnet >= 0.40 or conf_val >= 0.45):
                     continue
                 if not is_valid_margin_prop(comp, c_no_ui, isnet_prob, edges_c, h, w):
                     continue
@@ -3618,7 +3629,12 @@ def _extract_scene_3d_objects_v5(
     #        (L1 후보 보강 전용 — 시각 질량 보존 법칙에 따라 미추출 영역은 L0 배경에서 절대 제거하지 않음!)
     tile_node_cnt = sum(1 for n in sg_nodes if n.get("kind") == "ui_tile_3d")
     edge_density_map = cv2.boxFilter(edges_c.astype(np.float32), cv2.CV_32F, (25, 25))
-    hero_free = core_zone_mask & (~m_ui_tile) & (~m_ui_overlay) & (~m_conn) & (~slab_barrier)
+    # 말풍선 꼬리 등 UI 오버레이가 c_no_ui에서 복원된 하단 3D 조형물(예: 톱니바퀴)을 파먹지 않도록 보호
+    if biref_global is not None:
+        m_ui_ov_bg_only = m_ui_overlay & (biref_global < 0.35)
+    else:
+        m_ui_ov_bg_only = m_ui_overlay
+    hero_free = core_zone_mask & (~m_ui_tile) & (~m_ui_ov_bg_only) & (~m_conn) & (~slab_barrier)
     gear_wood_seed = (edge_density_map > 0.055) & (de_bg_map_use > max(18.0, 1.8 * float(noise_floor_de)))
     if isnet_prob is not None:
         hero_seed = hero_free & (
@@ -3880,11 +3896,33 @@ def _extract_scene_3d_objects_v5(
             roi_inst = gm_clean[ry1:ry2, rx1:rx2]
 
             other_union_roi = (group_count_map[ry1:ry2, rx1:rx2] - roi_inst.astype(np.int32)) > 0
-            barrier_roi = m_ui_tile[ry1:ry2, rx1:rx2] | m_conn[ry1:ry2, rx1:rx2] | slab_barrier[ry1:ry2, rx1:rx2]
+            # UI 겹침 구멍 방지: 말풍선 꼬리/타일 등 작은 UI 부분 겹침(< 25%)은 상위 Z-order UI가 덮으므로
+            # 하단 3D 개체 마스크를 하드 차감하지 않도록 보호
+            roi_inst_area = float(max(1, int(roi_inst.sum())))
+            roi_inst_dil = cv2.dilate(
+                roi_inst.astype(np.uint8) * 255,
+                np.ones((5, 5), np.uint8),
+            ) > 127
+            barrier_roi = m_conn[ry1:ry2, rx1:rx2] | slab_barrier[ry1:ry2, rx1:rx2]
+            ui_tile_roi = m_ui_tile[ry1:ry2, rx1:rx2]
+            if ui_tile_roi.any():
+                ui_tile_ov = float((ui_tile_roi & roi_inst_dil).sum()) / roi_inst_area
+                if ui_tile_ov >= 0.25:
+                    barrier_roi = barrier_roi | ui_tile_roi
             if int(m_ui_glass_bar.sum()) > 0:
-                barrier_roi = barrier_roi | (m_ui_glass_bar[ry1:ry2, rx1:rx2] > 127)
+                gb_roi = m_ui_glass_bar[ry1:ry2, rx1:rx2] > 127
+                if gb_roi.any():
+                    gb_ov = float((gb_roi & roi_inst_dil).sum()) / roi_inst_area
+                    if gb_ov >= 0.25:
+                        barrier_roi = barrier_roi | gb_roi
 
-            roi_gate = compute_voronoi_competitive_gate(roi_inst, other_union_roi, barrier_roi, pad_r=12)
+            # 적응형 Voronoi 패딩 (마름모·회전 사각형·3D 상판 코너 잘림 방지)
+            bw_g = gx2 - gx1
+            bh_g = gy2 - gy1
+            pad_r_dyn = int(np.clip(0.06 * min(bw_g, bh_g), 12, 24))
+            roi_gate = compute_voronoi_competitive_gate(
+                roi_inst, other_union_roi, barrier_roi, pad_r=pad_r_dyn
+            )
 
             b_a: np.ndarray | None = None
             packed_entry = group_to_pack.get(g_idx)
@@ -3918,6 +3956,20 @@ def _extract_scene_3d_objects_v5(
                 isnet_roi,
                 border_touch,
             )
+            # 3D 개체 외곽 바닥 투영 그림자 정리 (lazy import + 안전 가드)
+            try:
+                from src.scene3d_gestalt_graph import trim_cast_shadow_and_refine_contour
+
+                _shadow_res = trim_cast_shadow_and_refine_contour(roi_rgb, alpha_use)
+                _shadow_alpha = (
+                    _shadow_res[0]
+                    if isinstance(_shadow_res, tuple) and len(_shadow_res) >= 1
+                    else _shadow_res
+                )
+                if isinstance(_shadow_alpha, np.ndarray) and _shadow_alpha.shape == alpha_use.shape:
+                    alpha_use = _shadow_alpha.astype(np.float32)
+            except Exception:
+                pass
             rgba_p = _decontaminate_rgba_colors(roi_rgb, alpha_use, alpha_cut=0.14)
             rgba_p = post_decontam_zero_hole_fix(rgba_p, roi_rgb, true_void, border_touch, alpha_thr=40)
 
