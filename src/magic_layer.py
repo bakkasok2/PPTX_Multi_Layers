@@ -3817,6 +3817,138 @@ def _extract_scene_3d_objects_v5(
             vg["bbox"] = (int(xs_v.min()), int(ys_v.min()), int(xs_v.max()), int(ys_v.max()))
             valid_groups.append(vg)
 
+        # [v6.4.0] BiRefNet-First 3D 단일 섬 통합 + 핀치 분리 + 내부 구멍 0% + 테두리 파편 제거
+        # (FastSAM 과분할로 중앙 3D 디오라마가 10+ 겹침 조각과 흰 구멍으로 쪼개지는 현상 근본 해소)
+        if biref_global is not None and is_photo_3d:
+            from scipy import ndimage as _ndi64
+
+            fg_biref = (biref_global >= 0.45) & (~m_ui_tile) & (~m_conn) & (~flat_dark_wall)
+            # 작은 노이즈 점 제거 후 연결 성분 탐색
+            fg_biref_u8 = cv2.morphologyEx(
+                fg_biref.astype(np.uint8) * 255,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            )
+            n_bi, lbl_bi, st_bi, _ = cv2.connectedComponentsWithStats(fg_biref_u8, connectivity=8)
+
+            # 1) 핀치 분리(Pinch-Point Separation): 얇은 목(<32px)으로만 살짝 닿은 별개 고체 개체 분리
+            #    (예: s01 좌하단 다육이 화분이 마을 디오라마와 얇은 틈으로 닿은 경우만 분리, 마을 내부는 100% 단일 유지)
+            island_masks: list[np.ndarray] = []
+            for cid in range(1, n_bi):
+                c_area = int(st_bi[cid, cv2.CC_STAT_AREA])
+                if c_area < 2000:
+                    continue
+                cm = lbl_bi == cid
+                if c_area >= 40000:
+                    dist_m = cv2.distanceTransform(cm.astype(np.uint8), cv2.DIST_L2, 5)
+                    cores_u8 = (dist_m >= 16.0).astype(np.uint8)
+                    nc_core, lbl_core, st_core, _ = cv2.connectedComponentsWithStats(cores_u8, connectivity=8)
+                    big_cores = [
+                        k for k in range(1, nc_core)
+                        if int(st_core[k, cv2.CC_STAT_AREA]) >= 6000
+                    ]
+                    did_split = False
+                    if len(big_cores) >= 2:
+                        # 각 픽셀을 가장 가까운 대형 코어에 할당(Voronoi 분할)
+                        seed_map = np.zeros((h, w), dtype=np.int32)
+                        for new_id, k in enumerate(big_cores, start=1):
+                            seed_map[lbl_core == k] = new_id
+                        _, nearest_idx = _ndi64.distance_transform_edt(seed_map == 0, return_indices=True)
+                        assigned = seed_map[nearest_idx[0], nearest_idx[1]]
+                        split_parts = [(assigned == nid) & cm for nid in range(1, len(big_cores) + 1)]
+                        # 진짜 핀치(두 고체 개체 사이의 좁은 접촉)인지 검증:
+                        # 작은 조각의 견고도(solidity) >= 0.72이고 접촉 경계 길이가 작은 조각 둘레의 22% 미만일 때만 분리!
+                        valid_pinch = True
+                        for sp in split_parts:
+                            sp_area = int(sp.sum())
+                            if sp_area < 8000:
+                                valid_pinch = False
+                                break
+                            cnts_sp, _ = cv2.findContours(sp.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                            if not cnts_sp:
+                                valid_pinch = False
+                                break
+                            hull_a = max(1.0, float(cv2.contourArea(cv2.convexHull(max(cnts_sp, key=cv2.contourArea)))))
+                            sol_sp = float(sp_area) / hull_a
+                            other_sp = cm & (~sp)
+                            contact_px = int(((cv2.dilate(sp.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & other_sp).sum())
+                            perim_sp = max(1.0, float(cv2.arcLength(max(cnts_sp, key=cv2.contourArea), True)))
+                            if sp_area < 0.35 * c_area and (sol_sp < 0.70 or contact_px > 0.24 * perim_sp):
+                                valid_pinch = False
+                                break
+                        if valid_pinch:
+                            island_masks.extend(split_parts)
+                            did_split = True
+                    if not did_split:
+                        island_masks.append(cm)
+                else:
+                    island_masks.append(cm)
+
+            # 2) 대형 3D 섬(area >= 18000px)은 내부 파편 valid_groups를 1개 단일 무결점 섬으로 통합
+            absorbed_vg_idx: set[int] = set()
+            unified_groups: list[dict[str, Any]] = []
+            for imask in island_masks:
+                i_area = int(imask.sum())
+                if i_area < 18000:
+                    continue
+                # 스마트 내부 구멍 채우기: 작은 구멍(< 4%) 또는 배경색이 아닌 구멍(ΔE > 16)은 100% 채움!
+                # (오러리 링 사이처럼 진짜 책상 배경이 비치는 큰 구멍만 투명 유지)
+                filled_m = _ndi64.binary_fill_holes(imask)
+                holes_m = filled_m & (~imask)
+                if holes_m.any():
+                    nh, h_lbl, h_st, _ = cv2.connectedComponentsWithStats(holes_m.astype(np.uint8), connectivity=4)
+                    for hid in range(1, nh):
+                        ha = int(h_st[hid, cv2.CC_STAT_AREA])
+                        hm = h_lbl == hid
+                        if ha < max(1200, int(0.04 * i_area)):
+                            imask = imask | hm
+                        else:
+                            h_lab_med = np.median(lab_c[hm], axis=0)
+                            if float(np.linalg.norm(h_lab_med - desk_bg_lab)) > 16.0:
+                                imask = imask | hm
+
+                # 이 섬 안에 55% 이상 포함되는 valid_groups 흡수
+                imask_dil = cv2.dilate(imask.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+                for g_idx, vg in enumerate(valid_groups):
+                    if g_idx in absorbed_vg_idx:
+                        continue
+                    gm = vg["mask"]
+                    g_a = max(1, int(gm.sum()))
+                    ov = float((gm & imask_dil).sum()) / float(g_a)
+                    if ov >= 0.55:
+                        absorbed_vg_idx.add(g_idx)
+
+                ys_i, xs_i = np.where(imask)
+                if len(xs_i) == 0:
+                    continue
+                unified_groups.append(
+                    {
+                        "mask": imask,
+                        "area": int(imask.sum()),
+                        "bbox": (int(xs_i.min()), int(ys_i.min()), int(xs_i.max()), int(ys_i.max())),
+                        "score": float(biref_global[imask].mean()),
+                        "is_hero": True,
+                        "is_unified_biref_island": True,
+                    }
+                )
+
+            # 3) 섬 밖의 독립 소품(연필, 작은 화분, 공구 등) 보존 + 화면 끝단 잘린 쓰레기 파편 제거
+            kept_outside: list[dict[str, Any]] = []
+            for g_idx, vg in enumerate(valid_groups):
+                if g_idx in absorbed_vg_idx:
+                    continue
+                gx1, gy1, gx2_inc, gy2_inc = vg["bbox"]
+                bw_v = gx2_inc - gx1 + 1
+                bh_v = gy2_inc - gy1 + 1
+                area_v = int(vg["area"])
+                fill_v = float(area_v) / float(max(1, bw_v * bh_v))
+                touches_edge = (gx1 <= 3) or (gy1 <= 3) or (gx2_inc >= w - 4) or (gy2_inc >= h - 4)
+                if touches_edge and area_v < int(0.0075 * img_area) and (min(bw_v, bh_v) < 95 or fill_v < 0.28):
+                    continue
+                kept_outside.append(vg)
+
+            valid_groups = unified_groups + kept_outside
+
         # 3-Tier Spatial Packing BiRefNet 추론 예산 결정 (CUDA=14, CPU=4 — 전역 1024x1024 고밀도 캐시 활용)
         is_cuda = False
         try:
@@ -3948,28 +4080,40 @@ def _extract_scene_3d_objects_v5(
             border_touch = (gx1 <= 2, gx2 >= w - 2, gy1 <= 2, gy2 >= h - 2)
             isnet_roi = isnet_prob[ry1:ry2, rx1:rx2] if isnet_prob is not None else None
 
-            alpha_use, true_void = enforce_zero_hole_alpha(
-                roi_rgb,
-                b_a,
-                roi_inst,
-                roi_gate,
-                isnet_roi,
-                border_touch,
-            )
-            # 3D 개체 외곽 바닥 투영 그림자 정리 (lazy import + 안전 가드)
-            try:
-                from src.scene3d_gestalt_graph import trim_cast_shadow_and_refine_contour
-
-                _shadow_res = trim_cast_shadow_and_refine_contour(roi_rgb, alpha_use)
-                _shadow_alpha = (
-                    _shadow_res[0]
-                    if isinstance(_shadow_res, tuple) and len(_shadow_res) >= 1
-                    else _shadow_res
+            if bool(vg.get("is_unified_biref_island", False)) and b_a is not None:
+                # [v6.4.0] BiRefNet 단일 3D 섬 전용 무결점 소프트 알파 (내부 100% 불투명 + 외곽 3px만 BiRefNet 부드러운 경계)
+                eroded_isl = cv2.erode(roi_inst.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                dil_isl = cv2.dilate(roi_inst.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                soft_edge = np.clip(b_a.astype(np.float32), 0.0, 1.0)
+                alpha_use = np.where(
+                    eroded_isl,
+                    1.0,
+                    np.where(roi_inst, np.maximum(soft_edge, 0.55), np.where(dil_isl & roi_gate, soft_edge * 0.85, 0.0)),
+                ).astype(np.float32)
+                true_void = ~roi_inst
+            else:
+                alpha_use, true_void = enforce_zero_hole_alpha(
+                    roi_rgb,
+                    b_a,
+                    roi_inst,
+                    roi_gate,
+                    isnet_roi,
+                    border_touch,
                 )
-                if isinstance(_shadow_alpha, np.ndarray) and _shadow_alpha.shape == alpha_use.shape:
-                    alpha_use = _shadow_alpha.astype(np.float32)
-            except Exception:
-                pass
+                # 3D 개체 외곽 바닥 투영 그림자 정리 (lazy import + 안전 가드)
+                try:
+                    from src.scene3d_gestalt_graph import trim_cast_shadow_and_refine_contour
+
+                    _shadow_res = trim_cast_shadow_and_refine_contour(roi_rgb, alpha_use)
+                    _shadow_alpha = (
+                        _shadow_res[0]
+                        if isinstance(_shadow_res, tuple) and len(_shadow_res) >= 1
+                        else _shadow_res
+                    )
+                    if isinstance(_shadow_alpha, np.ndarray) and _shadow_alpha.shape == alpha_use.shape:
+                        alpha_use = _shadow_alpha.astype(np.float32)
+                except Exception:
+                    pass
             rgba_p = _decontaminate_rgba_colors(roi_rgb, alpha_use, alpha_cut=0.14)
             rgba_p = post_decontam_zero_hole_fix(rgba_p, roi_rgb, true_void, border_touch, alpha_thr=40)
 
