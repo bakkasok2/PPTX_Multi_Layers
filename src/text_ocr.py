@@ -1468,8 +1468,8 @@ def _group_lines_to_clusters(
                 ):
                     continue
 
-                # [병합 2] 크기 연속성 [0.78, 1.28] (카드 셀 스택 면제)
-                if not is_card_cell_stack and not (0.78 <= size_ratio <= 1.28):
+                # [병합 2] 크기 연속성: 상/하단 폰트 크기 비 >= 1.18이면 소제목-본문 과병합 차단 (카드 셀 스택 면제)
+                if not is_card_cell_stack and max_pt / min_pt >= 1.18:
                     continue
 
                 # 로컬 u축 기준 짧은 후속 줄 포함률(contain_u) 계산
@@ -1512,21 +1512,28 @@ def _group_lines_to_clusters(
                 ):
                     continue
 
-                # [가드 4] 윗줄 Bold / 아랫줄 Regular 분리 (소제목-본문 보호, 카드 셀 스택 면제)
-                if (
-                    not is_card_cell_stack
-                    and last["bold"]
-                    and not ln["bold"]
-                    and len(cl) == 1
-                    and pt_last >= pt_ln * 0.98
-                ):
-                    same_style_para = (
-                        0.85 <= size_ratio <= 1.20
-                        and delta_e <= 18.0
-                        and gap_y <= h_ref * 0.40
-                    )
-                    if not same_style_para:
+                # [가드 4] 굵기(Bold <-> Regular) 및 정렬(center <-> left) 전환 차단 (소제목-본문 과병합 방지, 카드 셀 스택 면제)
+                if not is_card_cell_stack:
+                    if bool(last["bold"]) != bool(ln["bold"]):
                         continue
+                    # 상단 center 소제목(폭이 더 좁고 중앙 정렬) + 하단 left 본문 전환 차단
+                    if (
+                        not is_short_contained
+                        and last["poly_w"] < ln["poly_w"] * 0.88
+                        and center_diff < left_diff * 0.6
+                        and left_diff > max(10.0, h_ref * 0.45)
+                    ):
+                        continue
+                    # 이미 2줄 이상 정렬 축(center vs left)이 확립된 클러스터에 반대 정렬 줄 진입 차단
+                    if len(cl) >= 2 and not is_short_contained:
+                        cl_cxs = [c["cx"] * cos_t + c["cy"] * sin_t for c in cl]
+                        cl_lxs = [cx_i - c["poly_w"] * 0.5 for cx_i, c in zip(cl_cxs, cl)]
+                        is_cl_center = float(np.std(cl_cxs)) < 6.0 and float(np.std(cl_lxs)) > 10.0
+                        is_cl_left = float(np.std(cl_lxs)) < 6.0 and float(np.std(cl_cxs)) > 10.0
+                        if is_cl_center and center_diff > max(8.0, h_ref * 0.45) and left_diff <= max(6.0, h_ref * 0.30):
+                            continue
+                        if is_cl_left and left_diff > max(8.0, h_ref * 0.45) and center_diff <= max(6.0, h_ref * 0.30):
+                            continue
 
                 # [가드 4b] 콜론(:) 구분 헤딩 패턴(Core/Node A/Tier 1/Step 1/1.)과 본문 과병합 방지
                 if (
@@ -2220,9 +2227,19 @@ def extract_text_layers(
         if len(cl) >= 2:
             local_cys = [-c["cx"] * sin_t + c["cy"] * cos_t for c in cl]
             steps = [b - a for a, b in zip(local_cys[:-1], local_cys[1:]) if b > a]
-            font_px_equiv = max(4.0, block_pt / max(1e-6, pt_per_px))
-            raw_ls = ((float(np.mean(steps)) / font_px_equiv) * 0.80) if steps else 1.15
-            line_spacing = round(float(np.clip(raw_ls, 1.0, 1.38)), 2)
+            pt_max = max(line_pts) if line_pts else block_pt
+            pt_min = max(1.0, min(line_pts)) if line_pts else max(1.0, block_pt)
+            is_multi_size_block = is_cell_stack or (pt_max / pt_min >= 1.25)
+            if is_multi_size_block:
+                # 다중 크기 셀 스택(예: s03 [Pre-2025])은 작은 줄 기준 과대 계산 방지 -> [1.04, 1.12] 클램핑
+                ref_pt = float(np.mean(line_pts)) if line_pts else block_pt
+                font_px_equiv = max(4.0, ref_pt / max(1e-6, pt_per_px))
+                raw_ls = ((float(np.mean(steps)) / font_px_equiv) * 0.80) if steps else 1.08
+                line_spacing = round(float(np.clip(raw_ls, 1.04, 1.12)), 2)
+            else:
+                font_px_equiv = max(4.0, block_pt / max(1e-6, pt_per_px))
+                raw_ls = ((float(np.mean(steps)) / font_px_equiv) * 0.80) if steps else 1.15
+                line_spacing = round(float(np.clip(raw_ls, 1.0, 1.38)), 2)
         else:
             line_spacing = 1.15
 
@@ -2250,6 +2267,29 @@ def extract_text_layers(
                 "z_index": 100 + idx,
             }
         )
+
+    # 단일 줄 heading 좌측 정렬 상속:
+    # 바로 아래(수직 거리 <= 2.0 * h)에 좌측 X가 거의 일치(|x_head - x_body| <= 10px)하는
+    # 좌측 정렬(align == "left") 본문 블록이 존재하면 align = "left" 상속
+    for tb in textboxes:
+        if tb.get("role") != "heading":
+            continue
+        if len(tb.get("lines") or []) != 1:
+            continue
+        hx, hy, hw, hh = tb["bbox"]
+        hh_ref = max(1.0, float(hh))
+        for other in textboxes:
+            if other is tb:
+                continue
+            if other.get("align") != "left":
+                continue
+            if other.get("role") in ("title",):
+                continue
+            bx, by, bw, bh = other["bbox"]
+            v_gap = float(by) - float(hy + hh)
+            if -0.3 * hh_ref <= v_gap <= 2.0 * hh_ref and abs(float(hx) - float(bx)) <= 10.0:
+                tb["align"] = "left"
+                break
 
     # [v4.2 Stage C + 단일 슬라이드 Stage B] 멀티라인 한국어 규칙 교정 및 슬라이드 내 자가일관성 보정
     textboxes = postcorrect_slide_textboxes(textboxes)

@@ -5236,7 +5236,99 @@ def separate_slide_layers(
         "ui_speech_bubble": 4,
         "foreground_prop": 4,
     }
-    final_items.sort(key=lambda d: (tier_rank.get(d["layer_tier"], 9), -float((d["mask"] > 127).sum())))
+    def _item_sort_key(d: dict[str, Any]) -> tuple[int, int, int, float]:
+        _t = d["layer_tier"]
+        _tr = tier_rank.get(_t, 9)
+        _tbz = tier_base_z.get(_t, 90)
+        _m = d["mask"] > 127
+        _area = float(_m.sum())
+        if _t == "ui_speech_bubble":
+            _ys = np.where(_m)[0]
+            _y1 = int(_ys.min()) if _ys.size > 0 else 0
+            return (_tr, _tbz, _y1, -_area)
+        return (_tr, _tbz, 0, -_area)
+
+    final_items.sort(key=_item_sort_key)
+
+    # [v7.0 Z-Order 정합] 기본 티어 Z-index 산정 + scene_graph OCCLUDES(src -> dst) 국소 위상 보정
+    _plan_counters = {k: 0 for k in tier_base_z}
+    for _it in final_items:
+        _t = _it["layer_tier"]
+        _it["_planned_z"] = tier_base_z.get(_t, 90) + _plan_counters.get(_t, 0) * 2
+        _plan_counters[_t] = _plan_counters.get(_t, 0) + 1
+
+    _sg_edges_z = (scene_graph.get("edges") or []) if isinstance(scene_graph, dict) else []
+    _sg_nodes_z = (scene_graph.get("nodes") or []) if isinstance(scene_graph, dict) else []
+    if _sg_edges_z and final_items:
+        _total_px = float(max(1, h * w))
+        _item_bboxes_xyxy: list[tuple[int, int, int, int] | None] = []
+        _item_area_ratios: list[float] = []
+        _node_id_to_idx: dict[str, int] = {}
+        for _idx, _it in enumerate(final_items):
+            _mb = _it["mask"] > 127
+            _area_px = int(_mb.sum())
+            _item_area_ratios.append(float(_area_px) / _total_px)
+            if _area_px > 0:
+                _ys, _xs = np.where(_mb)
+                _item_bboxes_xyxy.append((int(_xs.min()), int(_ys.min()), int(_xs.max()) + 1, int(_ys.max()) + 1))
+            else:
+                _item_bboxes_xyxy.append(None)
+            _nid = _it.get("node_id")
+            if _nid:
+                _node_id_to_idx[str(_nid)] = _idx
+
+        _sg_node_by_id = {str(n.get("id")): n for n in _sg_nodes_z if isinstance(n, dict) and n.get("id")}
+
+        def _match_sg_node_to_item(nid: str) -> int | None:
+            if nid in _node_id_to_idx:
+                return _node_id_to_idx[nid]
+            nd = _sg_node_by_id.get(nid)
+            if not nd or not nd.get("bbox"):
+                return None
+            nb = nd["bbox"]
+            nx1, ny1, nw, nh = int(nb[0]), int(nb[1]), int(nb[2]), int(nb[3])
+            nx2, ny2 = nx1 + max(1, nw), ny1 + max(1, nh)
+            n_area = float(max(1, (nx2 - nx1) * (ny2 - ny1)))
+            best_i: int | None = None
+            best_iou = 0.25
+            for _i, _bb in enumerate(_item_bboxes_xyxy):
+                if _bb is None:
+                    continue
+                ix1, iy1 = max(nx1, _bb[0]), max(ny1, _bb[1])
+                ix2, iy2 = min(nx2, _bb[2]), min(ny2, _bb[3])
+                if ix2 <= ix1 or iy2 <= iy1:
+                    continue
+                inter = float((ix2 - ix1) * (iy2 - iy1))
+                b_area = float(max(1, (_bb[2] - _bb[0]) * (_bb[3] - _bb[1])))
+                iou = inter / max(1.0, n_area + b_area - inter)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_i = _i
+            return best_i
+
+        _occ_pairs: list[tuple[int, int]] = []
+        for _e in _sg_edges_z:
+            if not isinstance(_e, dict) or _e.get("type") != "OCCLUDES":
+                continue
+            _src_i = _match_sg_node_to_item(str(_e.get("src", "")))
+            _dst_i = _match_sg_node_to_item(str(_e.get("dst", "")))
+            if _src_i is None or _dst_i is None or _src_i == _dst_i:
+                continue
+            # src가 국소 소품(area_ratio < 0.25, 거대 통합 디오라마 판 제외)일 때만 z(src) > z(dst) 보정
+            _src_tier = final_items[_src_i]["layer_tier"]
+            if _item_area_ratios[_src_i] < 0.25 and _src_tier not in ("base_surface", "diorama_base"):
+                _occ_pairs.append((_src_i, _dst_i))
+
+        if _occ_pairs:
+            for _ in range(len(final_items)):
+                _changed = False
+                for _si, _di in _occ_pairs:
+                    if final_items[_si]["_planned_z"] <= final_items[_di]["_planned_z"]:
+                        final_items[_si]["_planned_z"] = final_items[_di]["_planned_z"] + 2
+                        _changed = True
+                if not _changed:
+                    break
+            final_items.sort(key=lambda d: int(d["_planned_z"]))
 
     objects_meta: list[dict[str, Any]] = []
     saved_objects_mask = np.zeros((h, w), dtype=np.uint8)
@@ -5323,7 +5415,10 @@ def separate_slide_layers(
                             or (_mat_norm in LAMA_FORBIDDEN_MATERIALS)
                             or (str(_erase_meta.get("material", "")) in LAMA_FORBIDDEN_MATERIALS)
                         )
-                        if not bool(_erase_meta.get("zero_residual_ok", True)) or int(_erase_meta.get("residual_final", 0)) > 0:
+                        if (not _is_forbid) and (
+                            not bool(_erase_meta.get("zero_residual_ok", True))
+                            or int(_erase_meta.get("residual_final", 0)) > 0
+                        ):
                             comb_extra = cv2.dilate(
                                 comb_txt,
                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
@@ -5342,7 +5437,7 @@ def separate_slide_layers(
                         # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거
                         obj_inner = cv2.erode(obj_u8, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
                         edge_txt_p = ((obj_u8 > 127) & (~obj_inner) & (comb_txt > 127)).astype(np.uint8) * 255
-                        if int((edge_txt_p > 127).sum()) >= 12 and (not _is_forbid or tier in _UI_TIERS_EXACT_TXT):
+                        if int((edge_txt_p > 127).sum()) >= 12 and (not _is_forbid):
                             edge_txt_dil_p = cv2.dilate(edge_txt_p, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
                             edge_in_p = ((obj_u8 > 127) & (edge_txt_dil_p > 127)).astype(np.uint8) * 255
                             cleaned_rgb = safe_hybrid_fallback(
@@ -5392,7 +5487,10 @@ def separate_slide_layers(
                         or (_mat_norm in LAMA_FORBIDDEN_MATERIALS)
                         or (str(_erase_meta.get("material", "")) in LAMA_FORBIDDEN_MATERIALS)
                     )
-                    if not bool(_erase_meta.get("zero_residual_ok", True)) or int(_erase_meta.get("residual_final", 0)) > 0:
+                    if (not _is_forbid) and (
+                        not bool(_erase_meta.get("zero_residual_ok", True))
+                        or int(_erase_meta.get("residual_final", 0)) > 0
+                    ):
                         comb_extra = cv2.dilate(
                             comb_txt,
                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
@@ -5411,7 +5509,7 @@ def separate_slide_layers(
                     # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거 (파란/초록 오염 0%!)
                     roi_inner = cv2.erode(roi_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
                     edge_txt = ((roi_mask > 127) & (~roi_inner) & (comb_txt > 127)).astype(np.uint8) * 255
-                    if int((edge_txt > 127).sum()) >= 12 and (not _is_forbid or tier in _UI_TIERS_EXACT_TXT):
+                    if int((edge_txt > 127).sum()) >= 12 and (not _is_forbid):
                         edge_txt_dil = cv2.dilate(edge_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
                         edge_in = ((roi_mask > 127) & (edge_txt_dil > 127)).astype(np.uint8) * 255
                         roi_rgb = safe_hybrid_fallback(
@@ -5502,7 +5600,7 @@ def separate_slide_layers(
         # 결번 없는 순차 ID 발번 (obj_001, obj_002, ...)
         seq_idx += 1
         obj_id = f"obj_{seq_idx:03d}"
-        z_idx = tier_base_z[tier] + tier_counters[tier] * 2
+        z_idx = int(item.get("_planned_z", tier_base_z[tier] + tier_counters[tier] * 2))
         tier_counters[tier] += 1
         if tier == "base_surface" and l1_assigned_id is None:
             l1_assigned_id = obj_id
@@ -5602,15 +5700,34 @@ def separate_slide_layers(
                 central_obj_mask = ((all_objects_mask > 127) & (~periph_extracted)).astype(np.uint8) * 255
             else:
                 central_obj_mask = all_objects_mask
-            # 중앙 추출 개체만 깔끔한 29x29 (+ 하방 25x9 접촉 그림자) 팽창으로 LaMa 점유율 20~42% 최적 구간 유지!
+            # 부유 상단 유리바(`ui_glass_bar`)는 바닥 접촉 그림자 없음 -> 11x11 타이트 팽창(하방 12px 미적용)으로 분리
+            gb_raw = scene_3d_aux_masks.get("ui_glass_bar_mask")
+            if gb_raw is not None and gb_raw.shape[:2] == (h, w):
+                glass_bar_extracted = (gb_raw > 127) & (central_obj_mask > 127)
+            else:
+                glass_bar_extracted = np.zeros((h, w), dtype=bool)
+            if int(glass_bar_extracted.sum()) > 0:
+                non_gb_central_mask = ((central_obj_mask > 127) & (~glass_bar_extracted)).astype(np.uint8) * 255
+                gb_only_mask = glass_bar_extracted.astype(np.uint8) * 255
+            else:
+                non_gb_central_mask = central_obj_mask
+                gb_only_mask = None
+            # 중앙 추출 개체(유리바 제외)만 깔끔한 29x29 (+ 하방 25x9 접촉 그림자) 팽창으로 LaMa 점유율 20~42% 최적 구간 유지!
             obj_dil = cv2.dilate(
-                central_obj_mask,
+                non_gb_central_mask,
                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)),
                 iterations=1,
             )
             k_sh_3d = np.zeros((25, 9), dtype=np.uint8)
             k_sh_3d[:13, :] = 1  # OpenCV dilate 기준 하방(+12px) 접촉 그림자 확장
             obj_dil = cv2.dilate(obj_dil, k_sh_3d, iterations=1)
+            if gb_only_mask is not None:
+                gb_dil = cv2.dilate(
+                    gb_only_mask,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+                    iterations=1,
+                )
+                obj_dil = np.maximum(obj_dil, gb_dil)
             txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
 
         bg_remove_mask = np.maximum(np.maximum(obj_dil, txt_dil), wm_dil)

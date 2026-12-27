@@ -154,6 +154,7 @@ def extract_ink_mask_and_attributes(
     # 4. 안티앨리어싱 제외 최심부 코어 픽셀(상위 20%)에서 선명한 글자 색상(HEX) 추출
     fg_indices = sub_mask > 0
     contrast_l = 180.0
+    fg_core_l = 0.0
     if np.any(fg_indices):
         fg_dists = dist_roi[fg_indices]
         fg_bgrs = roi_bgr[fg_indices]
@@ -170,10 +171,17 @@ def extract_ink_mask_and_attributes(
             fg_core_l = float(np.median(fg_labs[:, 0]))
 
         # 밝은 배경 위 어두운 무채색 글자의 안티앨리어싱 물빠짐 보정 (선명한 차콜/블랙 유지)
+        ch_span = float(np.max(med_bgr) - np.min(med_bgr))
         if not is_dark_bg_light_fg and float(np.max(med_bgr)) < 110.0:
-            ch_span = float(np.max(med_bgr) - np.min(med_bgr))
             if ch_span < 28.0:
                 med_bgr = med_bgr * 0.86
+        elif is_dark_bg_light_fg and ch_span < 28.0 and fg_core_l > 175.0:
+            # 반투명 물/유리 배경 위 흰 글자 청회색 번짐 보정: 무채색화 + 명도 1.08x 클램핑으로 순백 근접 복원
+            mean_v = float(np.mean(med_bgr))
+            neutral_bgr = med_bgr * 0.35 + mean_v * 0.65
+            med_bgr = np.clip(neutral_bgr * 1.08, 0.0, 255.0)
+            if float(np.min(med_bgr)) >= 235.0:
+                med_bgr = np.array([255.0, 255.0, 255.0], dtype=np.float32)
         color_hex = _bgr_to_hex(med_bgr)
         contrast_l = abs(fg_core_l - float(bg_lab[0]))
     else:
@@ -194,7 +202,12 @@ def extract_ink_mask_and_attributes(
             stroke_width = radius_px * 2.0
             stroke_ratio = stroke_width / ink_h
             sr_thresh = float(np.interp(ink_h, [14.0, 20.0, 28.0], [0.138, 0.130, 0.112]))
-            bold = (stroke_ratio >= sr_thresh) or (contrast_l < 115.0)
+            contrast_thresh = 115.0
+            if is_dark_bg_light_fg and fg_core_l > 175.0 and ink_w <= ink_h * 12.0:
+                # 반투명 배경 위 밝은 단문 라벨('예산 1조 원' 등) Bold 임계값 소폭 완화
+                sr_thresh *= 0.90
+                contrast_thresh = 128.0
+            bold = (stroke_ratio >= sr_thresh) or (contrast_l < contrast_thresh)
 
     return {
         "ink_mask": roi_mask,

@@ -1641,6 +1641,30 @@ def _classify_ui_host(
     if geom_type == "ellipse_circle":
         return None
 
+    # [v7.1] 원통형 3D 유리컵 오분류 차단: 세로형(aspect < 0.90, bh >= 120)이면서
+    # 상·하단 20% 구간의 수평 직선 에지 커버리지가 0.45 미만(타원형 림)이면 diorama_prop 유지
+    if aspect < 0.90 and bh >= 120:
+        band_h_20 = max(6, int(round(bh * 0.20)))
+        pad_x_cyl = max(2, int(round(bw * 0.10)))
+        cx1_cyl = max(0, bx1 + pad_x_cyl)
+        cx2_cyl = min(w, bx2 - pad_x_cyl)
+        if cx2_cyl > cx1_cyl + 8:
+            e_horiz_cyl = np.maximum(maps["sy_clean"], maps["r_rim"] * 1.5)
+            top_b_cyl = e_horiz_cyl[max(0, by1) : min(h, by1 + band_h_20), cx1_cyl:cx2_cyl]
+            bot_b_cyl = e_horiz_cyl[max(0, by2 - band_h_20) : min(h, by2), cx1_cyl:cx2_cyl]
+            top_cov_cyl = (
+                float(np.max(np.mean((top_b_cyl >= 22.0).astype(np.float32), axis=1)))
+                if top_b_cyl.size > 0
+                else 0.0
+            )
+            bot_cov_cyl = (
+                float(np.max(np.mean((bot_b_cyl >= 22.0).astype(np.float32), axis=1)))
+                if bot_b_cyl.size > 0
+                else 0.0
+            )
+            if 0.5 * (top_cov_cyl + bot_cov_cyl) < 0.45:
+                return None
+
     # [v5.2 핵심 가드 1] 원형 숫자 메달/배지("1","2","3" 등 단일 숫자)는 사각 ui_tile_3d가 아닌 3D/원형 소품(diorama_prop)으로 보존
     joined_txt = str(cluster.get("text_preview") or "").replace("/", "").strip()
     if len(joined_txt) <= 2 and joined_txt.isdigit() and 0.60 <= aspect <= 1.65:
@@ -1791,10 +1815,26 @@ def _classify_ui_host(
             and bh >= 58
         )
     )
-    if is_frosted_body:
-        tail_dir, ext_bbox, tail_score = _detect_speech_bubble_tail(
-            [bx, by, bw, bh], maps, text_mask_u8, h, w
-        )
+    # [v7.1] 따뜻한 원목 배경 투과 말풍선 분기 (s04 A/B등급 등)
+    is_warm_wood_bubble = False
+    warm_tail_res: tuple[str | None, list[int], float] | None = None
+    if (not is_frosted_body) and (med_l >= 165.0 and med_s < 130.0 and bh >= 52):
+        if rim_score >= 12.0 and rim_min >= 4.5:
+            is_warm_wood_bubble = True
+        else:
+            warm_tail_res = _detect_speech_bubble_tail(
+                [bx, by, bw, bh], maps, text_mask_u8, h, w
+            )
+            if warm_tail_res[2] >= 22.0:
+                is_warm_wood_bubble = True
+
+    if is_frosted_body or is_warm_wood_bubble:
+        if warm_tail_res is not None:
+            tail_dir, ext_bbox, tail_score = warm_tail_res
+        else:
+            tail_dir, ext_bbox, tail_score = _detect_speech_bubble_tail(
+                [bx, by, bw, bh], maps, text_mask_u8, h, w
+            )
         return {
             "kind": "ui_speech_bubble",
             "semantic_type": "ui_speech_bubble",
@@ -1832,6 +1872,8 @@ def _classify_ui_host(
             "med_sat": round(med_s, 1),
             "med_L": round(med_l, 1),
             "std_L": round(std_l, 1),
+            "rim_score": rim_score,
+            "rim_min": rim_min,
             **geom_attrs,
         },
     }
@@ -1879,26 +1921,50 @@ def _align_tile_grids_and_amodal_restore(
         return [], [], []
 
     # 열(col) 인덱스 부여: 가장 타일이 많은 행의 중심 x를 기준으로 열 매칭
+    # [v7.1] 격자 열 정렬 수평 게이트: 중심/좌변 오프셋 초과 시 동일 열 병합 금지
+    def _same_col_horiz_ok(box_a: list[int], box_b: list[int]) -> bool:
+        x1_a, w_a = float(box_a[0]), float(max(1, box_a[2]))
+        x1_b, w_b = float(box_b[0]), float(max(1, box_b[2]))
+        cx_a = x1_a + 0.5 * w_a
+        cx_b = x1_b + 0.5 * w_b
+        min_w = min(w_a, w_b)
+        return (
+            abs(cx_a - cx_b) <= max(32.0, 0.25 * min_w)
+            and abs(x1_a - x1_b) <= max(40.0, 0.30 * min_w)
+        )
+
     max_cols = max(len(r) for r in rows)
     ref_row = max(rows, key=len)
     col_centers = [n["bbox"][0] + n["bbox"][2] * 0.5 for n in ref_row]
 
     grid_edges: list[dict[str, Any]] = []
     cols_map: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    next_col_idx = max_cols
 
     for r_idx, row in enumerate(rows):
         used_cols: set[int] = set()
         for c_pos, node in enumerate(row):
-            if len(row) == max_cols:
+            if row is ref_row:
                 c_idx = c_pos
             else:
                 ncx = node["bbox"][0] + node["bbox"][2] * 0.5
-                best_c = min(
-                    (c for c in range(max_cols) if c not in used_cols),
-                    key=lambda c: abs(ncx - col_centers[c]),
-                    default=c_pos,
-                )
-                c_idx = best_c
+                cand_cols = [
+                    c
+                    for c in range(max_cols)
+                    if c not in used_cols
+                    and _same_col_horiz_ok(node["bbox"], ref_row[c]["bbox"])
+                ]
+                if cand_cols:
+                    c_idx = min(cand_cols, key=lambda c: abs(ncx - col_centers[c]))
+                    if cols_map[c_idx] and not all(
+                        _same_col_horiz_ok(node["bbox"], prev["bbox"])
+                        for prev in cols_map[c_idx]
+                    ):
+                        c_idx = next_col_idx
+                        next_col_idx += 1
+                else:
+                    c_idx = next_col_idx
+                    next_col_idx += 1
             used_cols.add(c_idx)
             node["attrs"]["grid_group"] = 0
             node["attrs"]["grid_row"] = r_idx
@@ -2910,6 +2976,49 @@ def _build_scene_3d_graph(
                 },
             }
         )
+
+    # 1-A2) [v7.1] 형제 말풍선 승격 패스: 확정 ui_speech_bubble이 존재할 때
+    #       med_l >= 160, med_s < 135, rim_score >= 10.0 이고 계단식 근접(gap <= 60px)한
+    #       ui_tile_3d를 ui_speech_bubble로 재분류한다 (연쇄 승격 지원).
+    if any(n["kind"] == "ui_speech_bubble" for n in ui_nodes):
+        promoted_any = True
+        while promoted_any:
+            promoted_any = False
+            confirmed_bubbles = [n for n in ui_nodes if n["kind"] == "ui_speech_bubble"]
+            for n in ui_nodes:
+                if n["kind"] != "ui_tile_3d":
+                    continue
+                n_attrs = n.get("attrs") or {}
+                if (
+                    float(n_attrs.get("med_L", 0.0)) < 160.0
+                    or float(n_attrs.get("med_sat", 999.0)) >= 135.0
+                    or float(n_attrs.get("rim_score", 0.0)) < 10.0
+                ):
+                    continue
+                if not any(
+                    _bbox_gap_distance(n["bbox"], b["bbox"]) <= 60.0
+                    for b in confirmed_bubbles
+                ):
+                    continue
+                body_box = list(n["bbox"])
+                if str(n_attrs.get("geom_type") or "axis_rect") not in ("diamond", "rotated_rect_or_quad"):
+                    body_box[3] = max(16, int(body_box[3]) - 6)
+                tail_dir, ext_bbox, tail_score = _detect_speech_bubble_tail(
+                    body_box, maps, text_mask_u8, h, w
+                )
+                n["kind"] = "ui_speech_bubble"
+                n["semantic_type"] = "ui_speech_bubble"
+                n["level"] = 3
+                n["bbox"] = ext_bbox
+                n_attrs["material"] = "frosted_glass"
+                n_attrs["body_bbox"] = body_box
+                n_attrs["pointer_dir"] = tail_dir
+                n_attrs["tail_score"] = tail_score
+                n_attrs["grid_group"] = None
+                n_attrs["grid_row"] = None
+                n_attrs["grid_col"] = None
+                n_attrs["promoted_sibling_bubble"] = True
+                promoted_any = True
 
     # 1-B) 동일 ui_speech_bubble 사각 프레임 내부 상단 헤더 띠 + 하단 본문 중복 분할 병합
     ui_nodes = _merge_speech_bubble_headers(

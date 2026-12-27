@@ -92,12 +92,20 @@ def _parse_hex_color(color_hex: str | None, default: tuple[int, int, int] = (26,
         return RGBColor(*default)
 
 
-def _apply_font_xml_all_scripts(run, family_name: str) -> None:
-    """PowerPoint 한글 폴백 방지를 위해 a:latin, a:ea, a:cs, a:sym 모두에 폰트명 주입."""
+def _apply_font_xml_all_scripts(
+    run,
+    family_name: str,
+    letter_spacing_spc: int | None = None,
+) -> None:
+    """PowerPoint 한글 폴백 방지를 위해 a:latin, a:ea, a:cs, a:sym 모두에 폰트명 주입.
+    letter_spacing_spc 지정 시 <a:rPr spc="..."/> (1/100 pt 단위) 미세 자간 설정.
+    """
     if not family_name:
         return
     run.font.name = family_name
     rPr = run._r.get_or_add_rPr()
+    if letter_spacing_spc is not None:
+        rPr.set("spc", str(int(letter_spacing_spc)))
     # OOXML 스키마 순서(latin -> ea -> cs -> sym)를 유지하며 업데이트/삽입
     for tag in ("a:latin", "a:ea", "a:cs", "a:sym"):
         el = rPr.find(qn(tag))
@@ -182,8 +190,67 @@ def _add_textbox(
         rotation_deg = float(txt_item.get("rotation_deg") or 0.0)
     except (TypeError, ValueError):
         rotation_deg = 0.0
+    is_rotated = abs(rotation_deg) >= ROTATION_THRESHOLD_DEG
 
-    if abs(rotation_deg) >= ROTATION_THRESHOLD_DEG:
+    # 개별 텍스트박스 명시 오버라이드 -> 전체 font_override -> 텍스트별 자동 매칭 font_name 순
+    item_font_override = txt_item.get("font_override")
+    family_name = (
+        str(item_font_override).strip()
+        if item_font_override
+        else (
+            str(font_override).strip()
+            if font_override
+            else str(txt_item.get("font_name") or "Malgun Gothic").strip()
+        )
+    )
+    is_malgun = family_name.strip().lower() in ("malgun gothic", "맑은 고딕")
+    base_pt = float(txt_item.get("font_size_pt") or 12.0)
+    base_pt = max(4.0, round(base_pt, 1))
+    is_bold = bool(txt_item.get("bold", False))
+    color_rgb = _parse_hex_color(txt_item.get("color_hex"))
+    line_spacing = txt_item.get("line_spacing")
+    try:
+        line_spacing_val = float(line_spacing) if line_spacing is not None else 1.15
+        if line_spacing_val <= 0.5 or line_spacing_val > 4.0:
+            line_spacing_val = 1.15
+    except (TypeError, ValueError):
+        line_spacing_val = 1.15
+
+    # 줄별 텍스트 및 개별 폰트 크기(존재 시) 매핑
+    raw_lines = text_str.splitlines()
+    if not raw_lines:
+        raw_lines = [text_str]
+
+    line_meta = txt_item.get("lines")
+    line_pts: list[float] = []
+    line_bolds: list[bool] = []
+    if isinstance(line_meta, list) and len(line_meta) > 0:
+        for idx_l in range(len(raw_lines)):
+            if idx_l < len(line_meta) and isinstance(line_meta[idx_l], dict):
+                lm = line_meta[idx_l]
+                lpt = lm.get("font_size_pt")
+                line_pts.append(max(4.0, round(float(lpt), 1)) if lpt else base_pt)
+                lbold = lm.get("bold")
+                line_bolds.append(bool(lbold) if lbold is not None else is_bold)
+            else:
+                line_pts.append(base_pt)
+                line_bolds.append(is_bold)
+    else:
+        line_pts = [base_pt] * len(raw_lines)
+        line_bolds = [is_bold] * len(raw_lines)
+
+    # 다중 크기 줄 블록에서 컨테이너 오버플로 방지용 줄간격 상한 가드
+    if len(line_pts) >= 2 and (max(line_pts) / max(1.0, min(line_pts)) >= 1.25):
+        line_spacing_val = min(line_spacing_val, 1.12)
+
+    # 수직 앵커 결정 (명시적 middle 지정 단일 줄이 아니면 MSO_ANCHOR.TOP)
+    v_anchor_key = str(txt_item.get("vertical_anchor") or "top").strip().lower()
+    if v_anchor_key == "middle" and len(raw_lines) == 1:
+        tf_vertical_anchor = MSO_ANCHOR.MIDDLE
+    else:
+        tf_vertical_anchor = MSO_ANCHOR.TOP
+
+    if is_rotated:
         # v7.0: 정렬(left/center/right) 기준점을 고정한 채 회전 축 u=(cos φ, sin φ) 방향으로
         # 폭 여유 패딩(pad) 중심 보정하여 회전 시 텍스트 시작/끝 위치 틀어짐 방지
         x, y, w, h = [float(v) for v in bbox]
@@ -208,6 +275,12 @@ def _add_textbox(
         px_y = new_cy - px_h * 0.5
     else:
         px_x, px_y, px_w, px_h = _compute_padded_text_bbox(bbox, align_key, img_w, img_h)
+        # PowerPoint Malgun Gothic 상단 내부 리딩(Ascent) Y-오프셋 보정:
+        # MSO_ANCHOR.TOP 비회전 블록에서 첫 줄 폰트 픽셀 높이의 11%만큼 상향 보정
+        if tf_vertical_anchor == MSO_ANCHOR.TOP and slide_h_emu > 0 and img_h > 0:
+            slide_h_pt = float(slide_h_emu) / 12700.0
+            first_line_font_px = float(line_pts[0]) * (float(img_h) / max(1e-6, slide_h_pt))
+            px_y = max(0.0, px_y - float(int(round(0.11 * first_line_font_px))))
 
     left = Emu(_px_to_emu(px_x, img_w, slide_w_emu))
     top = Emu(_px_to_emu(px_y, img_h, slide_h_emu))
@@ -215,7 +288,7 @@ def _add_textbox(
     height = Emu(max(1, _px_to_emu(px_h, img_h, slide_h_emu)))
 
     tx_box = slide.shapes.add_textbox(left, top, width, height)
-    if abs(rotation_deg) >= ROTATION_THRESHOLD_DEG:
+    if is_rotated:
         tx_box.rotation = float(rotation_deg)
     # 기본 테두리/채우기 없음 명시
     tx_box.fill.background()
@@ -227,49 +300,11 @@ def _add_textbox(
     tf.margin_right = Emu(0)
     tf.margin_top = Emu(0)
     tf.margin_bottom = Emu(0)
-    tf.vertical_anchor = MSO_ANCHOR.TOP
+    tf.vertical_anchor = tf_vertical_anchor
     _ensure_sp_autofit(tf)
 
-    # 개별 텍스트박스 명시 오버라이드 -> 전체 font_override -> 텍스트별 자동 매칭 font_name 순
-    item_font_override = txt_item.get("font_override")
-    family_name = (
-        str(item_font_override).strip()
-        if item_font_override
-        else (
-            str(font_override).strip()
-            if font_override
-            else str(txt_item.get("font_name") or "Malgun Gothic").strip()
-        )
-    )
-    base_pt = float(txt_item.get("font_size_pt") or 12.0)
-    base_pt = max(4.0, round(base_pt, 1))
-    is_bold = bool(txt_item.get("bold", False))
-    color_rgb = _parse_hex_color(txt_item.get("color_hex"))
-    line_spacing = txt_item.get("line_spacing")
-    try:
-        line_spacing_val = float(line_spacing) if line_spacing is not None else 1.15
-        if line_spacing_val <= 0.5 or line_spacing_val > 4.0:
-            line_spacing_val = 1.15
-    except (TypeError, ValueError):
-        line_spacing_val = 1.15
-
-    # 줄별 텍스트 및 개별 폰트 크기(존재 시) 매핑
-    raw_lines = text_str.splitlines()
-    if not raw_lines:
-        raw_lines = [text_str]
-
-    line_meta = txt_item.get("lines")
-    line_pts: list[float] = []
-    line_bolds: list[bool] = []
-    if isinstance(line_meta, list) and len(line_meta) == len(raw_lines):
-        for lm in line_meta:
-            lpt = lm.get("font_size_pt") if isinstance(lm, dict) else None
-            line_pts.append(max(4.0, round(float(lpt), 1)) if lpt else base_pt)
-            lbold = lm.get("bold") if isinstance(lm, dict) else None
-            line_bolds.append(bool(lbold) if lbold is not None else is_bold)
-    else:
-        line_pts = [base_pt] * len(raw_lines)
-        line_bolds = [is_bold] * len(raw_lines)
+    # Malgun Gothic 폴백 사용 시 미세 자간 압축(-20 = -0.2pt)으로 줄바꿈 증가 및 우측 경계 이탈 차단
+    letter_spacing_spc = -20 if is_malgun else None
 
     for idx, line_text in enumerate(raw_lines):
         p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
@@ -277,13 +312,14 @@ def _add_textbox(
         p.space_before = Pt(0)
         p.space_after = Pt(0)
         p.line_spacing = line_spacing_val
+        p.font.size = Pt(line_pts[idx])
 
         run = p.add_run()
         run.text = line_text
         run.font.size = Pt(line_pts[idx])
         run.font.bold = line_bolds[idx]
         run.font.color.rgb = color_rgb
-        _apply_font_xml_all_scripts(run, family_name)
+        _apply_font_xml_all_scripts(run, family_name, letter_spacing_spc=letter_spacing_spc)
 
 
 def build_pptx_from_layers(
