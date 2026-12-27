@@ -680,7 +680,12 @@ def _build_text_masks(
             loaded = cv2.resize(loaded, (w, h), interpolation=cv2.INTER_NEAREST)
         stroke_mask = (loaded > 127).astype(np.uint8) * 255
 
+    k_rot_solid = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    k_rot_tight = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
     for item in texts:
+        rot = float(item.get("rotation_deg") or 0.0)
+        is_rotated = abs(rot) >= 2.2
         sub_boxes: list[list[int]] = []
         if item.get("lines"):
             for ln in item["lines"]:
@@ -692,8 +697,45 @@ def _build_text_masks(
             bx, by, bw, bh = [int(round(v)) for v in bbox]
             if bw <= 2 or bh <= 2:
                 continue
-            solid_mask[max(0, by - 5) : min(h, by + bh + 5), max(0, bx - 5) : min(w, bx + bw + 5)] = 255
-            tight_mask[max(0, by - 1) : min(h, by + bh + 1), max(0, bx - 1) : min(w, bx + bw + 1)] = 255
+            if not is_rotated:
+                solid_mask[max(0, by - 5) : min(h, by + bh + 5), max(0, bx - 5) : min(w, bx + bw + 5)] = 255
+                tight_mask[max(0, by - 1) : min(h, by + bh + 1), max(0, bx - 1) : min(w, bx + bw + 1)] = 255
+            else:
+                x0, y0 = max(0, bx - 5), max(0, by - 5)
+                x1, y1 = min(w, bx + bw + 5), min(h, by + bh + 5)
+                stroke_roi = stroke_mask[y0:y1, x0:x1]
+                if int(stroke_roi.sum()) > 0:
+                    solid_mask[y0:y1, x0:x1] = np.maximum(
+                        solid_mask[y0:y1, x0:x1], cv2.dilate(stroke_roi, k_rot_solid)
+                    )
+                    tight_mask[y0:y1, x0:x1] = np.maximum(
+                        tight_mask[y0:y1, x0:x1], cv2.dilate(stroke_roi, k_rot_tight)
+                    )
+                else:
+                    cx = bx + bw * 0.5
+                    cy = by + bh * 0.5
+                    rad = np.deg2rad(abs(rot))
+                    cos_a = float(abs(np.cos(rad)))
+                    sin_a = float(abs(np.sin(rad)))
+                    det = cos_a * cos_a - sin_a * sin_a
+                    bw_rot = 0.0
+                    bh_rot = 0.0
+                    if abs(det) > 0.15:
+                        w_est = (bw * cos_a - bh * sin_a) / det
+                        h_est = (bh * cos_a - bw * sin_a) / det
+                        if w_est > 4.0 and h_est > 4.0:
+                            bw_rot, bh_rot = float(w_est), float(h_est)
+                    if bw_rot <= 4.0 or bh_rot <= 4.0:
+                        font_sz = float(item.get("font_size_px") or 0.0)
+                        bh_rot = max(
+                            8.0,
+                            min(float(min(bw, bh)), font_sz * 1.45 if font_sz > 0.0 else float(min(bw, bh)) * 0.45),
+                        )
+                        bw_rot = max(bh_rot, float(np.hypot(bw, bh)) - bh_rot * 0.5)
+                    pts_solid = np.int32(np.round(cv2.boxPoints(((cx, cy), (bw_rot + 10.0, bh_rot + 10.0), rot))))
+                    pts_tight = np.int32(np.round(cv2.boxPoints(((cx, cy), (bw_rot + 2.0, bh_rot + 2.0), rot))))
+                    cv2.fillConvexPoly(solid_mask, pts_solid, 255)
+                    cv2.fillConvexPoly(tight_mask, pts_tight, 255)
 
     if int(stroke_mask.sum()) > 0:
         solid_mask = np.maximum(solid_mask, cv2.dilate(stroke_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))))
@@ -3836,7 +3878,7 @@ def _extract_scene_3d_objects_v5(
             island_masks: list[np.ndarray] = []
             for cid in range(1, n_bi):
                 c_area = int(st_bi[cid, cv2.CC_STAT_AREA])
-                if c_area < 2000:
+                if c_area < 1200:
                     continue
                 cm = lbl_bi == cid
                 if c_area >= 40000:
@@ -3887,9 +3929,12 @@ def _extract_scene_3d_objects_v5(
             # 2) 대형 3D 섬(area >= 18000px)은 내부 파편 valid_groups를 1개 단일 무결점 섬으로 통합
             absorbed_vg_idx: set[int] = set()
             unified_groups: list[dict[str, Any]] = []
+            small_island_candidates: list[np.ndarray] = []
             for imask in island_masks:
                 i_area = int(imask.sum())
                 if i_area < 18000:
+                    if i_area >= 1200:
+                        small_island_candidates.append(imask)
                     continue
                 # 스마트 내부 구멍 채우기: 작은 구멍(< 4%) 또는 배경색이 아닌 구멍(ΔE > 16)은 100% 채움!
                 # (오러리 링 사이처럼 진짜 책상 배경이 비치는 큰 구멍만 투명 유지)
@@ -3932,6 +3977,51 @@ def _extract_scene_3d_objects_v5(
                     }
                 )
 
+            # 2b) 소형 고신뢰 BiRefNet 3D 소품 회수 (1200 <= i_area < 18000, 예: s02 제주도+빨간 깃발 ~3500px)
+            small_recovered_islands: list[dict[str, Any]] = []
+            if small_island_candidates:
+                existing_union = np.zeros((h, w), dtype=bool)
+                for vg in valid_groups:
+                    existing_union |= vg["mask"]
+                for ug in unified_groups:
+                    existing_union |= ug["mask"]
+                text_bool = solid_text_mask > 127
+                for imask in small_island_candidates:
+                    i_area = int(imask.sum())
+                    if i_area < 1200 or i_area >= 18000:
+                        continue
+                    # 게이트 1: 기존 valid_groups 및 unified_groups 합집합과 겹침 비율 < 0.25
+                    if float((imask & existing_union).sum()) / float(i_area) >= 0.25:
+                        continue
+                    # 게이트 2: 텍스트 겹침 비율 < 0.15
+                    if float((imask & text_bool).sum()) / float(i_area) >= 0.15:
+                        continue
+                    # 게이트 3: BiRefNet 평균 신뢰도 >= 0.60
+                    biref_mean = float(biref_global[imask].mean())
+                    if biref_mean < 0.60:
+                        continue
+                    # 게이트 4: 배경 대비 색차 >= 18.0 AND (끝단 미접촉 또는 mean(biref) >= 0.78)
+                    bg_de = float(np.linalg.norm(np.median(lab_c[imask], axis=0) - desk_bg_lab))
+                    if bg_de < 18.0:
+                        continue
+                    ys_i, xs_i = np.where(imask)
+                    if len(xs_i) == 0:
+                        continue
+                    ix1, iy1, ix2_inc, iy2_inc = int(xs_i.min()), int(ys_i.min()), int(xs_i.max()), int(ys_i.max())
+                    touches_edge_i = (ix1 <= 3) or (iy1 <= 3) or (ix2_inc >= w - 4) or (iy2_inc >= h - 4)
+                    if touches_edge_i and biref_mean < 0.78:
+                        continue
+                    small_recovered_islands.append(
+                        {
+                            "mask": imask,
+                            "area": i_area,
+                            "bbox": (ix1, iy1, ix2_inc, iy2_inc),
+                            "score": biref_mean,
+                            "is_hero": False,
+                            "is_unified_biref_island": True,
+                        }
+                    )
+
             # 3) 섬 밖의 독립 소품(연필, 작은 화분, 공구 등) 보존 + 화면 끝단 잘린 쓰레기 파편 제거
             kept_outside: list[dict[str, Any]] = []
             for g_idx, vg in enumerate(valid_groups):
@@ -3946,6 +4036,9 @@ def _extract_scene_3d_objects_v5(
                 if touches_edge and area_v < int(0.0075 * img_area) and (min(bw_v, bh_v) < 95 or fill_v < 0.28):
                     continue
                 kept_outside.append(vg)
+
+            if small_recovered_islands:
+                kept_outside.extend(small_recovered_islands)
 
             valid_groups = unified_groups + kept_outside
 

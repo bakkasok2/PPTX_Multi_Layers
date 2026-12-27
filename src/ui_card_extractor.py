@@ -1356,6 +1356,7 @@ def _snap_quad_edges_subpixel(
     fitted_lines: list[tuple[np.ndarray, float]] = []
     fit_ok_flags: list[bool] = []
     bevel_extended_edges: list[int] = []
+    double_border_edges_cnt = 0
     cos_12deg = math.cos(math.radians(12.0))
 
     # Stage B + Stage C: 4변 독립 피팅 및 3D 하향 베벨 확장
@@ -1401,7 +1402,8 @@ def _snap_quad_edges_subpixel(
 
         if is_glass:
             rim_v = r_rim[yi, xi]
-            resp = (rim_v * 2.6 + g_dir * 0.75 + de_step * 0.45) * tw
+            raw_resp = (rim_v * 2.6 + g_dir * 0.75 + de_step * 0.45) * tw
+            resp = raw_resp
             min_peak = 8.0
         else:
             # Lab 극성 게이트: 안쪽은 도형 색, 바깥쪽은 이질 배경 색으로 이탈
@@ -1411,24 +1413,50 @@ def _snap_quad_edges_subpixel(
             polarity_ok = ((de_out_tile > de_in_tile + 6.0) & (de_in_tile < 56.0)) | (
                 (nk[1] > 0.30) & (l_drop > 12.0) & (lab_in[:, :, 0] > 30.0)
             )
-            resp = (g_dir * 0.85 + de_step * 0.80) * tw * np.where(polarity_ok, 1.0, 0.22)
+            raw_resp = (g_dir * 0.85 + de_step * 0.80) * tw
+            resp = raw_resp * np.where(polarity_ok, 1.0, 0.22)
             min_peak = 10.0
 
+        raw_resp = np.where(in_b, raw_resp, 0.0)
         resp = np.where(in_b, resp, 0.0)
 
-        # 각 샘플점별 최강 피크 + 3점 포물선 서브픽셀 보간
+        # 각 샘플점별 최강 피크 + Outermost-Valid-Edge Gate + 3점 포물선 서브픽셀 보간
         valid_pts: list[np.ndarray] = []
         valid_ws: list[float] = []
+        outer_promoted_cnt = 0
         for j in range(m_pts):
             row_r = resp[j]
+            row_raw = raw_resp[j]
             idx_m = int(np.argmax(row_r))
             v_m = float(row_r[idx_m])
             if v_m < min_peak:
                 continue
+            use_raw_interp = False
+            if kind == "ui_tile_3d":
+                # [v7.2 B5] Outermost-Valid-Edge Gate: 이중 테두리 내부 경계 오스냅 방지
+                # 갈색 테두리는 de_in_tile >= 56 으로 polarity_ok 페널티를 받을 수 있으므로 raw_resp 기준 평가
+                outer_idx: int | None = None
+                for idx_k in range(idx_m + 3, min(n_t - 1, idx_m + 17)):
+                    vk = float(row_raw[idx_k])
+                    if vk >= float(row_raw[idx_k - 1]) and vk >= float(row_raw[idx_k + 1]):
+                        if (
+                            vk >= max(min_peak, 0.45 * v_m)
+                            and float(de_step[j, idx_k]) >= 12.0
+                            and float(de_out_tile[j, idx_k]) > float(de_in_tile[j, idx_k]) + 4.0
+                        ):
+                            band_l = lab_map[yi[j, idx_m + 1 : idx_k], xi[j, idx_m + 1 : idx_k], 0]
+                            if band_l.size > 0 and float(np.std(band_l)) <= 28.0:
+                                outer_idx = idx_k
+                if outer_idx is not None:
+                    idx_m = outer_idx
+                    v_m = float(row_raw[idx_m])
+                    use_raw_interp = True
+                    outer_promoted_cnt += 1
             t_sub = float(t_grid[idx_m])
             if 0 < idx_m < n_t - 1:
-                ym1 = float(row_r[idx_m - 1])
-                yp1 = float(row_r[idx_m + 1])
+                interp_row = row_raw if use_raw_interp else row_r
+                ym1 = float(interp_row[idx_m - 1])
+                yp1 = float(interp_row[idx_m + 1])
                 denom_p = ym1 - 2.0 * v_m + yp1
                 if abs(denom_p) > 1e-6:
                     delta_p = float(np.clip(0.5 * (ym1 - yp1) / denom_p, -0.5, 0.5))
@@ -1452,18 +1480,25 @@ def _snap_quad_edges_subpixel(
                 d_star = d_fit
                 edge_ok = True
 
+        is_double_border_edge = (len(valid_pts) > 0) and (outer_promoted_cnt >= max(3, int(0.35 * len(valid_pts))))
+        if is_double_border_edge:
+            double_border_edges_cnt += 1
+
         # Stage C: 3D 베벨 두께 보존 (kind == "ui_tile_3d" & n_{k,y}^* > 0.30 인 모든 하향 변!)
         if kind == "ui_tile_3d" and float(n_star[1]) > 0.30:
             # 확정 직선 위로 기준점 투영
             proj_shift = d_star - (q_pts @ n_star)
             base_pts = q_pts + proj_shift[:, None] * n_star[None, :]
 
-            # [v7.1] 기포함 베벨 스킵 가드: 확정 하단 변 안쪽 [-10..-2px] 중앙 휘도가 이미 베벨처럼 어두우면 스킵
+            # [v7.1/v7.2] 기포함 베벨 스킵 가드: 확정 하단 변 안쪽 [-10..-2px] 중앙 휘도가 이미 베벨처럼 어두우면 스킵
+            # 단, 이중 테두리 카드는 안쪽이 갈색 테두리 띠이므로 하단 베벨 탐색을 허용한다.
             t_chk_in = np.linspace(-10.0, -2.0, 5)
             chk_x = np.clip(np.round(base_pts[:, 0:1] + t_chk_in[None, :] * n_star[0]).astype(np.int32), 0, w - 1)
             chk_y = np.clip(np.round(base_pts[:, 1:2] + t_chk_in[None, :] * n_star[1]).astype(np.int32), 0, h - 1)
             l_in_edge = float(np.median(lab_map[chk_y, chk_x, 0]))
-            if l_in_edge > float(lab_in_med[0]) - 20.0:
+            in_edge_bright = l_in_edge > float(lab_in_med[0]) - 20.0
+            allow_double_border_bevel = is_double_border_edge or (double_border_edges_cnt >= 2)
+            if in_edge_bright or allow_double_border_bevel:
                 t_bev = np.arange(2.0, 13.0, 1.0, dtype=np.float64)  # [+2, +12]
                 bx_g = base_pts[:, 0:1] + t_bev[None, :] * n_star[0]
                 by_g = base_pts[:, 1:2] + t_bev[None, :] * n_star[1]
@@ -1515,12 +1550,13 @@ def _snap_quad_edges_subpixel(
                             )
                             de_bev_bg = float(np.linalg.norm(bevel_lab - outer_bg_lab))
 
-                            # [v7.1] 크러스트 거부 게이트: 휘도·균일도·색도차 모두 충족 시에만 확장
+                            # [v7.2 B5] 크러스트 거부 게이트: 휘도·균일도·색도차 모두 충족 시에만 확장
                             if (
-                                l_bevel >= max(42.0, 0.45 * float(lab_in_med[0]))
+                                l_bevel >= max(36.0, 0.38 * float(lab_in_med[0]))
                                 and std_l_bevel <= 28.0
-                                and chroma_diff <= 22.0
+                                and chroma_diff <= 32.0
                                 and de_bev_bg >= 14.0
+                                and (in_edge_bright or (l_bevel < l_in_edge - 10.0))
                             ):
                                 d_star += d_bevel
                                 bevel_extended_edges.append(k)

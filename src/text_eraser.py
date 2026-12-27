@@ -480,6 +480,21 @@ def _extract_top_face_mask(
                     side_bevel = side_band & (~txt_guard) & ((top_l - l_ch) > 26.0)
                     top_face = obj_b & (~dark_bevel) & (~side_bevel)
                     if int(top_face.sum()) >= int(obj_b.sum()) * 0.35:
+                        # Interior-Core & Frame-Lock 보강: 외곽 프레임 띠의 이질 색상(갈색 마분지 프레임/베벨) 100% 배제
+                        core_zone = top_face & (u_norm >= 0.15) & (u_norm <= 0.85) & (v_norm >= 0.15) & (v_norm <= 0.82)
+                        core_ref = core_zone & (~_dilate_bool(txt_b, 5))
+                        if int(core_ref.sum()) < 24:
+                            core_ref = core_zone & (~txt_b)
+                        if int(core_ref.sum()) < 24:
+                            core_ref = core_zone
+                        if int(core_ref.sum()) >= 20:
+                            med_core = np.median(lab[core_ref], axis=0)
+                            de_core = np.linalg.norm(lab - med_core[None, None, :], axis=2)
+                            frame_band = obj_b & ((u_norm <= 0.10) | (u_norm >= 0.90) | (v_norm <= 0.10) | (v_norm >= 0.86))
+                            frame_excl = frame_band & (~txt_b) & (de_core > 14.0)
+                            cand_top = top_face & (~frame_excl)
+                            if int(cand_top.sum()) >= 120:
+                                top_face = cand_top
                         return top_face
         except Exception as exc:
             logger.debug("_extract_top_face_mask quad_info 경로 폴백: %s", exc)
@@ -509,7 +524,23 @@ def _extract_top_face_mask(
     side_bevel = obj_b & (~_erode_bool(obj_b, 7)) & (~txt_guard) & ((top_l - l_ch) > 26.0)
     top_face = obj_b & (~dark_bevel) & (~side_bevel)
     if int(top_face.sum()) < int(obj_b.sum()) * 0.35:
-        return obj_b.copy()
+        top_face = obj_b.copy()
+
+    # Interior-Core & Frame-Lock 보강 (quad_info 미제공 경로)
+    core_zone = top_face & _erode_bool(obj_b, 19)
+    core_ref = core_zone & (~_dilate_bool(txt_b, 5))
+    if int(core_ref.sum()) < 24:
+        core_ref = core_zone & (~txt_b)
+    if int(core_ref.sum()) < 24:
+        core_ref = core_zone
+    if int(core_ref.sum()) >= 20:
+        med_core = np.median(lab[core_ref], axis=0)
+        de_core = np.linalg.norm(lab - med_core[None, None, :], axis=2)
+        frame_band = obj_b & (~_erode_bool(obj_b, 25))
+        frame_excl = frame_band & (~txt_b) & (de_core > 14.0)
+        cand_top = top_face & (~frame_excl)
+        if int(cand_top.sum()) >= 120:
+            top_face = cand_top
     return top_face
 
 
@@ -1052,7 +1083,7 @@ def _build_border_lock_mask(
         if gold_rim.any():
             lock |= _dilate_bool(gold_rim, 3) & obj_b
     elif mat == "frosted_glass":
-        glass_rim = rim_band & ((l_ch - med_l) > 12.0)
+        glass_rim = rim_band & (np.abs(l_ch - med_l) > 12.0)
         if glass_rim.any():
             lock |= (_dilate_bool(glass_rim, 3) & obj_b & (~dark_ink_excl))
     elif mat in ("smooth_metallic", "smooth_solid", "connected_diagram"):
@@ -1311,21 +1342,40 @@ def _erase_frosted_glass(
 
     def _optical_fill(cur_rgb: np.ndarray, fill_zone: np.ndarray, active_lock: np.ndarray, seed: int) -> np.ndarray:
         out_canvas = cur_rgb.astype(np.float32)
+        inner_core_glass = _erode_bool(obj_b, 21)
+        l_ch_cur = cv2.cvtColor(cur_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
         for z_idx, z_mask in enumerate(subzones):
             z_fill = fill_zone & z_mask & (~active_lock) & (~photo_lock_b)
             if not z_fill.any():
                 continue
 
             z_edit = m_inner & z_mask & (~active_lock) & (~photo_lock_b)
-            valid_w = z_edit & (~_dilate_bool(z_fill, 3))
-            if int(valid_w.sum()) < 24:
-                valid_w = z_edit & (~z_fill)
-            if int(valid_w.sum()) < 20:
-                valid_w = z_mask & (~active_lock) & (~photo_lock_b) & (~z_fill)
-            if int(valid_w.sum()) < 12:
-                valid_w = m_editable & (~fill_zone)
-            if not valid_w.any():
+            valid_w_base = z_edit & (~_dilate_bool(z_fill, 3))
+            if int(valid_w_base.sum()) < 24:
+                valid_w_base = z_edit & (~z_fill)
+            if int(valid_w_base.sum()) < 20:
+                valid_w_base = z_mask & (~active_lock) & (~photo_lock_b) & (~z_fill)
+            if int(valid_w_base.sum()) < 12:
+                valid_w_base = m_editable & (~fill_zone)
+            if not valid_w_base.any():
                 continue
+
+            # 외곽 10px 띠(~_erode_bool(obj_b, 21)) 우선 제외 + Lab L 중앙값 인라이어 필터링 (암녹색 프레임 오염 0%)
+            valid_w_inner = valid_w_base & inner_core_glass
+            if int(valid_w_inner.sum()) >= 24:
+                l_vals = l_ch_cur[valid_w_inner]
+                med_l_z = float(np.median(l_vals))
+                mad_l_z = float(1.4826 * np.median(np.abs(l_vals - med_l_z)))
+                l_tol = max(18.0, 2.5 * mad_l_z)
+                valid_w_inlier = valid_w_inner & (np.abs(l_ch_cur - med_l_z) <= l_tol)
+                valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else valid_w_base
+            else:
+                l_vals = l_ch_cur[valid_w_base]
+                med_l_z = float(np.median(l_vals))
+                mad_l_z = float(1.4826 * np.median(np.abs(l_vals - med_l_z)))
+                l_tol = max(18.0, 2.5 * mad_l_z)
+                valid_w_inlier = valid_w_base & (np.abs(l_ch_cur - med_l_z) <= l_tol)
+                valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else valid_w_base
 
             # 1차 Huber-IRLS 조명 평면 + 4단계 멀티스케일 NC (EDT 0)
             i_low = _fit_clamped_lighting_plane(cur_rgb, valid_w, ridge_base=0.05)
@@ -1634,7 +1684,9 @@ def _measure_structure_tensor_anisotropy(
     if int(valid_mask_bool.sum()) < 48:
         return 0.0, 0.0, 0.0
 
-    v_core = _erode_bool(valid_mask_bool, 3)
+    v_core = _erode_bool(valid_mask_bool, 5)
+    if int(v_core.sum()) < 36:
+        v_core = _erode_bool(valid_mask_bool, 3)
     if int(v_core.sum()) < 36:
         v_core = valid_mask_bool
 
@@ -2003,11 +2055,48 @@ def _erase_textured_3d(
     if int(valid_ref.sum()) < 16:
         valid_ref = top_face
 
-    detrended_std_l, hf_std = _measure_surface_metrics_on_face(roi_rgb, valid_ref)
-    anisotropy, theta_deg, lam1 = _measure_structure_tensor_anisotropy(roi_rgb, valid_ref)
+    def _build_valid_core(ref_mask: np.ndarray, min_px: int = 40) -> np.ndarray:
+        """외곽 10px 추가 침식 + 내부 코어 중앙 Lab 기준 인라이어 필터링으로 프레임/베벨 오염을 0% 봉인한다."""
+        if int(ref_mask.sum()) < 16:
+            return ref_mask
+        eroded = _erode_bool(ref_mask, 10)
+        if int(eroded.sum()) < min_px:
+            eroded = _erode_bool(ref_mask, 5)
+        if int(eroded.sum()) < min_px:
+            eroded = ref_mask
+
+        lab_f = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        med_core_lab = np.median(lab_f[eroded], axis=0)
+        de_from_core = np.linalg.norm(lab_f - med_core_lab[None, None, :], axis=2)
+        de_seed = de_from_core[eroded]
+        mad_de = float(1.4826 * np.median(np.abs(de_seed - float(np.median(de_seed)))))
+        de_tol = max(14.0, 2.8 * mad_de)
+
+        core_inlier = eroded & (de_from_core <= de_tol)
+        if int(core_inlier.sum()) >= min_px:
+            return core_inlier
+        # 점진 완화 폴백 1: 침식만 완화하고 Lab 인라이어 유지
+        ref_inlier = ref_mask & (de_from_core <= de_tol)
+        if int(ref_inlier.sum()) >= min_px:
+            return ref_inlier
+        # 점진 완화 폴백 2: 허용 오차 완화
+        ref_inlier_wide = ref_mask & (de_from_core <= max(20.0, 4.0 * mad_de))
+        if int(ref_inlier_wide.sum()) >= min_px:
+            return ref_inlier_wide
+        return eroded if int(eroded.sum()) >= min_px else ref_mask
+
+    valid_core = _build_valid_core(valid_ref, min_px=40)
+
+    detrended_std_l, hf_std = _measure_surface_metrics_on_face(roi_rgb, valid_core)
+    # 내부 코어가 충분히 매트/균일(detrended_std_L <= 9.0 and hf_std <= 4.5)하면 원목 오판(분기 B) 원천 차단
+    is_matte_core = bool(detrended_std_l <= 9.0 and hf_std <= 4.5)
+    if is_matte_core:
+        anisotropy, theta_deg, lam1 = 0.0, 0.0, 0.0
+    else:
+        anisotropy, theta_deg, lam1 = _measure_structure_tensor_anisotropy(roi_rgb, valid_core)
 
     # 분기 B (방향성 원목 타일): Structure Tensor 이방성 A >= 0.35 (및 실제 결 에너지 lam1 >= 12.0) -> LaMa 0회
-    if anisotropy >= 0.35 and lam1 >= 12.0:
+    if (not is_matte_core) and anisotropy >= 0.35 and lam1 >= 12.0:
         res = _anisotropic_wood_inpaint(roi_rgb, m_inpaint, top_face, valid_ref, theta_deg, photo_lock_b, seed=521)
         passes = 1
         ver1 = verify_zero_residual(res, m_inpaint, valid_ref, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
@@ -2044,11 +2133,11 @@ def _erase_textured_3d(
             "gate2_rollback": False,
         }
 
-    # 분기 A (매트/단색/미세질감 타일): detrended_std_L <= 14.0 and hf_std <= 6.5 -> LaMa 0회
-    if detrended_std_l <= 14.0 and hf_std <= 6.5:
-        res = _optical_matte_inpaint(roi_rgb, m_inpaint, top_face, valid_ref, photo_lock_b, seed=509)
+    # 분기 A (매트/단색/미세질감 타일): detrended_std_L <= 14.0 and hf_std <= 6.5 -> LaMa 0회 (Lab 인라이어 valid_core 사용)
+    if is_matte_core or (detrended_std_l <= 14.0 and hf_std <= 6.5):
+        res = _optical_matte_inpaint(roi_rgb, m_inpaint, top_face, valid_core, photo_lock_b, seed=509)
         passes = 1
-        ver1 = verify_zero_residual(res, m_inpaint, valid_ref, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
+        ver1 = verify_zero_residual(res, m_inpaint, valid_core, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
         res_before_p2 = int(ver1["residual_px"])
         ver_final = ver1
 
@@ -2057,14 +2146,15 @@ def _erase_textured_3d(
             valid_ref2 = top_face & (~_dilate_bool(m_p2, 3))
             if int(valid_ref2.sum()) < 24:
                 valid_ref2 = valid_ref
-            res = _optical_matte_inpaint(roi_rgb, m_p2, top_face, valid_ref2, photo_lock_b, seed=557)
+            valid_core2 = _build_valid_core(valid_ref2, min_px=40)
+            res = _optical_matte_inpaint(roi_rgb, m_p2, top_face, valid_core2, photo_lock_b, seed=557)
             passes = 2
-            ver_final = verify_zero_residual(res, m_p2, valid_ref2, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
-            valid_ref = valid_ref2
+            ver_final = verify_zero_residual(res, m_p2, valid_core2, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
+            valid_core = valid_core2
 
         res[photo_lock_b] = roi_rgb[photo_lock_b]
         res[~obj_b] = roi_rgb[~obj_b]
-        fid = verify_surface_fidelity(res, roi_rgb, m_inpaint, valid_ref)
+        fid = verify_surface_fidelity(res, roi_rgb, m_inpaint, valid_core)
         return res, {
             "material": "textured_3d",
             "branch": "A_matte_optical",
@@ -2083,7 +2173,7 @@ def _erase_textured_3d(
         }
 
     # 분기 C (비정형 고복잡도 3D): 단일 패딩 + 최대 1회 Boundary-Isolated LaMa -> Gate 2 FAIL 시 광학 롤백
-    padded = _boundary_isolated_pad(roi_rgb, obj_b, seed_override=valid_ref)
+    padded = _boundary_isolated_pad(roi_rgb, obj_b, seed_override=valid_core)
     res_lama_pad = _call_lama_inpaint(padded, m_inpaint.astype(np.uint8) * 255, max_side=max_side, feather_ksize=5)
     blend1 = cv2.GaussianBlur(m_inpaint.astype(np.float32), (5, 5), 0)
     blend1 = np.where(top_face, blend1, 0.0)[:, :, None]
@@ -2091,7 +2181,7 @@ def _erase_textured_3d(
     res_lama[photo_lock_b] = roi_rgb[photo_lock_b]
     res_lama[~obj_b] = roi_rgb[~obj_b]
 
-    fid_lama = verify_surface_fidelity(res_lama, roi_rgb, m_inpaint, valid_ref)
+    fid_lama = verify_surface_fidelity(res_lama, roi_rgb, m_inpaint, valid_core)
     gate2_rollback = False
     if fid_lama["passed"]:
         res = res_lama
@@ -2102,12 +2192,12 @@ def _erase_textured_3d(
         if anisotropy >= 0.28 and lam1 >= 8.0:
             res = _anisotropic_wood_inpaint(roi_rgb, m_inpaint, top_face, valid_ref, theta_deg, photo_lock_b, seed=577)
         else:
-            res = _optical_matte_inpaint(roi_rgb, m_inpaint, top_face, valid_ref, photo_lock_b, seed=577)
+            res = _optical_matte_inpaint(roi_rgb, m_inpaint, top_face, valid_core, photo_lock_b, seed=577)
         res[photo_lock_b] = roi_rgb[photo_lock_b]
         res[~obj_b] = roi_rgb[~obj_b]
-        fid_final = verify_surface_fidelity(res, roi_rgb, m_inpaint, valid_ref)
+        fid_final = verify_surface_fidelity(res, roi_rgb, m_inpaint, valid_core)
 
-    ver_final = verify_zero_residual(res, m_inpaint, valid_ref, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
+    ver_final = verify_zero_residual(res, m_inpaint, valid_core, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
     return res, {
         "material": "textured_3d",
         "branch": "C_complex_3d_rollback" if gate2_rollback else "C_complex_3d_lama",

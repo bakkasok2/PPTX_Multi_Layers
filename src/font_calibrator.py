@@ -151,24 +151,39 @@ def extract_ink_mask_and_attributes(
     roi_inpaint_mask = np.zeros((h, w), dtype=np.uint8)
     roi_inpaint_mask[y0:y1, x0:x1] = sub_inpaint_mask
 
-    # 4. 안티앨리어싱 제외 최심부 코어 픽셀(상위 20%)에서 선명한 글자 색상(HEX) 추출
+    # 4. Distance Transform 획 중심 코어 픽셀에서 선명한 글자 원색(HEX) 추출
     fg_indices = sub_mask > 0
     contrast_l = 180.0
     fg_core_l = 0.0
     if np.any(fg_indices):
-        fg_dists = dist_roi[fg_indices]
         fg_bgrs = roi_bgr[fg_indices]
         fg_labs = roi_lab[fg_indices]
-        core_cut = np.percentile(fg_dists, 80)
-        core_mask = fg_dists >= core_cut
-        core_bgrs = fg_bgrs[core_mask]
-        core_labs = fg_labs[core_mask]
-        if core_bgrs.shape[0] > 0:
+        dt = cv2.distanceTransform(sub_mask.astype(np.uint8), cv2.DIST_L2, 5)
+        fg_dt = dt[fg_indices]
+        dt_cut = float(np.percentile(fg_dt, 50))
+        core_mask = fg_dt >= dt_cut
+        if int(np.count_nonzero(core_mask)) >= 6:
+            core_bgrs = fg_bgrs[core_mask]
+            core_labs = fg_labs[core_mask]
+        else:
+            core_bgrs = fg_bgrs
+            core_labs = fg_labs
+
+        core_chroma = np.hypot(core_labs[:, 1] - 128.0, core_labs[:, 2] - 128.0)
+        if float(np.median(core_chroma)) >= 22.0:
+            chroma_cut = float(np.percentile(core_chroma, 50))
+            vivid_mask = core_chroma >= chroma_cut
+            vivid_bgrs = core_bgrs[vivid_mask]
+            vivid_labs = core_labs[vivid_mask]
+            if vivid_bgrs.shape[0] > 0:
+                med_bgr = np.median(vivid_bgrs, axis=0).astype(np.float32)
+                fg_core_l = float(np.median(vivid_labs[:, 0]))
+            else:
+                med_bgr = np.median(core_bgrs, axis=0).astype(np.float32)
+                fg_core_l = float(np.median(core_labs[:, 0]))
+        else:
             med_bgr = np.median(core_bgrs, axis=0).astype(np.float32)
             fg_core_l = float(np.median(core_labs[:, 0]))
-        else:
-            med_bgr = np.median(fg_bgrs, axis=0).astype(np.float32)
-            fg_core_l = float(np.median(fg_labs[:, 0]))
 
         # 밝은 배경 위 어두운 무채색 글자의 안티앨리어싱 물빠짐 보정 (선명한 차콜/블랙 유지)
         ch_span = float(np.max(med_bgr) - np.min(med_bgr))

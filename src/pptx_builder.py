@@ -303,8 +303,8 @@ def _add_textbox(
     tf.vertical_anchor = tf_vertical_anchor
     _ensure_sp_autofit(tf)
 
-    # Malgun Gothic 폴백 사용 시 미세 자간 압축(-20 = -0.2pt)으로 줄바꿈 증가 및 우측 경계 이탈 차단
-    letter_spacing_spc = -20 if is_malgun else None
+    # Malgun Gothic 폴백 본문(<24pt) 미세 자간 압축(-20 = -0.2pt)으로 줄바꿈 증가 차단, 24pt+ 대형 제목은 자간 압축 해제
+    letter_spacing_spc = -20 if (is_malgun and base_pt < 24.0) else None
 
     for idx, line_text in enumerate(raw_lines):
         p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
