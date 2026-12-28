@@ -890,6 +890,13 @@ def trim_cast_shadow_and_refine_contour(
                     nm = lbl_nc == cid
                     out_a[nm] = np.maximum(out_a[nm], a[nm])
 
+        # [v6.9] 그림자 트리밍 직후 외곽 2px 경계만 부드러운 1px 안티앨리어싱으로 대각선 계단 현상 제거
+        fg_u8_aa = (out_a >= 0.35).astype(np.uint8)
+        perim_aa = (cv2.dilate(fg_u8_aa, np.ones((3, 3), np.uint8)) ^ cv2.erode(fg_u8_aa, np.ones((3, 3), np.uint8))) > 0
+        if perim_aa.any():
+            out_a_soft = cv2.GaussianBlur(out_a, (3, 3), sigmaX=0.65)
+            out_a = np.where(perim_aa & (~cast_shadow), out_a_soft, out_a)
+
     return np.clip(out_a, 0.0, 1.0).astype(np.float32)
 
 

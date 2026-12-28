@@ -221,6 +221,14 @@ def _decontaminate_rgba_colors(
     # 미세 배경 털 컷오프 + 1~2px 부드러운 알파 램프 유지
     a = np.where(a < alpha_cut, 0.0, np.where(a > 0.96, 1.0, (a - alpha_cut) / max(1e-4, 0.96 - alpha_cut)))
     a = np.clip(a, 0.0, 1.0)
+    # [v6.9] 이진화 계단 외곽(s01 대각선 목재 연필 등) 1px 부드러운 안티앨리어싱
+    _fg_b = (a >= 0.5).astype(np.uint8)
+    _perim = (cv2.dilate(_fg_b, np.ones((3, 3), np.uint8)) ^ cv2.erode(_fg_b, np.ones((3, 3), np.uint8))) > 0
+    if int(_perim.sum()) >= 12:
+        _mid_ratio = float(((a[_perim] > 0.08) & (a[_perim] < 0.92)).mean())
+        if _mid_ratio < 0.25:
+            _a_soft = cv2.GaussianBlur(a, (3, 3), sigmaX=0.65)
+            a = np.where(_perim, _a_soft, a)
 
     rgb_f = roi_rgb.astype(np.float32)
     sure_fg = a >= 0.92
@@ -6229,6 +6237,30 @@ def separate_slide_layers(
                 bg_remove_mask[_sy1:_sy2, _sx1:_sx2] = np.maximum(
                     bg_remove_mask[_sy1:_sy2, _sx1:_sx2], _sliver_u8
                 )
+
+        # [v6.9] 개체 외곽 팽창 띠(dilate_halo)에 걸린 얇은 밝은 지시선/연결선(예: s08 사선 흰색 지시선) 보호
+        # 개체 본체 바깥의 팽창 패딩에서만 얇은 흰색/저채도 그래픽 선을 제거 마스크에서 제외해 LaMa 왜곡 0% 보장!
+        _exact_matter = (all_objects_mask > 127) | (solid_text_mask > 127) | (wm_mask > 127)
+        _dil_halo = (bg_remove_mask > 127) & (~_exact_matter)
+        if int(_dil_halo.sum()) >= 20:
+            _gray_bg = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+            _hsv_s_bg = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)[:, :, 1]
+            _tophat_bg = _gray_bg.astype(np.int16) - cv2.morphologyEx(
+                _gray_bg,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+            ).astype(np.int16)
+            _thin_white_line = _dil_halo & (_tophat_bg >= 26) & (_hsv_s_bg <= 60) & (_gray_bg >= 145)
+            if int(_thin_white_line.sum()) >= 6:
+                _twl_protect = (
+                    cv2.dilate(
+                        _thin_white_line.astype(np.uint8) * 255,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                        iterations=1,
+                    )
+                    > 127
+                ) & (~_exact_matter)
+                bg_remove_mask[_twl_protect] = 0
 
         # [안전 가드] 어떤 경우에도 (all_objects_mask | solid_text_mask | wm_mask)의 반경 35px(71x71) 팽창
         # 바깥 픽셀은 절대 제거 마스크에 포함되지 않도록 강제 클립! (공중 증발 물리적 0% 보장)

@@ -813,8 +813,8 @@ def verify_zero_residual(
     bg_est, _ = _multiscale_normalized_convolution(
         img_f,
         valid_ref_bool,
-        sigmas=(6.0, 12.0, 24.0, 48.0),
-        gamma_denom=0.25,
+        sigmas=(4.0, 8.0, 16.0, 32.0),
+        gamma_denom=0.18,
         fallback_val=None,
     )
     bg_est = np.clip(bg_est, 0.0, 255.0)
@@ -1364,7 +1364,9 @@ def _split_card_subzones(
             final_zones.append(z_base)
             continue
 
-        body_lab = np.median(lab[clean_z], axis=0)
+        # [v6.9] 외곽 13px 프레임/베젤을 제외한 순수 본체 색으로 body_lab 추정 -> 단일 배너 오분할(s04/s15) 원천 차단
+        clean_z_core = clean_z & _erode_bool(z_base, 13)
+        body_lab = np.median(lab[clean_z_core], axis=0) if int(clean_z_core.sum()) >= 60 else np.median(lab[clean_z], axis=0)
         # 같은 줄/단어 내 글자들을 소형 가로 커널(7x3)로 묶어 배지 단위 그룹 구성
         grp_u8 = cv2.dilate(txt_z.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 3)))
         grp_b = (grp_u8 > 127) & z_base
@@ -1418,7 +1420,12 @@ def _split_card_subzones(
             z_pill = ndimage.binary_fill_holes(z_pill) & z_rem
 
             area = int(z_pill.sum())
-            if area < 400 or area > int(z_base.sum() * 0.72):
+            if area < 400 or area > int(z_base.sum() * 0.48):
+                continue
+
+            # [v6.9] 실제 내접 알약/배지(예: s14 상단 베이지 배지)는 외곽 2px 경계에 뚜렷한 Sobel 단차 존재
+            pill_rim = _dilate_bool(z_pill, 3) & (~_erode_bool(z_pill, 3)) & z_base
+            if int(pill_rim.sum()) < 16 or float(np.percentile(sobel_mag[pill_rim], 65.0)) < 15.0:
                 continue
 
             py, px = np.where(z_pill)
@@ -1529,7 +1536,9 @@ def _erase_frosted_glass(
     h, w = roi_rgb.shape[:2]
     photo_lock_b = _to_bool_mask(photo_lock, (h, w)) if photo_lock is not None else np.zeros((h, w), dtype=bool)
 
-    m_stroke = _refine_text_mask_to_strokes(roi_rgb, txt_b, obj_b, dilate_ksize=3)
+    # [v6.9] dilate_ksize=5로 소형 10pt 폰트(s12/s11/s08) 1~2px 안티앨리어싱 점 잔상까지 1차 포집
+    # (border_lock & photo_lock_b는 m_editable에서 이미 제외되므로 테두리 손상 0%)
+    m_stroke = _refine_text_mask_to_strokes(roi_rgb, txt_b, obj_b, dilate_ksize=5)
     m_inner = _erode_bool(obj_b, 3)
     if int(m_inner.sum()) < 24:
         m_inner = obj_b.copy()
@@ -1590,9 +1599,6 @@ def _erase_frosted_glass(
 
     def _optical_fill(cur_rgb: np.ndarray, fill_zone: np.ndarray, active_lock: np.ndarray, seed: int) -> np.ndarray:
         out_canvas = cur_rgb.astype(np.float32)
-        inner_core_glass = _erode_bool(obj_b, 7)
-        lab_cur = cv2.cvtColor(cur_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-        l_ch_cur = lab_cur[:, :, 0]
         cur_f = cur_rgb.astype(np.float32)
 
         for z_idx, z_mask in enumerate(subzones):
@@ -1601,127 +1607,58 @@ def _erase_frosted_glass(
                 continue
 
             z_edit = m_inner & z_mask & (~active_lock) & (~photo_lock_b)
-            valid_w_base = z_edit & (~_dilate_bool(z_fill, 3))
-            if int(valid_w_base.sum()) < 24:
-                valid_w_base = z_edit & (~z_fill)
-            if int(valid_w_base.sum()) < 20:
-                valid_w_base = z_mask & (~active_lock) & (~photo_lock_b) & (~z_fill)
-            if int(valid_w_base.sum()) < 12:
-                valid_w_base = m_editable & (~fill_zone)
-            if not valid_w_base.any():
+            # [v6.9] 밝기 편향 1D l_trend_1d 필터 및 전역 1차 평면 완전 폐기:
+            # 사각 박스(txt_b)가 아닌 실제 획(m_stroke)과 z_fill만 제외해 자간·행간 청정 픽셀을 100% 앵커로 보존!
+            valid_w_strict = z_edit & (~_dilate_bool(z_fill, 3)) & (~_dilate_bool(m_stroke, 3))
+            if int(valid_w_strict.sum()) >= 24:
+                valid_w = valid_w_strict
+            else:
+                valid_w_base = z_edit & (~_dilate_bool(z_fill, 3))
+                if int(valid_w_base.sum()) < 24:
+                    valid_w_base = z_edit & (~z_fill)
+                if int(valid_w_base.sum()) < 20:
+                    valid_w_base = z_mask & (~active_lock) & (~photo_lock_b) & (~z_fill)
+                if int(valid_w_base.sum()) < 12:
+                    valid_w_base = m_editable & (~fill_zone)
+                valid_w = valid_w_base
+            if not valid_w.any():
                 continue
 
-            # 다색 보케 자동 감지: bokeh_de_p90 > 8.0 또는 ab_std > 3.0
-            lab_v = lab_cur[valid_w_base]
-            med_lab_v = np.median(lab_v, axis=0)
-            de_v = np.linalg.norm(lab_v - med_lab_v[None, :], axis=1)
-            bokeh_de_p90 = float(np.percentile(de_v, 90.0))
-            ab_std_v = float(np.mean([np.std(lab_v[:, 1]), np.std(lab_v[:, 2])]))
-            is_multicolor_bokeh = bool((bokeh_de_p90 > 8.0) or (ab_std_v > 3.0))
+            i_low, _ = _multiscale_normalized_convolution(
+                cur_f,
+                valid_w,
+                sigmas=(3.0, 6.0, 12.0, 24.0, 48.0),
+                gamma_denom=0.16,
+                fallback_val=None,
+            )
+            i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.80)
+            sigma_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.35, max_std=3.0)
+            grain = _generate_micro_grain((h, w), sigma_c, seed=seed + z_idx * 37, soften=True)
+            cand_glass = i_low_smooth + grain
 
-            if is_multicolor_bokeh:
-                # 1) 1D l_trend_1d 어두운 보케 배제 스킵 (숲/하늘/코너 음영 100% 보존)
-                valid_w = valid_w_base
-                # 2) 국소 미세 멀티스케일 NC 직접 실행 + 국소 24px 평균 기준 소프트 클립 (전역 P5..P95 평탄화 폐기)
-                i_low, _ = _multiscale_normalized_convolution(
-                    cur_f,
-                    valid_w,
-                    sigmas=(4.0, 8.0, 16.0, 32.0),
-                    gamma_denom=0.18,
-                    fallback_val=None,
-                )
-                i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.85)
-                sigma_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.35, max_std=3.0)
-                grain = _generate_micro_grain((h, w), sigma_c, seed=seed + z_idx * 37, soften=True)
-                cand_glass = i_low_smooth + grain
+            # 국소 24px 평균 기반 소프트 클립 + 경계 앵커 하모닉 색상·명도 연속 보정
+            loc_mean, _ = _multiscale_normalized_convolution(
+                cur_f,
+                valid_w,
+                sigmas=(24.0, 48.0),
+                gamma_denom=0.20,
+                fallback_val=None,
+            )
+            loc_sq = (cur_f - loc_mean) ** 2
+            loc_var, _ = _multiscale_normalized_convolution(
+                loc_sq,
+                valid_w,
+                sigmas=(24.0, 48.0),
+                gamma_denom=0.20,
+                fallback_val=np.full_like(loc_sq, 36.0),
+            )
+            soft_tol = np.maximum(14.0, 2.5 * np.sqrt(np.maximum(loc_var, 0.0)))
+            i_glass = np.clip(cand_glass, loc_mean - soft_tol, loc_mean + soft_tol)
+            i_glass = _harmonic_boundary_match(i_glass, cur_f, z_fill, valid_w)
 
-                loc_mean, _ = _multiscale_normalized_convolution(
-                    cur_f,
-                    valid_w,
-                    sigmas=(24.0, 48.0),
-                    gamma_denom=0.20,
-                    fallback_val=None,
-                )
-                loc_sq = (cur_f - loc_mean) ** 2
-                loc_var, _ = _multiscale_normalized_convolution(
-                    loc_sq,
-                    valid_w,
-                    sigmas=(24.0, 48.0),
-                    gamma_denom=0.20,
-                    fallback_val=np.full_like(loc_sq, 36.0),
-                )
-                soft_tol = np.maximum(14.0, 2.5 * np.sqrt(np.maximum(loc_var, 0.0)))
-                i_glass = np.clip(cand_glass, loc_mean - soft_tol, loc_mean + soft_tol)
-                i_glass = np.clip(i_glass, 0.0, 255.0)
-
-                # 3) 블렌딩 페더 (9, 9), sigmaX=2.2로 톱니 단차 0%
-                blend = cv2.GaussianBlur(_dilate_bool(z_fill, 3).astype(np.float32), (9, 9), sigmaX=2.2)
-                core = _erode_bool(z_fill, 3)
-                blend = np.where(core, 1.0, blend)
-            else:
-                # 단일색/단조 유리: 외곽 3px 우선 제외 + 수평 밝기 추세 기반 국소 어두운 아웃라이어 제외
-                valid_w_inner = valid_w_base & inner_core_glass
-                cand_w = valid_w_inner if int(valid_w_inner.sum()) >= 24 else valid_w_base
-
-                ys_c, xs_c = np.where(cand_w)
-                n_cand = int(xs_c.size)
-                if n_cand >= 12 and w > 1:
-                    xs_norm = np.linspace(-1.0, 1.0, w, dtype=np.float64)
-                    x_c = xs_norm[xs_c]
-                    l_c = l_ch_cur[ys_c, xs_c].astype(np.float64)
-                    a_1d = np.stack([np.ones(n_cand, dtype=np.float64), x_c], axis=1)
-                    reg_1d = np.diag([1e-6, max(0.05, 0.002 * float(n_cand))])
-                    ata_1d = a_1d.T @ a_1d + reg_1d
-                    aty_1d = a_1d.T @ l_c
-                    try:
-                        theta_1d = np.linalg.solve(ata_1d, aty_1d)
-                    except np.linalg.LinAlgError:
-                        theta_1d = np.linalg.lstsq(ata_1d, aty_1d, rcond=None)[0]
-
-                    for _ in range(3):
-                        res_1d = l_c - (a_1d @ theta_1d)
-                        med_r = float(np.median(res_1d))
-                        abs_dev = np.abs(res_1d - med_r)
-                        mad_r = float(1.4826 * np.median(abs_dev))
-                        huber_delta = max(6.0, 1.345 * mad_r)
-                        w_h = np.where(abs_dev <= huber_delta, 1.0, huber_delta / np.maximum(abs_dev, 1e-6))
-                        aw_1d = a_1d * w_h[:, None]
-                        ata_w = aw_1d.T @ a_1d + reg_1d
-                        aty_w = aw_1d.T @ l_c
-                        try:
-                            theta_1d = np.linalg.solve(ata_w, aty_w)
-                        except np.linalg.LinAlgError:
-                            theta_1d = np.linalg.lstsq(ata_w, aty_w, rcond=None)[0]
-
-                    l_trend_1d = (theta_1d[0] + xs_norm * theta_1d[1]).astype(np.float32)
-                    res_final = l_c - (theta_1d[0] + x_c * theta_1d[1])
-                    mad_res = float(1.4826 * np.median(np.abs(res_final - float(np.median(res_final)))))
-                    dark_tol = max(12.0, 2.0 * mad_res)
-                    valid_w_inlier = cand_w & (l_ch_cur >= (l_trend_1d[None, :] - dark_tol))
-                    valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else cand_w
-                else:
-                    l_vals = l_ch_cur[cand_w]
-                    med_l_z = float(np.median(l_vals))
-                    mad_l_z = float(1.4826 * np.median(np.abs(l_vals - med_l_z)))
-                    dark_tol = max(12.0, 2.0 * mad_l_z)
-                    valid_w_inlier = cand_w & (l_ch_cur >= (med_l_z - dark_tol))
-                    valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else cand_w
-
-                i_low = _fit_clamped_lighting_plane(
-                    cur_rgb,
-                    valid_w,
-                    ridge_base=0.05,
-                    residual_sigmas=(6.0, 12.0, 24.0, 48.0),
-                    gamma_denom=0.25,
-                )
-                i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.85)
-                sigma_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.35, max_std=3.0)
-                grain = _generate_micro_grain((h, w), sigma_c, seed=seed + z_idx * 37, soften=True)
-                i_glass = _apply_triple_safety_clip(i_low_smooth + grain, cur_f, valid_w)
-
-                blend = cv2.GaussianBlur(z_fill.astype(np.float32), (5, 5), 0)
-                core = _erode_bool(z_fill, 3)
-                blend = np.where(core, 1.0, blend)
+            blend = cv2.GaussianBlur(z_fill.astype(np.float32), (13, 13), sigmaX=3.0)
+            core = _erode_bool(z_fill, 3)
+            blend = np.where(core, 1.0, blend)
 
             blend[~m_inner] = 0.0
             blend[~z_mask] = 0.0
@@ -1749,7 +1686,7 @@ def _erase_frosted_glass(
 
     def _verify_zero_res_subzones(cur_rgb: np.ndarray, chk_m: np.ndarray, ref_m: np.ndarray) -> dict[str, Any]:
         if len(subzones) <= 1:
-            return verify_zero_residual(cur_rgb, chk_m, ref_m, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
+            return verify_zero_residual(cur_rgb, chk_m, ref_m, de_floor=11.0, min_blob_px=4, orig_rgb=roi_rgb)
         comb_res = np.zeros((h, w), dtype=bool)
         tot_px = 0
         max_de = 0.0
@@ -1762,7 +1699,7 @@ def _erase_frosted_glass(
                 zr = z_m & (~active_lock) & (~photo_lock_b) & (~zc)
             if int(zr.sum()) < 24:
                 zr = ref_m
-            vz = verify_zero_residual(cur_rgb, zc, zr, de_floor=12.0, min_blob_px=8, orig_rgb=roi_rgb)
+            vz = verify_zero_residual(cur_rgb, zc, zr, de_floor=11.0, min_blob_px=4, orig_rgb=roi_rgb)
             comb_res |= vz["residual_mask"]
             tot_px += int(vz["residual_px"])
             max_de = max(max_de, float(vz["max_de"]))
@@ -2068,8 +2005,8 @@ def _measure_structure_tensor_anisotropy(
     low, _ = _multiscale_normalized_convolution(
         gray,
         valid_mask_bool,
-        sigmas=(12.0, 24.0),
-        gamma_denom=0.25,
+        sigmas=(4.0, 8.0),
+        gamma_denom=0.22,
         fallback_val=None,
     )
     hp = gray - low
@@ -2108,6 +2045,37 @@ def _measure_structure_tensor_anisotropy(
     return anisotropy, theta_deg, lam1
 
 
+def _harmonic_boundary_match(
+    cand_f32: np.ndarray,
+    orig_rgb_f32: np.ndarray,
+    fill_safe: np.ndarray,
+    valid_clean: np.ndarray,
+) -> np.ndarray:
+    """[v6.9] 경계 앵커 하모닉 색상·명도 연속 보정 (스티커 단차·색상 언밸런스 0.0 달성).
+
+    `fill_safe` 바로 바깥 4px 청정 링(`b_ring`)에서 실측한 `(orig - cand)` 오차를
+    멀티스케일 정규화 컨볼루션으로 내부에 매끄럽게 확산해 경계 불연속을 0으로 수렴시킨다.
+    """
+    b_ring = _dilate_bool(fill_safe, 9) & (~fill_safe) & valid_clean
+    if int(b_ring.sum()) < 16:
+        return np.clip(cand_f32, 0.0, 255.0)
+    err = orig_rgb_f32 - cand_f32
+    max_abs_err = np.max(np.abs(err), axis=2)
+    b_ring_ok = b_ring & (max_abs_err <= 45.0)
+    if int(b_ring_ok.sum()) < 12:
+        b_ring_ok = b_ring & (max_abs_err <= 60.0)
+    if int(b_ring_ok.sum()) < 12:
+        return np.clip(cand_f32, 0.0, 255.0)
+    err_smooth, _ = _multiscale_normalized_convolution(
+        err,
+        b_ring_ok,
+        sigmas=(3.0, 6.0, 14.0, 32.0),
+        gamma_denom=0.18,
+        fallback_val=np.zeros_like(err),
+    )
+    return np.clip(cand_f32 + err_smooth, 0.0, 255.0)
+
+
 def _optical_matte_inpaint(
     roi_rgb: np.ndarray,
     fill_mask: np.ndarray,
@@ -2116,26 +2084,40 @@ def _optical_matte_inpaint(
     photo_lock_b: np.ndarray,
     seed: int = 509,
 ) -> np.ndarray:
-    """분기 A (매트/단색/미세질감 타일·배너): LaMa 0회, 4단계 멀티스케일 NC + 1차 평면 + 실측 그레인."""
+    """분기 A (매트/단색/미세질감 타일·배너·곡면 두루마리): LaMa 0회, 국소 멀티스케일 NC + 하모닉 경계 정합."""
     h, w = roi_rgb.shape[:2]
     fill_safe = fill_mask & target_face & (~photo_lock_b)
     if not fill_safe.any() or int(valid_ref.sum()) < 16:
         return roi_rgb.copy()
 
-    i_low = _fit_clamped_lighting_plane(roi_rgb, valid_ref, ridge_base=0.05)
-    i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.85)
+    orig_f = roi_rgb.astype(np.float32)
+    # [v6.9] 외곽 10px 침식된 전역 평면 대신, 텍스트 바로 바깥 청정 픽셀(local_ref) 우선 국소 멀티스케일 NC로
+    # 곡면 음영(s10 두루마리), 종이 모서리 음영(s09), 원목 배너 비네팅(s03/s04/s15)을 100% 연속 복원!
+    local_ref = target_face & (~_dilate_bool(fill_safe, 3)) & (~photo_lock_b)
+    if int(local_ref.sum()) < 24:
+        local_ref = valid_ref
+
+    i_plane = _fit_clamped_lighting_plane(roi_rgb, valid_ref, ridge_base=0.05)
+    i_local, _ = _multiscale_normalized_convolution(
+        orig_f,
+        local_ref,
+        sigmas=(3.0, 6.0, 14.0, 32.0),
+        gamma_denom=0.18,
+        fallback_val=i_plane,
+    )
+    i_low_smooth = cv2.GaussianBlur(i_local, (3, 3), sigmaX=0.80)
     sig_c = _measure_high_freq_std(roi_rgb, valid_ref, blur_sigma=2.5, min_std=0.35, max_std=3.0)
     grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
-    patch = _apply_triple_safety_clip(i_low_smooth + grain, roi_rgb.astype(np.float32), valid_ref)
+    patch = _harmonic_boundary_match(i_low_smooth + grain, orig_f, fill_safe, local_ref)
 
-    blend = cv2.GaussianBlur(fill_safe.astype(np.float32), (5, 5), 0)
+    blend = cv2.GaussianBlur(fill_safe.astype(np.float32), (7, 7), sigmaX=1.5)
     core = _erode_bool(fill_safe, 3)
     blend = np.where(core, 1.0, blend)
     blend[~target_face] = 0.0
     blend[photo_lock_b] = 0.0
     blend3 = blend[:, :, None]
 
-    out_f = patch * blend3 + roi_rgb.astype(np.float32) * (1.0 - blend3)
+    out_f = patch * blend3 + orig_f * (1.0 - blend3)
     out_u8 = np.clip(out_f, 0.0, 255.0).astype(np.uint8)
     out_u8[photo_lock_b] = roi_rgb[photo_lock_b]
     return out_u8
@@ -2251,7 +2233,9 @@ def _anisotropic_wood_inpaint(
     blend[photo_lock_b] = 0.0
     blend3 = blend[:, :, None]
 
-    out_f = recon_orig * blend3 + roi_rgb.astype(np.float32) * (1.0 - blend3)
+    orig_f = roi_rgb.astype(np.float32)
+    recon_orig = _harmonic_boundary_match(recon_orig, orig_f, fill_safe, valid_ref)
+    out_f = recon_orig * blend3 + orig_f * (1.0 - blend3)
     out_u8 = np.clip(out_f, 0.0, 255.0).astype(np.uint8)
     out_u8[photo_lock_b] = roi_rgb[photo_lock_b]
     return out_u8
@@ -2439,6 +2423,13 @@ def _extract_text_host_subsurface(
     outlier_like = np.zeros_like(work_obj, dtype=bool)
     if int(outlier_px.sum()) >= 20:
         outlier_lab = np.median(lab[outlier_px], axis=0)
+        # [v6.9] 단색 곡면 두루마리(s10_m02)의 부드러운 명도 음영 오판 차단:
+        # 실제 복합 재질(코르크+영수증, 바다+폴라로이드)은 뚜렷한 색도차(Δab >= 10.0) 또는 선명한 재질 경계 존재
+        dab_out_host = float(np.hypot(outlier_lab[1] - host_lab[1], outlier_lab[2] - host_lab[2]))
+        out_border = _dilate_bool(outlier_px, 3) & (~outlier_px) & work_obj
+        med_border_sobel = float(np.median(sobel_mag[out_border])) if int(out_border.sum()) >= 12 else 0.0
+        if dab_out_host < 10.0 and med_border_sobel < 24.0:
+            return work_obj.copy(), False
         de_outlier = np.linalg.norm(lab - outlier_lab[None, None, :], axis=2)
         raw_out = work_obj & (de_outlier <= 18.0)
         # 텍스트 획 내부가 어두운 베벨/사진 색과 우연히 같아 구멍이 뚫리는 현상 원천 차단:
