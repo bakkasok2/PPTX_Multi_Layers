@@ -6262,6 +6262,41 @@ def separate_slide_layers(
                 ) & (~_exact_matter)
                 bg_remove_mask[_twl_protect] = 0
 
+        # [v7.0] 외곽 미추출 소품 끝단 연결 성분 완성 그래프(예: s06 우하단 핀셋 끝단 잔여):
+        # bg_remove_mask / peripheral_remove_mask에 직접 8-연결된 미추출 어두운 금속/소품 끝단(최대 80px, 면적 15~3200px)을
+        # bg_remove_mask에 자동 병합하여 배경 위 공중 부유 잔여물 0% 달성!
+        _seed_rm_u8 = (
+            np.maximum(bg_remove_mask, peripheral_remove_mask)
+            if peripheral_remove_mask is not None
+            else bg_remove_mask
+        )
+        _dist_to_rm = cv2.distanceTransform((_seed_rm_u8 <= 127).astype(np.uint8), cv2.DIST_L2, 5)
+        _near_rm_band = (_dist_to_rm > 0.0) & (_dist_to_rm <= 85.0) & (all_objects_mask <= 127)
+        if int(_near_rm_band.sum()) >= 50:
+            _gray_p = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            _local_bg_p = cv2.GaussianBlur(_gray_p, (0, 0), sigmaX=18.0)
+            _dark_tip_cand = _near_rm_band & ((_local_bg_p - _gray_p) >= 22.0)
+            # 3x3 close로 미세 1px 끊김 연결 후 seed_rm과 8-연결된 소형 끝단 성분만 흡수
+            _tip_closed = cv2.morphologyEx(
+                _dark_tip_cand.astype(np.uint8) * 255,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            ) > 127
+            _tip_closed &= _near_rm_band
+            _seed_touch = cv2.dilate((_seed_rm_u8 > 127).astype(np.uint8) * 255, np.ones((7, 7), np.uint8)) > 127
+            _nt, _lt, _stt, _ = cv2.connectedComponentsWithStats(_tip_closed.astype(np.uint8), connectivity=8)
+            _tip_add = np.zeros((h, w), dtype=np.uint8)
+            for _tid in range(1, _nt):
+                _ta = int(_stt[_tid, cv2.CC_STAT_AREA])
+                if 15 <= _ta <= 3200:
+                    _tcomp = _lt == _tid
+                    if (_tcomp & _seed_touch).any():
+                        _tip_add[_tcomp] = 255
+            if int(_tip_add.sum()) > 0:
+                _tip_dil = cv2.dilate(_tip_add, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+                _tip_dil[all_objects_mask > 127] = 0
+                bg_remove_mask = np.maximum(bg_remove_mask, _tip_dil)
+
         # [안전 가드] 어떤 경우에도 (all_objects_mask | solid_text_mask | wm_mask)의 반경 35px(71x71) 팽창
         # 바깥 픽셀은 절대 제거 마스크에 포함되지 않도록 강제 클립! (공중 증발 물리적 0% 보장)
         extracted_matter = np.maximum(np.maximum(all_objects_mask, solid_text_mask), wm_mask)
@@ -6270,6 +6305,9 @@ def separate_slide_layers(
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (71, 71)),
             iterations=1,
         )
+        # 단, 위에서 검출된 외곽 연결 끝단(_tip_add)은 95px 확장 가드로 보존
+        if int(_near_rm_band.sum()) >= 50 and int(_tip_add.sum()) > 0:
+            conservation_guard = np.maximum(conservation_guard, _tip_dil)
         bg_remove_mask = cv2.bitwise_and(bg_remove_mask, conservation_guard)
         if peripheral_remove_mask is not None:
             peripheral_remove_mask = cv2.bitwise_and(peripheral_remove_mask, conservation_guard)

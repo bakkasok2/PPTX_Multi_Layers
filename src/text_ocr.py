@@ -2020,23 +2020,31 @@ def extract_text_layers(
                 bl_m = bl_attrs.get("sub_mask")
                 if bl_m is not None and _color_distance(bl_attrs["color_hex"], feat["color_hex"]) < 85.0:
                     nl_b, _, st_b, _ = cv2.connectedComponentsWithStats((bl_m > 0).astype(np.uint8) * 255, 8)
-                    for bi in range(1, nl_b):
-                        bcw = int(st_b[bi, cv2.CC_STAT_WIDTH])
-                        bch = int(st_b[bi, cv2.CC_STAT_HEIGHT])
-                        barea = int(st_b[bi, cv2.CC_STAT_AREA])
-                        if 3 <= bcw <= int(bh_box * 0.45) and 3 <= bch <= int(bh_box * 0.45) and barea >= 6:
-                            bcx0 = bl_x0 + int(st_b[bi, cv2.CC_STAT_LEFT])
-                            bcy0 = bl_y0 + int(st_b[bi, cv2.CC_STAT_TOP])
-                            rel_cy = (int(st_b[bi, cv2.CC_STAT_TOP]) + bch * 0.5) / max(1.0, float(bl_y1 - bl_y0))
-                            if 0.28 <= rel_cy <= 0.72:
-                                feat["has_leading_bullet"] = True
-                                cv2.circle(
-                                    full_text_mask,
-                                    (bcx0 + bcw // 2, bcy0 + bch // 2),
-                                    max(4, max(bcw, bch) // 2 + 3),
-                                    255,
-                                    -1,
-                                )
+                    # [v7.0] 선두 단색 아이콘(신전 🏛️, 빌딩 🏢 등) 오탐 방지 가드:
+                    # 실제 불릿(•/·)은 소형 고립 점 1~2개(총 잉크 <= 0.18*h², 대형 컴포넌트 0개)여야 함!
+                    total_bl_ink = int((bl_m > 0).sum())
+                    has_large_icon_part = any(
+                        max(int(st_b[k, cv2.CC_STAT_WIDTH]), int(st_b[k, cv2.CC_STAT_HEIGHT])) > int(bh_box * 0.48)
+                        for k in range(1, nl_b)
+                    )
+                    if total_bl_ink <= max(65, int(0.18 * bh_box * bh_box)) and (nl_b - 1) <= 2 and (not has_large_icon_part):
+                        for bi in range(1, nl_b):
+                            bcw = int(st_b[bi, cv2.CC_STAT_WIDTH])
+                            bch = int(st_b[bi, cv2.CC_STAT_HEIGHT])
+                            barea = int(st_b[bi, cv2.CC_STAT_AREA])
+                            if 3 <= bcw <= int(bh_box * 0.45) and 3 <= bch <= int(bh_box * 0.45) and barea >= 6:
+                                bcx0 = bl_x0 + int(st_b[bi, cv2.CC_STAT_LEFT])
+                                bcy0 = bl_y0 + int(st_b[bi, cv2.CC_STAT_TOP])
+                                rel_cy = (int(st_b[bi, cv2.CC_STAT_TOP]) + bch * 0.5) / max(1.0, float(bl_y1 - bl_y0))
+                                if 0.28 <= rel_cy <= 0.72:
+                                    feat["has_leading_bullet"] = True
+                                    cv2.circle(
+                                        full_text_mask,
+                                        (bcx0 + bcw // 2, bcy0 + bch // 2),
+                                        max(4, max(bcw, bch) // 2 + 3),
+                                        255,
+                                        -1,
+                                    )
 
         # [Tier 2] 편집 가능 TextBox 레이어 필터링
         if feat["score"] < 0.45:

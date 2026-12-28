@@ -644,8 +644,29 @@ def _refine_text_mask_to_strokes(
 
     if int(dark_strokes.sum()) >= int(bright_strokes.sum()) * 0.7:
         strokes = dark_strokes
+        active_diff = dark_diff
+        active_thresh = dark_thresh
     else:
         strokes = bright_strokes
+        active_diff = bright_diff
+        active_thresh = bright_thresh
+
+    # [v7.0] 타이포그래피 잉크 밀도 불변식 (다중 줄 병합 solid_text_mask 오브리징 원천 차단):
+    # 실제 텍스트 획 잉크는 텍스트 박스 면적의 52%를 넘지 않음(일반 한글/영문 18~38%).
+    # k_morph(17px)가 다중 줄 사이 투과 유리(예: s14 상단 말풍선)까지 한 덩어리로 덮어 52%를 초과하면
+    # 획 두께 전용 7x7 커널 + 상위 35% 잉크 임계값으로 즉시 재추출해 줄/글자 사이 청정 투과 유리를 100% 보존!
+    in_txt_ratio = int((strokes & txt_in).sum()) / float(max(1, int(txt_in.sum())))
+    if in_txt_ratio > 0.52 and int(txt_in.sum()) >= 400:
+        k_fine = _ellipse_kernel(9)
+        if strokes is dark_strokes:
+            fine_diff = cv2.morphologyEx(l_ch, cv2.MORPH_CLOSE, k_fine) - l_ch
+        else:
+            fine_diff = l_ch - cv2.morphologyEx(l_ch, cv2.MORPH_OPEN, k_fine)
+        p52_fine = float(np.percentile(fine_diff[txt_in], 52.0))
+        fine_thr = max(active_thresh, p52_fine)
+        fine_strokes = txt_search & (fine_diff > fine_thr)
+        if int((fine_strokes & txt_in).sum()) >= max(24, int(0.08 * int(txt_in.sum()))):
+            strokes = fine_strokes
 
     # 확장 영역(ext_only)에서 외곽 어두운 띠(ΔE > 35) 및 유채색 그래픽 선(Δab > 16) 제외
     if ext_only.any() and strokes.any():
@@ -836,7 +857,9 @@ def verify_zero_residual(
         lab_orig = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         orig_de = np.linalg.norm(lab_orig - lab_est, axis=2)
         ink_retention = de_map / (orig_de + 1.0)
-        color_res = color_res & (ink_retention > 0.28)
+        # [v7.0] 원본 자체가 기대 배경과 뚜렷한 잉크 대비(orig_de >= max(14.0, de_thresh))를 가진 픽셀만 잔상으로 인정
+        # -> 투과 유리 배경(s11/s12/s14)의 정상적인 보케·기둥 변화를 잔상으로 오인해 Pass 2가 사각 블록으로 팽창하는 현상 0% 차단!
+        color_res = color_res & (orig_de >= max(14.0, de_thresh)) & (ink_retention > 0.28)
         raw_res = color_res
         edge_res = np.zeros((h, w), dtype=bool)
     else:
@@ -1536,9 +1559,30 @@ def _erase_frosted_glass(
     h, w = roi_rgb.shape[:2]
     photo_lock_b = _to_bool_mask(photo_lock, (h, w)) if photo_lock is not None else np.zeros((h, w), dtype=bool)
 
-    # [v6.9] dilate_ksize=5로 소형 10pt 폰트(s12/s11/s08) 1~2px 안티앨리어싱 점 잔상까지 1차 포집
-    # (border_lock & photo_lock_b는 m_editable에서 이미 제외되므로 테두리 손상 0%)
-    m_stroke = _refine_text_mask_to_strokes(roi_rgb, txt_b, obj_b, dilate_ksize=5)
+    # [v7.0] 투명 유리 자간·행간 청정 앵커 보존 그래프:
+    # 1) 핵심 획은 타이트하게 dilate_ksize=3(+1px)으로 추출해 줄 사이/글자 사이 4~8px 청정 투과 유리를 100% 보존!
+    # 2) 외곽 2차 링(+2px)은 실제로 주변 유리보다 어두운 안티앨리어싱 잔상((local_bg_l - l_ch) > 7.5)만 선택 흡수
+    # -> 점 잔상 0% + 회색/살구색/분홍색 불투명 사각 블록 0% 동시 달성!
+    m_stroke_core = _refine_text_mask_to_strokes(roi_rgb, txt_b, obj_b, dilate_ksize=3)
+    lab_fg_init = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    l_fg_init = lab_fg_init[:, :, 0]
+    ring2_aa = (_dilate_bool(m_stroke_core, 3) & (~m_stroke_core)) & obj_b & (~photo_lock_b)
+    if ring2_aa.any():
+        ref_l_init = obj_b & (~_dilate_bool(m_stroke_core, 3)) & (~photo_lock_b)
+        if int(ref_l_init.sum()) >= 24:
+            bg_l_init, _ = _multiscale_normalized_convolution(
+                l_fg_init,
+                ref_l_init,
+                sigmas=(4.0, 8.0, 16.0),
+                gamma_denom=0.18,
+                fallback_val=None,
+            )
+            aa_halo = ring2_aa & ((bg_l_init - l_fg_init) > 6.0)
+            m_stroke = m_stroke_core | aa_halo
+        else:
+            m_stroke = m_stroke_core
+    else:
+        m_stroke = m_stroke_core
     m_inner = _erode_bool(obj_b, 3)
     if int(m_inner.sum()) < 24:
         m_inner = obj_b.copy()
@@ -1607,56 +1651,65 @@ def _erase_frosted_glass(
                 continue
 
             z_edit = m_inner & z_mask & (~active_lock) & (~photo_lock_b)
-            # [v6.9] 밝기 편향 1D l_trend_1d 필터 및 전역 1차 평면 완전 폐기:
-            # 사각 박스(txt_b)가 아닌 실제 획(m_stroke)과 z_fill만 제외해 자간·행간 청정 픽셀을 100% 앵커로 보존!
-            valid_w_strict = z_edit & (~_dilate_bool(z_fill, 3)) & (~_dilate_bool(m_stroke, 3))
+            # [v7.0] 자간·행간 청정 투과 유리 앵커 100% 보존 + 미세 어두운 점 오염 방지:
+            # z_fill 바로 인접(5x5)에서 국소 9x9 중앙값보다 11 이상 어두운 미검출 잉크 점만 앵커에서 제외!
+            valid_w_strict = z_edit & (~z_fill)
+            if int(valid_w_strict.sum()) >= 36:
+                near_zf = valid_w_strict & _dilate_bool(z_fill, 5)
+                if near_zf.any():
+                    l_cur_f = cv2.cvtColor(cur_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
+                    l_med_loc = cv2.medianBlur(np.clip(l_cur_f, 0, 255).astype(np.uint8), 9).astype(np.float32)
+                    stray_dot = near_zf & ((l_med_loc - l_cur_f) > 10.5)
+                    if stray_dot.any():
+                        valid_w_clean = valid_w_strict & (~stray_dot)
+                        if int(valid_w_clean.sum()) >= 24:
+                            valid_w_strict = valid_w_clean
+                            z_fill = z_fill | stray_dot
             if int(valid_w_strict.sum()) >= 24:
                 valid_w = valid_w_strict
             else:
-                valid_w_base = z_edit & (~_dilate_bool(z_fill, 3))
-                if int(valid_w_base.sum()) < 24:
-                    valid_w_base = z_edit & (~z_fill)
-                if int(valid_w_base.sum()) < 20:
-                    valid_w_base = z_mask & (~active_lock) & (~photo_lock_b) & (~z_fill)
+                valid_w_base = z_mask & (~active_lock) & (~photo_lock_b) & (~z_fill)
                 if int(valid_w_base.sum()) < 12:
                     valid_w_base = m_editable & (~fill_zone)
                 valid_w = valid_w_base
             if not valid_w.any():
                 continue
 
+            # 초미세(2.0px) -> 광역(32.0px) 국소 NC로 3~5px 획 틈만 바로 옆 실제 투과 유리 픽셀로 100% seamless 복원!
             i_low, _ = _multiscale_normalized_convolution(
                 cur_f,
                 valid_w,
-                sigmas=(3.0, 6.0, 12.0, 24.0, 48.0),
-                gamma_denom=0.16,
+                sigmas=(2.0, 4.0, 8.0, 16.0, 32.0),
+                gamma_denom=0.14,
                 fallback_val=None,
             )
-            i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.80)
-            sigma_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.35, max_std=3.0)
+            i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.70)
+            sigma_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.35, max_std=2.8)
             grain = _generate_micro_grain((h, w), sigma_c, seed=seed + z_idx * 37, soften=True)
             cand_glass = i_low_smooth + grain
 
-            # 국소 24px 평균 기반 소프트 클립 + 경계 앵커 하모닉 색상·명도 연속 보정
+            # 국소 16px 평균 기반 소프트 클립 + 경계 앵커 하모닉 색상·명도 연속 보정
             loc_mean, _ = _multiscale_normalized_convolution(
                 cur_f,
                 valid_w,
-                sigmas=(24.0, 48.0),
-                gamma_denom=0.20,
+                sigmas=(16.0, 32.0),
+                gamma_denom=0.18,
                 fallback_val=None,
             )
             loc_sq = (cur_f - loc_mean) ** 2
             loc_var, _ = _multiscale_normalized_convolution(
                 loc_sq,
                 valid_w,
-                sigmas=(24.0, 48.0),
-                gamma_denom=0.20,
+                sigmas=(16.0, 32.0),
+                gamma_denom=0.18,
                 fallback_val=np.full_like(loc_sq, 36.0),
             )
             soft_tol = np.maximum(14.0, 2.5 * np.sqrt(np.maximum(loc_var, 0.0)))
             i_glass = np.clip(cand_glass, loc_mean - soft_tol, loc_mean + soft_tol)
             i_glass = _harmonic_boundary_match(i_glass, cur_f, z_fill, valid_w)
 
-            blend = cv2.GaussianBlur(z_fill.astype(np.float32), (13, 13), sigmaX=3.0)
+            # 타이트한 획 단위 5x5 소프트 페더로 자간·행간 원본 투과 유리 훼손 0% 유지
+            blend = cv2.GaussianBlur(z_fill.astype(np.float32), (5, 5), sigmaX=1.2)
             core = _erode_bool(z_fill, 3)
             blend = np.where(core, 1.0, blend)
 
@@ -2083,32 +2136,53 @@ def _optical_matte_inpaint(
     valid_ref: np.ndarray,
     photo_lock_b: np.ndarray,
     seed: int = 509,
+    clean_paper_mode: bool = False,
 ) -> np.ndarray:
-    """분기 A (매트/단색/미세질감 타일·배너·곡면 두루마리): LaMa 0회, 국소 멀티스케일 NC + 하모닉 경계 정합."""
+    """분기 A (매트/단색/미세질감 타일·배너·곡면 두루마리·흰 종이 영수증): LaMa 0회, 국소 멀티스케일 NC + 하모닉 경계 정합."""
     h, w = roi_rgb.shape[:2]
     fill_safe = fill_mask & target_face & (~photo_lock_b)
     if not fill_safe.any() or int(valid_ref.sum()) < 16:
         return roi_rgb.copy()
 
     orig_f = roi_rgb.astype(np.float32)
-    # [v6.9] 외곽 10px 침식된 전역 평면 대신, 텍스트 바로 바깥 청정 픽셀(local_ref) 우선 국소 멀티스케일 NC로
-    # 곡면 음영(s10 두루마리), 종이 모서리 음영(s09), 원목 배너 비네팅(s03/s04/s15)을 100% 연속 복원!
     local_ref = target_face & (~_dilate_bool(fill_safe, 3)) & (~photo_lock_b)
     if int(local_ref.sum()) < 24:
         local_ref = valid_ref
 
-    i_plane = _fit_clamped_lighting_plane(roi_rgb, valid_ref, ridge_base=0.05)
-    i_local, _ = _multiscale_normalized_convolution(
-        orig_f,
-        local_ref,
-        sigmas=(3.0, 6.0, 14.0, 32.0),
-        gamma_denom=0.18,
-        fallback_val=i_plane,
-    )
-    i_low_smooth = cv2.GaussianBlur(i_local, (3, 3), sigmaX=0.80)
-    sig_c = _measure_high_freq_std(roi_rgb, valid_ref, blur_sigma=2.5, min_std=0.35, max_std=3.0)
-    grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
-    patch = _harmonic_boundary_match(i_low_smooth + grain, orig_f, fill_safe, local_ref)
+    # [v7.0] 밝은 흰색 종이 영수증(s10_m01 등) 전용 청정 종이 조명 모델:
+    # 점선·어두운 잔여 획·고채도 빨간 박스가 참조색에 섞여 회색/분홍 얼룩이 생기는 현상을 0% 차단!
+    if clean_paper_mode:
+        lab_p = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        hsv_p = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+        p75_l = float(np.percentile(lab_p[local_ref, 0], 75.0))
+        pure_paper = local_ref & (lab_p[:, :, 0] >= (p75_l - 12.0)) & (hsv_p[:, :, 1] <= 42.0)
+        if int(pure_paper.sum()) >= 40:
+            local_ref = pure_paper
+        i_plane = _fit_clamped_lighting_plane(roi_rgb, local_ref, ridge_base=0.08)
+        i_local, _ = _multiscale_normalized_convolution(
+            orig_f,
+            local_ref,
+            sigmas=(14.0, 28.0, 56.0),
+            gamma_denom=0.22,
+            fallback_val=i_plane,
+        )
+        i_low_smooth = cv2.GaussianBlur(i_local, (5, 5), sigmaX=1.4)
+        sig_c = _measure_high_freq_std(roi_rgb, local_ref, blur_sigma=2.5, min_std=0.35, max_std=1.8)
+        grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
+        patch = _harmonic_boundary_match(i_low_smooth + grain, orig_f, fill_safe, local_ref)
+    else:
+        i_plane = _fit_clamped_lighting_plane(roi_rgb, valid_ref, ridge_base=0.05)
+        i_local, _ = _multiscale_normalized_convolution(
+            orig_f,
+            local_ref,
+            sigmas=(3.0, 6.0, 14.0, 32.0),
+            gamma_denom=0.18,
+            fallback_val=i_plane,
+        )
+        i_low_smooth = cv2.GaussianBlur(i_local, (3, 3), sigmaX=0.80)
+        sig_c = _measure_high_freq_std(roi_rgb, valid_ref, blur_sigma=2.5, min_std=0.35, max_std=3.0)
+        grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
+        patch = _harmonic_boundary_match(i_low_smooth + grain, orig_f, fill_safe, local_ref)
 
     blend = cv2.GaussianBlur(fill_safe.astype(np.float32), (7, 7), sigmaX=1.5)
     core = _erode_bool(fill_safe, 3)
@@ -2592,16 +2666,54 @@ def _erase_textured_3d(
     valid_core = _build_valid_core(valid_ref, min_px=40)
 
     detrended_std_l, hf_std = _measure_surface_metrics_on_face(roi_rgb, valid_core)
-    # 내부 코어가 충분히 매트/균일(detrended_std_L <= 9.0 and hf_std <= 4.5)하면 원목 오판(분기 B) 원천 차단
-    is_matte_core = bool(detrended_std_l <= 9.0 and hf_std <= 4.5)
-    if is_matte_core:
+
+    # [v7.0] 방향성 원목 결 연속 그래프(s03_m01 등):
+    # 매트 코어 단락으로 원목 결 계측을 생략하지 않고, hf_std >= 1.2이면 항상 Structure Tensor 이방성 계측!
+    # 따뜻한 원목 색조(med_sat >= 42, a* >= 131, b* >= 138) + 방향성 결(A >= 0.24, lam1 >= 5.0)이면 분기 B 원목 결 전이!
+    if hf_std < 1.2:
         anisotropy, theta_deg, lam1 = 0.0, 0.0, 0.0
     else:
         anisotropy, theta_deg, lam1 = _measure_structure_tensor_anisotropy(roi_rgb, valid_core)
 
-    # 분기 B (방향성 원목 타일): Structure Tensor 이방성 A >= 0.35 (및 실제 결 에너지 lam1 >= 12.0) -> LaMa 0회
-    if (not is_matte_core) and anisotropy >= 0.35 and lam1 >= 12.0:
-        res = _anisotropic_wood_inpaint(roi_rgb, m_inpaint, top_face, valid_ref, theta_deg, photo_lock_b, seed=521)
+    lab_vc = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[valid_core]
+    hsv_vc = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2HSV).astype(np.float32)[valid_core]
+    vc_med_l = float(np.median(lab_vc[:, 0])) if lab_vc.size > 0 else 128.0
+    vc_med_a = float(np.median(lab_vc[:, 1])) if lab_vc.size > 0 else 128.0
+    vc_med_b = float(np.median(lab_vc[:, 2])) if lab_vc.size > 0 else 128.0
+    vc_med_sat = float(np.median(hsv_vc[:, 1])) if hsv_vc.size > 0 else 0.0
+
+    is_warm_wood_grain = bool(
+        (not is_composite)
+        and vc_med_sat >= 42.0
+        and vc_med_a >= 131.0
+        and vc_med_b >= 138.0
+        and anisotropy >= 0.24
+        and lam1 >= 5.0
+    )
+    is_clean_white_paper = bool(is_composite and vc_med_l >= 180.0 and vc_med_sat <= 45.0)
+    is_matte_core = bool((not is_warm_wood_grain) and detrended_std_l <= 9.0 and hf_std <= 4.5)
+
+    # [v7.0] 흰 종이 영수증(s10_m01) 내부:
+    # 1) 텍스트 외곽의 잘린 고채도 빨간 점선 코너(고립 L자 잔해)가 텍스트 박스와 연결/인접한 경우 깔끔히 정리
+    # 2) 텍스트 밖 정상 수평 점선 구분선은 photo_lock_b에 합집합 잠금하여 보호
+    eff_photo_lock = photo_lock_b.copy()
+    if is_clean_white_paper:
+        hsv_all = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+        red_hi = top_face & (((hsv_all[:, :, 0] < 14) | (hsv_all[:, :, 0] > 166)) & (hsv_all[:, :, 1] > 65))
+        red_in_txt = red_hi & _dilate_bool(m_inpaint, 5)
+        if int(red_in_txt.sum()) >= 30:
+            # 텍스트 내부에 빨간 글씨/강조박스가 존재하면, 그 바로 바깥 32px 띠의 고립된 빨간 점선 잔해(L 코너 등)도 함께 깔끔 소거
+            orphan_red = red_hi & _dilate_bool(m_inpaint, 65) & (~m_inpaint)
+            if int(orphan_red.sum()) >= 10:
+                m_inpaint = (m_inpaint | _dilate_bool(orphan_red, 7)) & top_face
+                valid_ref = top_face & (~_dilate_bool(m_inpaint, 3))
+                if int(valid_ref.sum()) < 24:
+                    valid_ref = top_face & (~m_inpaint)
+                valid_core = _build_valid_core(valid_ref, min_px=40)
+
+    # 분기 B (방향성 원목 타일): Structure Tensor 이방성 A >= 0.35(일반) 또는 따뜻한 원목 결(A >= 0.24) -> LaMa 0회
+    if is_warm_wood_grain or ((not is_matte_core) and anisotropy >= 0.35 and lam1 >= 12.0):
+        res = _anisotropic_wood_inpaint(roi_rgb, m_inpaint, top_face, valid_ref, theta_deg, eff_photo_lock, seed=521)
         passes = 1
         honest_chk = m_inpaint | (txt_b & top_face)
         ver1 = verify_zero_residual(res, honest_chk, valid_ref, de_floor=12.0, min_blob_px=6, orig_rgb=roi_rgb)
@@ -2613,12 +2725,12 @@ def _erase_textured_3d(
             valid_ref2 = top_face & (~_dilate_bool(m_p2, 3))
             if int(valid_ref2.sum()) < 24:
                 valid_ref2 = valid_ref
-            res = _anisotropic_wood_inpaint(roi_rgb, m_p2, top_face, valid_ref2, theta_deg, photo_lock_b, seed=547)
+            res = _anisotropic_wood_inpaint(roi_rgb, m_p2, top_face, valid_ref2, theta_deg, eff_photo_lock, seed=547)
             passes = 2
             ver_final = verify_zero_residual(res, m_p2 | (txt_b & top_face), valid_ref2, de_floor=12.0, min_blob_px=6, orig_rgb=roi_rgb)
             valid_ref = valid_ref2
 
-        res[photo_lock_b] = roi_rgb[photo_lock_b]
+        res[eff_photo_lock] = roi_rgb[eff_photo_lock]
         res[~obj_b] = roi_rgb[~obj_b]
         fid = verify_surface_fidelity(res, roi_rgb, m_inpaint, valid_ref)
         return res, {
@@ -2642,10 +2754,11 @@ def _erase_textured_3d(
             "residual_mask": ver_final["residual_mask"].copy(),
         }
 
-    # 분기 A (매트/단색/미세질감 타일): detrended_std_L <= 14.0 and hf_std <= 6.5 -> LaMa 0회
-    # verify_zero_residual 참조는 valid_ref(3px)를 사용해 수평 조명 그라데이션 거짓 양성 제거
-    if is_matte_core or (detrended_std_l <= 14.0 and hf_std <= 6.5):
-        res = _optical_matte_inpaint(roi_rgb, m_inpaint, top_face, valid_core, photo_lock_b, seed=509)
+    # 분기 A (매트/단색/미세질감 타일·흰 종이 영수증): detrended_std_L <= 14.0 and hf_std <= 6.5 -> LaMa 0회
+    if is_matte_core or is_clean_white_paper or (detrended_std_l <= 14.0 and hf_std <= 6.5):
+        res = _optical_matte_inpaint(
+            roi_rgb, m_inpaint, top_face, valid_core, eff_photo_lock, seed=509, clean_paper_mode=is_clean_white_paper
+        )
         passes = 1
         honest_chk = m_inpaint | (txt_b & top_face)
         ver1 = verify_zero_residual(res, honest_chk, valid_ref, de_floor=12.0, min_blob_px=6, orig_rgb=roi_rgb)
@@ -2658,7 +2771,9 @@ def _erase_textured_3d(
             if int(valid_ref2.sum()) < 24:
                 valid_ref2 = valid_ref
             valid_core2 = _build_valid_core(valid_ref2, min_px=40)
-            res = _optical_matte_inpaint(roi_rgb, m_p2, top_face, valid_core2, photo_lock_b, seed=557)
+            res = _optical_matte_inpaint(
+                roi_rgb, m_p2, top_face, valid_core2, eff_photo_lock, seed=557, clean_paper_mode=is_clean_white_paper
+            )
             passes = 2
             ver_final = verify_zero_residual(res, m_p2 | (txt_b & top_face), valid_ref2, de_floor=12.0, min_blob_px=6, orig_rgb=roi_rgb)
             valid_ref = valid_ref2

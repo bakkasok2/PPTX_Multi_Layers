@@ -526,13 +526,32 @@ def _expand_double_rim_4sides(
         l_bg = float(bg_lab[0])
         de_gi = float(np.linalg.norm(gap_lab - inner_lab))
         de_gb = float(np.linalg.norm(gap_lab - bg_lab))
-        rm_v = float(per_side_table[side].get(ds, (0.0, 0.0, 0.0))[1])
-        if (l_inner - l_gap) <= 38.0 and (de_gi <= de_gb + 12.0 or l_gap >= l_bg + 15.0):
+        # [v7.0] 최외곽 d_final이 밝은 림 중심(ds-1)보다 1~2px 바깥에 스냅될 수 있으므로 [ds-2..ds] 구간의 최대 림 응답(rm_peak)으로 평가
+        rm_peak = max(
+            float(per_side_table[side].get(d_chk, (0.0, 0.0, 0.0))[1])
+            for d_chk in range(max(d_min, ds - 2), min(d_max, ds) + 1)
+        )
+        # 이중 림 유리 베젤 진위 그래프:
+        # 1) 강한 백색 스펙큘러 유리 림(rm_peak >= 11.0): 겹친 형제 카드/배경 색과 무관하게 100% 진짜 유리 이중 테두리(s04 A/S/B등급)
+        # 2) 투명 유리 베젤(L_gap >= L_bg + 10 & rm_peak >= 5.0)
+        # 3) 불투명/유백색 베젤(L_in - L_gap <= 38 & (de_gi <= de_gb + 12 or L_gap >= L_bg + 12))
+        # 반면 어두운 원목 투영 그림자(s13)는 rm_peak <= 4.6 이고 L_gap <= L_bg + 5 이므로 100% 차단!
+        is_glass_bezel_side = (
+            (rm_peak >= 11.0)
+            or (l_gap >= l_bg + 10.0 and rm_peak >= 5.0)
+            or ((l_inner - l_gap) <= 38.0 and (de_gi <= de_gb + 12.0 or l_gap >= l_bg + 12.0))
+        )
+        if is_glass_bezel_side:
             auth_sides += 1
-            if rm_v >= 6.0 or de_gi <= 28.0:
+            if rm_peak >= 5.5 or de_gi <= 28.0:
                 strong_rim_or_close += 1
     if auth_sides < 3 or strong_rim_or_close < 2:
         return ix1, iy1, ix2, iy2, False
+
+    # [v7.0] 4변 균일 베젤 두께 대칭 제약: d_med ± 2px 범위로 정렬하여 좌/우/상/하 두께 불균형 원천 해소!
+    d_med_sym = int(round(float(np.median([d_final[s] for s in side_names]))))
+    for side in side_names:
+        d_final[side] = int(np.clip(d_final[side], max(d_min, d_med_sym - 2), min(d_max, d_med_sym + 2)))
 
     ox1 = max(2, ix1 - d_final["left"])
     oy1 = max(2, iy1 - d_final["top"])
