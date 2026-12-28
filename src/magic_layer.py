@@ -3408,7 +3408,7 @@ def _extract_scene_3d_objects_v5(
     if int(m_ui_overlay.sum()) >= 100:
         ov_dil = cv2.dilate(
             m_ui_overlay.astype(np.uint8) * 255,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
             iterations=1,
         )
         c_no_ui = _run_lama_inpaint(img_rgb, ov_dil, max_side=1024, feather_ksize=7)
@@ -3864,6 +3864,24 @@ def _extract_scene_3d_objects_v5(
         if biref_global is not None and is_photo_3d:
             from scipy import ndimage as _ndi64
 
+            # UI 오버레이(유리바/말풍선) 외곽 20px 이내 잘린 소형 파편(s04 obj_005 등) 영구 차단용 마스크
+            m_ui_overlay_dil20 = (
+                cv2.dilate(m_ui_overlay.astype(np.uint8) * 255, np.ones((41, 41), np.uint8)) > 127
+                if m_ui_overlay.any()
+                else np.zeros((h, w), dtype=bool)
+            )
+            has_ui_ov20 = bool(m_ui_overlay_dil20.any())
+
+            def _is_ui_adjacent_sliver(mask_b: np.ndarray, area_px: int, bw_px: int, bh_px: int) -> bool:
+                if (not has_ui_ov20) or area_px >= 7500:
+                    return False
+                min_s = min(bw_px, bh_px)
+                max_s = max(bw_px, bh_px)
+                if not (min_s <= 50 or (float(max_s) / float(max(1, min_s))) >= 2.5):
+                    return False
+                ov_ratio = float((mask_b & m_ui_overlay_dil20).sum()) / float(max(1, area_px))
+                return ov_ratio >= 0.70
+
             fg_biref = (biref_global >= 0.45) & (~m_ui_tile) & (~m_conn) & (~flat_dark_wall)
             # 작은 노이즈 점 제거 후 연결 성분 탐색
             fg_biref_u8 = cv2.morphologyEx(
@@ -4008,6 +4026,9 @@ def _extract_scene_3d_objects_v5(
                     if len(xs_i) == 0:
                         continue
                     ix1, iy1, ix2_inc, iy2_inc = int(xs_i.min()), int(ys_i.min()), int(xs_i.max()), int(ys_i.max())
+                    ibw, ibh = ix2_inc - ix1 + 1, iy2_inc - iy1 + 1
+                    if _is_ui_adjacent_sliver(imask, i_area, ibw, ibh):
+                        continue
                     touches_edge_i = (ix1 <= 3) or (iy1 <= 3) or (ix2_inc >= w - 4) or (iy2_inc >= h - 4)
                     if touches_edge_i and biref_mean < 0.78:
                         continue
@@ -4031,6 +4052,8 @@ def _extract_scene_3d_objects_v5(
                 bw_v = gx2_inc - gx1 + 1
                 bh_v = gy2_inc - gy1 + 1
                 area_v = int(vg["area"])
+                if _is_ui_adjacent_sliver(vg["mask"], area_v, bw_v, bh_v):
+                    continue
                 fill_v = float(area_v) / float(max(1, bw_v * bh_v))
                 touches_edge = (gx1 <= 3) or (gy1 <= 3) or (gx2_inc >= w - 4) or (gy2_inc >= h - 4)
                 if touches_edge and area_v < int(0.0075 * img_area) and (min(bw_v, bh_v) < 95 or fill_v < 0.28):
@@ -5336,8 +5359,12 @@ def separate_slide_layers(
         _m = d["mask"] > 127
         _area = float(_m.sum())
         if _t == "ui_speech_bubble":
-            _ys = np.where(_m)[0]
-            _y1 = int(_ys.min()) if _ys.size > 0 else 0
+            _bb = d.get("body_bbox") or d.get("bbox")
+            if isinstance(_bb, (list, tuple)) and len(_bb) >= 2:
+                _y1 = int(_bb[1])
+            else:
+                _ys = np.where(_m)[0]
+                _y1 = int(_ys.min()) if _ys.size > 0 else 0
             return (_tr, _tbz, _y1, -_area)
         return (_tr, _tbz, 0, -_area)
 
@@ -5352,7 +5379,8 @@ def separate_slide_layers(
 
     _sg_edges_z = (scene_graph.get("edges") or []) if isinstance(scene_graph, dict) else []
     _sg_nodes_z = (scene_graph.get("nodes") or []) if isinstance(scene_graph, dict) else []
-    if _sg_edges_z and final_items:
+    _has_item_occ = any(bool(_it.get("occludes_bubble_ids")) for _it in final_items)
+    if (_sg_edges_z or _has_item_occ) and final_items:
         _total_px = float(max(1, h * w))
         _item_bboxes_xyxy: list[tuple[int, int, int, int] | None] = []
         _item_area_ratios: list[float] = []
@@ -5412,6 +5440,16 @@ def separate_slide_layers(
             if _item_area_ratios[_src_i] < 0.25 and _src_tier not in ("base_surface", "diorama_base"):
                 _occ_pairs.append((_src_i, _dst_i))
 
+        # 말풍선 간 앞/뒤 가림 관계(`occludes_bubble_ids`)를 `_occ_pairs`에 주입해 항상 z(front) > z(back) 보장
+        for _front_i, _it in enumerate(final_items):
+            _occ_bubbles = _it.get("occludes_bubble_ids") or []
+            if not _occ_bubbles:
+                continue
+            for _back_nid in _occ_bubbles:
+                _back_i = _match_sg_node_to_item(str(_back_nid))
+                if _back_i is not None and _back_i != _front_i and (_front_i, _back_i) not in _occ_pairs:
+                    _occ_pairs.append((_front_i, _back_i))
+
         if _occ_pairs:
             for _ in range(len(final_items)):
                 _changed = False
@@ -5457,6 +5495,95 @@ def separate_slide_layers(
             return {**qi_raw, "roi_origin": (rx1_, ry1_)}
         return None
 
+    def _slice_amodal_clean_roi(
+        ac_raw: Any,
+        ry1_: int,
+        ry2_: int,
+        rx1_: int,
+        rx2_: int,
+        orig_shape: tuple[int, int] | None = None,
+    ) -> np.ndarray | None:
+        if ac_raw is None:
+            return None
+        arr = np.asarray(ac_raw)
+        if arr.size == 0:
+            return None
+        if arr.ndim == 3:
+            arr = arr[:, :, 0]
+        if arr.dtype == np.bool_:
+            arr_u8 = arr.astype(np.uint8) * 255
+        else:
+            arr_u8 = ((arr > 127) if int(arr.max()) > 1 else (arr > 0)).astype(np.uint8) * 255
+        sh, sw = ry2_ - ry1_, rx2_ - rx1_
+        if sh <= 0 or sw <= 0:
+            return None
+        if arr_u8.shape[:2] == (h, w):
+            return arr_u8[ry1_:ry2_, rx1_:rx2_]
+        if arr_u8.shape[:2] == (sh, sw):
+            return arr_u8
+        if orig_shape is not None and arr_u8.shape[:2] == orig_shape:
+            return arr_u8[:sh, :sw]
+        return cv2.resize(arr_u8, (sw, sh), interpolation=cv2.INTER_NEAREST)
+
+    def _refine_diorama_signboard_txt(
+        roi_rgb_u8: np.ndarray,
+        roi_obj_u8: np.ndarray,
+        roi_txt_u8: np.ndarray,
+        roi_tight_u8: np.ndarray,
+    ) -> np.ndarray:
+        """diorama_prop 위 소형 흰 간판(bh <= 28, 주변 ±10px 링 med_L > 165 & std_L < 22)은
+        solid_text_mask_3d(7x7 과팽창) 대신 tight_text_mask(+1px)만 사용해 흰 간판 판자 자체를 보호."""
+        obj_b = roi_obj_u8 > 127
+        tight_in_obj = (roi_tight_u8 > 127) & obj_b
+        if not tight_in_obj.any():
+            return roi_txt_u8
+        n_cc, lbl_cc, st_cc, _ = cv2.connectedComponentsWithStats(tight_in_obj.astype(np.uint8), connectivity=8)
+        if n_cc <= 1:
+            return roi_txt_u8
+        sh_r, sw_r = roi_obj_u8.shape[:2]
+        roi_lab_l = cv2.cvtColor(roi_rgb_u8, cv2.COLOR_RGB2LAB)[:, :, 0].astype(np.float32)
+        k_ring10 = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
+        signboard_cids: list[int] = []
+        for cid in range(1, n_cc):
+            cx = int(st_cc[cid, cv2.CC_STAT_LEFT])
+            cy = int(st_cc[cid, cv2.CC_STAT_TOP])
+            cw = int(st_cc[cid, cv2.CC_STAT_WIDTH])
+            ch = int(st_cc[cid, cv2.CC_STAT_HEIGHT])
+            if ch > 28 or ch <= 0 or cw <= 0:
+                continue
+            px1 = max(0, cx - 12)
+            py1 = max(0, cy - 12)
+            px2 = min(sw_r, cx + cw + 12)
+            py2 = min(sh_r, cy + ch + 12)
+            cc_loc = lbl_cc[py1:py2, px1:px2] == cid
+            tight_loc = roi_tight_u8[py1:py2, px1:px2] > 127
+            obj_loc = obj_b[py1:py2, px1:px2]
+            dil10_loc = cv2.dilate(cc_loc.astype(np.uint8) * 255, k_ring10, iterations=1) > 127
+            ring_loc = dil10_loc & (~tight_loc) & obj_loc
+            if int(ring_loc.sum()) < 16:
+                continue
+            ring_l = roi_lab_l[py1:py2, px1:px2][ring_loc]
+            med_l = float(np.median(ring_l))
+            std_l = float(np.std(ring_l))
+            if med_l > 165.0 and std_l < 22.0:
+                signboard_cids.append(cid)
+        if not signboard_cids:
+            return roi_txt_u8
+
+        signboard_mask = np.isin(lbl_cc, signboard_cids)
+        other_tight = (roi_tight_u8 > 127) & (~signboard_mask)
+        k_clear = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+        k_tight1 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        clear_zone = cv2.dilate(signboard_mask.astype(np.uint8) * 255, k_clear, iterations=1) > 127
+        if other_tight.any():
+            keep_other = cv2.dilate(other_tight.astype(np.uint8) * 255, k_clear, iterations=1) > 127
+            clear_zone = clear_zone & (~keep_other)
+        out_txt = roi_txt_u8.copy()
+        out_txt[clear_zone] = 0
+        sign_tight_p1 = cv2.dilate(signboard_mask.astype(np.uint8) * 255, k_tight1, iterations=1) > 127
+        out_txt[sign_tight_p1] = 255
+        return out_txt
+
     for item in final_items:
         tier = item["layer_tier"]
 
@@ -5483,9 +5610,23 @@ def separate_slide_layers(
                 rx2, ry2 = min(w, rx1 + rw_p), min(h, ry1 + rh_p)
                 sub_h, sub_w = ry2 - ry1, rx2 - rx1
                 if sub_h > 0 and sub_w > 0:
-                    roi_txt = txt_src_mask[ry1:ry2, rx1:rx2]
+                    roi_txt = txt_src_mask[ry1:ry2, rx1:rx2].copy()
                     roi_wm = wm_mask[ry1:ry2, rx1:rx2]
                     obj_u8 = (rgba_work[:sub_h, :sub_w, 3] >= 30).astype(np.uint8) * 255
+                    # (B) diorama_prop 위 소형 흰 간판 판자 보호 (7x7 과팽창 대신 tight_text_mask +1px 사용)
+                    if tier == "diorama_prop" and int(((obj_u8 > 127) & (roi_txt > 127)).sum()) >= 1:
+                        roi_txt = _refine_diorama_signboard_txt(
+                            rgba_work[:sub_h, :sub_w, :3],
+                            obj_u8,
+                            roi_txt,
+                            tight_text_mask[ry1:ry2, rx1:rx2],
+                        )
+                    # (A) amodal_clean_mask 보호: 이미 Amodal 복원된 뒤쪽 말풍선 코너 2차 오염 원천 차단
+                    amodal_clean_roi = _slice_amodal_clean_roi(
+                        item.get("amodal_clean_mask"), ry1, ry2, rx1, rx2, orig_shape=(rh_p, rw_p)
+                    )
+                    if amodal_clean_roi is not None:
+                        roi_txt[amodal_clean_roi > 127] = 0
                     txt_ov = int(((obj_u8 > 127) & (roi_txt > 127)).sum())
                     wm_ov = int(((obj_u8 > 127) & (roi_wm > 127)).sum())
                     if (not has_txt_rm) and (txt_ov >= 1 or wm_ov >= 1):
@@ -5518,6 +5659,8 @@ def separate_slide_layers(
                                 iterations=1,
                             )
                             in_extra = ((obj_u8 > 127) & (comb_extra > 127)).astype(np.uint8) * 255
+                            if amodal_clean_roi is not None:
+                                in_extra[amodal_clean_roi > 127] = 0
                             if int((in_extra > 127).sum()) >= 10:
                                 cleaned_rgb = safe_hybrid_fallback(
                                     cleaned_rgb,
@@ -5533,14 +5676,17 @@ def separate_slide_layers(
                         if int((edge_txt_p > 127).sum()) >= 12 and (not _is_forbid):
                             edge_txt_dil_p = cv2.dilate(edge_txt_p, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
                             edge_in_p = ((obj_u8 > 127) & (edge_txt_dil_p > 127)).astype(np.uint8) * 255
-                            cleaned_rgb = safe_hybrid_fallback(
-                                cleaned_rgb,
-                                edge_in_p,
-                                obj_u8,
-                                photo_lock=item_photo_lock_roi,
-                                max_side=768,
-                                feather_ksize=5,
-                            )
+                            if amodal_clean_roi is not None:
+                                edge_in_p[amodal_clean_roi > 127] = 0
+                            if int((edge_in_p > 127).sum()) >= 12:
+                                cleaned_rgb = safe_hybrid_fallback(
+                                    cleaned_rgb,
+                                    edge_in_p,
+                                    obj_u8,
+                                    photo_lock=item_photo_lock_roi,
+                                    max_side=768,
+                                    feather_ksize=5,
+                                )
                         rgba_work[:sub_h, :sub_w, :3] = cleaned_rgb
                         has_txt_rm = True
                 cropped_rgba, bbox = _tight_crop_rgba(rgba_work, ox, oy, alpha_thr=12)
@@ -5555,8 +5701,22 @@ def separate_slide_layers(
 
                 roi_rgb = item["source_rgb"][ry1:ry2, rx1:rx2].copy()
                 roi_mask = mask_u8[ry1:ry2, rx1:rx2].copy()
-                roi_txt = txt_src_mask[ry1:ry2, rx1:rx2]
+                roi_txt = txt_src_mask[ry1:ry2, rx1:rx2].copy()
                 roi_wm = wm_mask[ry1:ry2, rx1:rx2]
+                # (B) diorama_prop 위 소형 흰 간판 판자 보호 (7x7 과팽창 대신 tight_text_mask +1px 사용)
+                if tier == "diorama_prop" and int(((roi_mask > 127) & (roi_txt > 127)).sum()) >= 1:
+                    roi_txt = _refine_diorama_signboard_txt(
+                        roi_rgb,
+                        roi_mask,
+                        roi_txt,
+                        tight_text_mask[ry1:ry2, rx1:rx2],
+                    )
+                # (A) amodal_clean_mask 보호: 이미 Amodal 복원된 뒤쪽 말풍선 코너 2차 오염 원천 차단
+                amodal_clean_roi = _slice_amodal_clean_roi(
+                    item.get("amodal_clean_mask"), ry1, ry2, rx1, rx2
+                )
+                if amodal_clean_roi is not None:
+                    roi_txt[amodal_clean_roi > 127] = 0
                 txt_ov = int(((roi_mask > 127) & (roi_txt > 127)).sum())
                 wm_ov = int(((roi_mask > 127) & (roi_wm > 127)).sum())
 
@@ -5590,6 +5750,8 @@ def separate_slide_layers(
                             iterations=1,
                         )
                         in_extra = ((roi_mask > 127) & (comb_extra > 127)).astype(np.uint8) * 255
+                        if amodal_clean_roi is not None:
+                            in_extra[amodal_clean_roi > 127] = 0
                         if int((in_extra > 127).sum()) >= 10:
                             roi_rgb = safe_hybrid_fallback(
                                 roi_rgb,
@@ -5605,14 +5767,17 @@ def separate_slide_layers(
                     if int((edge_txt > 127).sum()) >= 12 and (not _is_forbid):
                         edge_txt_dil = cv2.dilate(edge_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
                         edge_in = ((roi_mask > 127) & (edge_txt_dil > 127)).astype(np.uint8) * 255
-                        roi_rgb = safe_hybrid_fallback(
-                            roi_rgb,
-                            edge_in,
-                            roi_mask,
-                            photo_lock=item_photo_lock_roi,
-                            max_side=768,
-                            feather_ksize=5,
-                        )
+                        if amodal_clean_roi is not None:
+                            edge_in[amodal_clean_roi > 127] = 0
+                        if int((edge_in > 127).sum()) >= 12:
+                            roi_rgb = safe_hybrid_fallback(
+                                roi_rgb,
+                                edge_in,
+                                roi_mask,
+                                photo_lock=item_photo_lock_roi,
+                                max_side=768,
+                                feather_ksize=5,
+                            )
                     has_txt_rm = True
 
                 # UI 도형이 정밀 해석적 SDF/AA `alpha_f`를 제공한 경우 그대로 보존
@@ -5793,7 +5958,7 @@ def separate_slide_layers(
                 central_obj_mask = ((all_objects_mask > 127) & (~periph_extracted)).astype(np.uint8) * 255
             else:
                 central_obj_mask = all_objects_mask
-            # 부유 상단 유리바(`ui_glass_bar`)는 바닥 접촉 그림자 없음 -> 11x11 타이트 팽창(하방 12px 미적용)으로 분리
+            # 부유 상단 유리바(`ui_glass_bar`)는 바닥 접촉 그림자 없음 -> 21x21(반경 10px, 하방 12px 미적용) 확장으로 최외곽 흰 유리 림 완전 소거
             gb_raw = scene_3d_aux_masks.get("ui_glass_bar_mask")
             if gb_raw is not None and gb_raw.shape[:2] == (h, w):
                 glass_bar_extracted = (gb_raw > 127) & (central_obj_mask > 127)
@@ -5817,7 +5982,7 @@ def separate_slide_layers(
             if gb_only_mask is not None:
                 gb_dil = cv2.dilate(
                     gb_only_mask,
-                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
                     iterations=1,
                 )
                 obj_dil = np.maximum(obj_dil, gb_dil)

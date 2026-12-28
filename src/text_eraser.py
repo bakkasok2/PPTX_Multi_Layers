@@ -268,11 +268,13 @@ def _fit_clamped_lighting_plane(
     roi_rgb: np.ndarray,
     valid_w: np.ndarray,
     ridge_base: float = 0.05,
+    residual_sigmas: tuple[float, ...] = (6.0, 12.0, 24.0, 48.0),
+    gamma_denom: float = 0.25,
 ) -> np.ndarray:
-    """정규화 좌표 Ridge IRLS(Huber 2회) 1차 조명 평면 + 4단계 멀티스케일 NC + 3중 안전 클립.
+    """정규화 좌표 Ridge IRLS(Huber 2회) 1차 조명 평면 + 멀티스케일 NC + 3중 안전 클립.
 
-    EDT 수직 외삽을 완전히 배제하고 `sigma in (6.0, 12.0, 24.0, 48.0)` 4단계 계층 가중
-    정규화 컨볼루션(`gamma_k = clip(D_k / 0.25, 0, 1)`)으로 세로 바코드 줄무늬 0% 및
+    EDT 수직 외삽을 완전히 배제하고 `residual_sigmas` 계층 가중 정규화 컨볼루션
+    (`gamma_k = clip(D_k / gamma_denom, 0, 1)`)으로 세로 바코드 줄무늬 0% 및
     파란색/외부색 오염 0%를 보장한다.
     """
     h, w = roi_rgb.shape[:2]
@@ -283,8 +285,8 @@ def _fit_clamped_lighting_plane(
         nc_out, _ = _multiscale_normalized_convolution(
             img_f,
             valid_b,
-            sigmas=(6.0, 12.0, 24.0, 48.0),
-            gamma_denom=0.25,
+            sigmas=residual_sigmas,
+            gamma_denom=gamma_denom,
             fallback_val=None,
         )
         return _apply_triple_safety_clip(nc_out, img_f, valid_b)
@@ -334,15 +336,15 @@ def _fit_clamped_lighting_plane(
 
     p_clamped = _apply_triple_safety_clip(plane, img_f, valid_b)
 
-    # 잔차 R = I - P_clamped 에 대해 4단계 멀티스케일 정규화 컨볼루션(sigma=6,12,24,48) 계층 가중 결합
+    # 잔차 R = I - P_clamped 에 대해 멀티스케일 정규화 컨볼루션 계층 가중 결합
     # 지지 신뢰도 부족 영역(rem > 0)은 잔차 0(즉 1차 조명 평면 P_clamped)으로 자연스럽게 수렴
     r_valid = img_f - p_clamped
     r_zero = np.zeros_like(r_valid, dtype=np.float32)
     r_blend, _ = _multiscale_normalized_convolution(
         r_valid,
         valid_b,
-        sigmas=(6.0, 12.0, 24.0, 48.0),
-        gamma_denom=0.25,
+        sigmas=residual_sigmas,
+        gamma_denom=gamma_denom,
         fallback_val=r_zero,
     )
     recon = p_clamped + r_blend
@@ -559,8 +561,8 @@ def _refine_text_mask_to_strokes(
     if int(txt_in.sum()) < 40:
         return txt_in
 
-    # 텍스트 박스 면적이 극소(80px 미만 또는 오브젝트의 3% 미만)면 그대로 사용해도 안전
-    if int(txt_in.sum()) < 80 or int(txt_in.sum()) < int(obj_b.sum()) * 0.03:
+    # 텍스트 박스 면적이 극소(80px 미만)면 그대로 사용해도 안전 (대형 객체 위 소형 간판은 정밀 획 추출 유지)
+    if int(txt_in.sum()) < 80:
         return _dilate_bool(txt_in, max(3, dilate_ksize)) & obj_b
 
     # OCR 박스가 양끝 굵은 글자(예: "1.", ")")를 약간 빠뜨린 경우까지 포함해 내부 획 탐색 (카드 외곽 5px 테두리는 보호)
@@ -1360,25 +1362,64 @@ def _erase_frosted_glass(
             if not valid_w_base.any():
                 continue
 
-            # 외곽 10px 띠(~_erode_bool(obj_b, 21)) 우선 제외 + Lab L 중앙값 인라이어 필터링 (암녹색 프레임 오염 0%)
+            # 외곽 10px 띠(~_erode_bool(obj_b, 21)) 우선 제외 + 수평 밝기 추세 L_trend(x) 기반 국소 어두운 기둥 아웃라이어만 제외
+            # (우측 밝은 스탠드 조명 그라데이션은 100% 보존하고 어두운 배경 기둥/암녹색 프레임 오염만 제거)
             valid_w_inner = valid_w_base & inner_core_glass
-            if int(valid_w_inner.sum()) >= 24:
-                l_vals = l_ch_cur[valid_w_inner]
-                med_l_z = float(np.median(l_vals))
-                mad_l_z = float(1.4826 * np.median(np.abs(l_vals - med_l_z)))
-                l_tol = max(18.0, 2.5 * mad_l_z)
-                valid_w_inlier = valid_w_inner & (np.abs(l_ch_cur - med_l_z) <= l_tol)
-                valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else valid_w_base
-            else:
-                l_vals = l_ch_cur[valid_w_base]
-                med_l_z = float(np.median(l_vals))
-                mad_l_z = float(1.4826 * np.median(np.abs(l_vals - med_l_z)))
-                l_tol = max(18.0, 2.5 * mad_l_z)
-                valid_w_inlier = valid_w_base & (np.abs(l_ch_cur - med_l_z) <= l_tol)
-                valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else valid_w_base
+            cand_w = valid_w_inner if int(valid_w_inner.sum()) >= 24 else valid_w_base
 
-            # 1차 Huber-IRLS 조명 평면 + 4단계 멀티스케일 NC (EDT 0)
-            i_low = _fit_clamped_lighting_plane(cur_rgb, valid_w, ridge_base=0.05)
+            ys_c, xs_c = np.where(cand_w)
+            n_cand = int(xs_c.size)
+            if n_cand >= 12 and w > 1:
+                xs_norm = np.linspace(-1.0, 1.0, w, dtype=np.float64)
+                x_c = xs_norm[xs_c]
+                l_c = l_ch_cur[ys_c, xs_c].astype(np.float64)
+                a_1d = np.stack([np.ones(n_cand, dtype=np.float64), x_c], axis=1)
+                reg_1d = np.diag([1e-6, max(0.05, 0.002 * float(n_cand))])
+                ata_1d = a_1d.T @ a_1d + reg_1d
+                aty_1d = a_1d.T @ l_c
+                try:
+                    theta_1d = np.linalg.solve(ata_1d, aty_1d)
+                except np.linalg.LinAlgError:
+                    theta_1d = np.linalg.lstsq(ata_1d, aty_1d, rcond=None)[0]
+
+                # Huber IRLS 3회 반복으로 국소 어두운 배경 기둥/프레임 아웃라이어 영향 차단
+                for _ in range(3):
+                    res_1d = l_c - (a_1d @ theta_1d)
+                    med_r = float(np.median(res_1d))
+                    abs_dev = np.abs(res_1d - med_r)
+                    mad_r = float(1.4826 * np.median(abs_dev))
+                    huber_delta = max(6.0, 1.345 * mad_r)
+                    w_h = np.where(abs_dev <= huber_delta, 1.0, huber_delta / np.maximum(abs_dev, 1e-6))
+                    aw_1d = a_1d * w_h[:, None]
+                    ata_w = aw_1d.T @ a_1d + reg_1d
+                    aty_w = aw_1d.T @ l_c
+                    try:
+                        theta_1d = np.linalg.solve(ata_w, aty_w)
+                    except np.linalg.LinAlgError:
+                        theta_1d = np.linalg.lstsq(ata_w, aty_w, rcond=None)[0]
+
+                l_trend_1d = (theta_1d[0] + xs_norm * theta_1d[1]).astype(np.float32)
+                res_final = l_c - (theta_1d[0] + x_c * theta_1d[1])
+                mad_res = float(1.4826 * np.median(np.abs(res_final - float(np.median(res_final)))))
+                dark_tol = max(12.0, 2.0 * mad_res)
+                valid_w_inlier = cand_w & (l_ch_cur >= (l_trend_1d[None, :] - dark_tol))
+                valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else cand_w
+            else:
+                l_vals = l_ch_cur[cand_w]
+                med_l_z = float(np.median(l_vals))
+                mad_l_z = float(1.4826 * np.median(np.abs(l_vals - med_l_z)))
+                dark_tol = max(12.0, 2.0 * mad_l_z)
+                valid_w_inlier = cand_w & (l_ch_cur >= (med_l_z - dark_tol))
+                valid_w = valid_w_inlier if int(valid_w_inlier.sum()) >= 24 else cand_w
+
+            # 1차 Huber-IRLS 조명 평면 + 대형 스케일 멀티스케일 NC (EDT 0, 국소 어두운 얼룩 번짐 0%)
+            i_low = _fit_clamped_lighting_plane(
+                cur_rgb,
+                valid_w,
+                ridge_base=0.05,
+                residual_sigmas=(24.0, 48.0, 96.0),
+                gamma_denom=0.35,
+            )
 
             # fill 내부 미세 가우시안 평활화 + 실측 MAD 마이크로 그레인(clip(1.4826*MAD, 0.35, 3.0)) + 3중 안전 클립
             i_low_smooth = cv2.GaussianBlur(i_low, (3, 3), sigmaX=0.85)
@@ -2066,8 +2107,25 @@ def _erase_textured_3d(
             eroded = ref_mask
 
         lab_f = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-        med_core_lab = np.median(lab_f[eroded], axis=0)
-        de_from_core = np.linalg.norm(lab_f - med_core_lab[None, None, :], axis=2)
+        # 가로로 긴 배너(w/h >= 3.5, 예: s04 하단 원목 배너)는 좌→우 조명 그라데이션이 크므로
+        # 전역 중앙값 대신 1D 수평 L* 추세선 대비 잔차로 인라이어를 필터링해 좌측 음영 단차(2-tone)를 방지한다.
+        if (w / float(max(1, h))) >= 3.5:
+            ys_e, xs_e = np.where(eroded)
+            l_e = lab_f[ys_e, xs_e, 0]
+            x_norm_e = (xs_e.astype(np.float32) / float(max(1, w - 1))) * 2.0 - 1.0
+            A_l = np.stack([np.ones_like(x_norm_e), x_norm_e], axis=1)
+            coef_l, _, _, _ = np.linalg.lstsq(A_l, l_e, rcond=None)
+            x_grid_n = (np.arange(w, dtype=np.float32) / float(max(1, w - 1))) * 2.0 - 1.0
+            l_trend = (coef_l[0] + coef_l[1] * x_grid_n)[None, :]
+            med_ab = np.median(lab_f[eroded][:, 1:3], axis=0)
+            de_from_core = np.sqrt(
+                (lab_f[:, :, 0] - l_trend) ** 2
+                + (lab_f[:, :, 1] - med_ab[0]) ** 2
+                + (lab_f[:, :, 2] - med_ab[1]) ** 2
+            )
+        else:
+            med_core_lab = np.median(lab_f[eroded], axis=0)
+            de_from_core = np.linalg.norm(lab_f - med_core_lab[None, None, :], axis=2)
         de_seed = de_from_core[eroded]
         mad_de = float(1.4826 * np.median(np.abs(de_seed - float(np.median(de_seed)))))
         de_tol = max(14.0, 2.8 * mad_de)

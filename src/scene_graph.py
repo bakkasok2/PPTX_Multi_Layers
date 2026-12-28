@@ -1081,6 +1081,100 @@ def _snap_rect_edge_1d(
     return idx, float(score[idx])
 
 
+def _snap_rect_edge_finite_frame(
+    profile: np.ndarray,
+    cov: np.ndarray,
+    *,
+    min_score: float,
+    outer_window: tuple[int, int] | None = None,
+    lab_strip: np.ndarray | None = None,
+    inner_lab: np.ndarray | None = None,
+    bg_lab: np.ndarray | None = None,
+) -> tuple[int | None, float, int | None]:
+    """1차 최근접 강경계 `d_in`을 찾고, `outer_window=(min_gap, max_gap)`가 주어지면
+    유한 프레임 두께 창 `[d_in + min_gap, d_in + max_gap]` 내에서만 2차 외곽 프레임 피크로 승격한다.
+
+    - 중간 띠(`[d_in + 2, d_cand - 1]`)가 빈 배경 보케로 돌아간 경우 승격을 거부한다.
+    - 단일 경계의 감쇠 꼬리(계곡 없는 단조 감소)로의 오승격을 차단한다.
+
+    Returns:
+        (final_offset, final_score, primary_inner_offset)
+    """
+    d_in, sc_in = _snap_rect_edge_1d(
+        profile, cov, prefer_outer=False, first_strong=True, min_score=min_score
+    )
+    if d_in is None or outer_window is None:
+        return d_in, sc_in, d_in
+
+    score = profile * (0.35 + 0.65 * cov)
+    min_gap, max_gap = outer_window
+    w_lo = d_in + min_gap
+    w_hi = min(len(score), d_in + max_gap + 1)
+    if w_lo >= w_hi:
+        return d_in, sc_in, d_in
+
+    sub_sc = score[w_lo:w_hi]
+    sub_cov = cov[w_lo:w_hi]
+    sc_thr = max(min_score * 1.25, sc_in * 0.35)
+    cands = np.where((sub_sc >= sc_thr) & (sub_cov >= 0.45))[0]
+    if len(cands) == 0:
+        return d_in, sc_in, d_in
+
+    d_cand = w_lo + int(cands[int(np.argmax(sub_sc[cands]))])
+    cand_sc = float(score[d_cand])
+    cand_cov = float(cov[d_cand])
+
+    # 1) 계곡(Valley) 검증: 단일 경계의 단조 감쇠 꼬리 오승격 차단
+    mid_scores = score[d_in + 1 : d_cand]
+    if mid_scores.size > 0 and float(np.min(mid_scores)) >= cand_sc * 0.88:
+        return d_in, sc_in, d_in
+
+    # 2) 중간 띠 빈 배경 보케 복귀 거부:
+    #    [d_in + 2, d_cand - 1] 색상이 바깥 배경(beyond) 또는 전역 보케 배경(bg_lab)으로
+    #    이미 돌아가 버렸으면 별도 인접 물체로의 점프로 판단해 승격 거부
+    if lab_strip is not None and lab_strip.shape[0] > d_cand:
+        mid_s = min(d_cand - 1, d_in + 2)
+        mid_e = max(mid_s + 1, d_cand - 1)
+        mid_lab = np.median(lab_strip[mid_s:mid_e].reshape(-1, 3), axis=0)
+
+        bey_s = min(lab_strip.shape[0] - 1, d_cand + 3)
+        bey_e = min(lab_strip.shape[0], d_cand + 10)
+        beyond_lab = np.median(
+            lab_strip[bey_s : max(bey_s + 1, bey_e)].reshape(-1, 3), axis=0
+        )
+
+        de_mid_beyond = float(np.linalg.norm(mid_lab - beyond_lab))
+        de_mid_inner = (
+            float(np.linalg.norm(mid_lab - inner_lab))
+            if inner_lab is not None
+            else 999.0
+        )
+        de_mid_bg = (
+            float(np.linalg.norm(mid_lab - bg_lab))
+            if bg_lab is not None
+            else 999.0
+        )
+
+        if de_mid_beyond < 6.0 and de_mid_inner > 20.0:
+            return d_in, sc_in, d_in
+        if (
+            bg_lab is not None
+            and de_mid_bg < 11.0
+            and de_mid_inner > 25.0
+            and (de_mid_beyond < 20.0 or cand_cov < 0.95)
+        ):
+            return d_in, sc_in, d_in
+        if (
+            bg_lab is not None
+            and float(mid_lab[0]) < float(bg_lab[0]) + 12.0
+            and de_mid_bg < 16.0
+            and cand_cov < 0.80
+        ):
+            return d_in, sc_in, d_in
+
+    return d_cand, cand_sc, d_in
+
+
 def _snap_host_rect_around_cluster(
     cluster: dict[str, Any],
     maps: dict[str, np.ndarray],
@@ -1102,22 +1196,58 @@ def _snap_host_rect_around_cluster(
     r_rim = maps["r_rim"]
     de_v = maps["de_v"]
     de_h = maps["de_h"]
+    lab_map = maps["lab"]
 
-    # 상단 제목바 / 하단 리본 후보는 좌우 여백 탐색 범위를 넉넉히 허용
+    # 상단 제목바 / 하단 리본 후보는 좌우 여백 탐색 범위를 넉넉히 허용하고,
+    # 유한 프레임 두께 창 내에서만 2차 외곽 프레임 피크로 승격한다.
     is_top_band = cy_ratio < 0.25
     is_bot_band = cy_ratio > 0.78 and tw >= int(w * 0.30)
+    outer_frame_win: tuple[int, int] | None = None
     if is_top_band:
         max_up = min(ty1, max(44, int(h * 0.075)))
         max_dn = min(h - ty2, max(44, int(h * 0.075)))
         max_lr = min(int(w * 0.12), max(85, int(tw * 0.24)))
+        outer_frame_win = (5, 24)
     elif is_bot_band:
         max_up = min(ty1, max(36, int(h * 0.06)))
         max_dn = min(h - ty2, max(40, int(h * 0.065)))
         max_lr = min(int(w * 0.14), max(100, int(tw * 0.25)))
+        outer_frame_win = (5, 18)
     else:
         max_up = min(ty1, max(28, min(52, int(th * 0.72))))
         max_dn = min(h - ty2, max(34, min(60, int(th * 0.85))))
         max_lr = min(int(w * 0.085), max(48, min(95, int(tw * 0.36))))
+
+    # 내부 대표색(inner_lab) 및 상/좌우 보케 배경 대표색(bg_lab) 추정 (유한 프레임 승격 검증용)
+    inner_lab: np.ndarray | None = None
+    bg_lab: np.ndarray | None = None
+    if outer_frame_win is not None:
+        in_roi_lab = lab_map[ty1:ty2, tx1:tx2]
+        if text_mask_u8 is not None:
+            nt_in = text_mask_u8[ty1:ty2, tx1:tx2] < 127
+            if int(nt_in.sum()) >= 20:
+                inner_lab = np.median(in_roi_lab[nt_in], axis=0)
+        if inner_lab is None and in_roi_lab.size > 0:
+            inner_lab = np.median(in_roi_lab.reshape(-1, 3), axis=0)
+
+        if is_top_band:
+            bg_samples = np.concatenate(
+                [
+                    lab_map[int(h * 0.04) : int(h * 0.22), int(w * 0.02) : int(w * 0.07)].reshape(-1, 3),
+                    lab_map[int(h * 0.04) : int(h * 0.22), int(w * 0.93) : int(w * 0.98)].reshape(-1, 3),
+                ],
+                axis=0,
+            )
+        else:
+            bg_samples = np.concatenate(
+                [
+                    lab_map[int(h * 0.76) : int(h * 0.95), int(w * 0.02) : int(w * 0.07)].reshape(-1, 3),
+                    lab_map[int(h * 0.76) : int(h * 0.95), int(w * 0.93) : int(w * 0.98)].reshape(-1, 3),
+                ],
+                axis=0,
+            )
+        if bg_samples.size > 0:
+            bg_lab = np.median(bg_samples, axis=0)
 
     # 1) 상단 경계 탐색 (ty1 - 4 에서 위로)
     top_s = max(0, ty1 - max_up)
@@ -1128,10 +1258,18 @@ def _snap_host_rect_around_cluster(
     top_comb = (top_sy * 0.75 + top_rim * 1.65 + top_de * 0.85)[::-1]
     top_prof = np.median(top_comb, axis=1)
     top_cov = np.mean((top_comb > 20.0).astype(np.float32), axis=1)
-    t_off, t_sc = _snap_rect_edge_1d(
-        top_prof, top_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=14.0
+    top_lab_strip = lab_map[top_s:top_e, tx1:tx2][::-1] if outer_frame_win is not None else None
+    t_off, t_sc, t_in_off = _snap_rect_edge_finite_frame(
+        top_prof,
+        top_cov,
+        min_score=14.0,
+        outer_window=outer_frame_win,
+        lab_strip=top_lab_strip,
+        inner_lab=inner_lab,
+        bg_lab=bg_lab,
     )
     y1 = (top_e - 1 - t_off) if t_off is not None else max(0, ty1 - max(12, int(th * 0.25)))
+    y1_in = (top_e - 1 - t_in_off) if t_in_off is not None else y1
 
     # 2) 하단 경계 탐색 (ty2 + 3 에서 아래로)
     bot_s = min(h - 1, ty2 + 3)
@@ -1142,14 +1280,22 @@ def _snap_host_rect_around_cluster(
     bot_comb = bot_sy * 0.75 + bot_rim * 1.65 + bot_de * 0.85
     bot_prof = np.median(bot_comb, axis=1)
     bot_cov = np.mean((bot_comb > 20.0).astype(np.float32), axis=1)
-    b_off, b_sc = _snap_rect_edge_1d(
-        bot_prof, bot_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=14.0
+    bot_lab_strip = lab_map[bot_s:bot_e, tx1:tx2] if outer_frame_win is not None else None
+    b_off, b_sc, b_in_off = _snap_rect_edge_finite_frame(
+        bot_prof,
+        bot_cov,
+        min_score=14.0,
+        outer_window=outer_frame_win,
+        lab_strip=bot_lab_strip,
+        inner_lab=inner_lab,
+        bg_lab=bg_lab,
     )
     y2 = (bot_s + b_off) if b_off is not None else min(h, ty2 + max(14, int(th * 0.28)))
+    y2_in = (bot_s + b_in_off) if b_in_off is not None else y2
 
-    # 좌우 탐색에 사용할 수직 구간 (확정된 y1..y2 내부)
-    vy1 = min(h - 2, max(y1 + 4, ty1 - 4))
-    vy2 = max(vy1 + 4, min(y2 - 4, ty2 + 4))
+    # 좌우 탐색에 사용할 수직 구간 (확정된 1차 내부 y1_in..y2_in 기준)
+    vy1 = min(h - 2, max(y1_in + 4, ty1 - 4))
+    vy2 = max(vy1 + 4, min(y2_in - 4, ty2 + 4))
 
     # 3) 좌측 경계 탐색 (tx1 - 3 에서 왼쪽으로)
     left_s = max(0, tx1 - max_lr)
@@ -1160,10 +1306,22 @@ def _snap_host_rect_around_cluster(
     left_comb = (left_sx * 0.75 + left_rim * 1.65 + left_de * 0.85)[:, ::-1]
     left_prof = np.median(left_comb, axis=0)
     left_cov = np.mean((left_comb > 18.0).astype(np.float32), axis=0)
-    l_off, l_sc = _snap_rect_edge_1d(
-        left_prof, left_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=12.0
+    left_lab_strip = (
+        np.transpose(lab_map[vy1:vy2, left_s:left_e][:, ::-1], (1, 0, 2))
+        if outer_frame_win is not None
+        else None
+    )
+    l_off, l_sc, l_in_off = _snap_rect_edge_finite_frame(
+        left_prof,
+        left_cov,
+        min_score=12.0,
+        outer_window=outer_frame_win,
+        lab_strip=left_lab_strip,
+        inner_lab=inner_lab,
+        bg_lab=bg_lab,
     )
     x1 = (left_e - 1 - l_off) if l_off is not None else max(0, tx1 - max(18, int(tw * 0.12)))
+    x1_in = (left_e - 1 - l_in_off) if l_in_off is not None else x1
 
     # 4) 우측 경계 탐색 (tx2 + 3 에서 오른쪽으로)
     right_s = min(w - 1, tx2 + 3)
@@ -1174,10 +1332,22 @@ def _snap_host_rect_around_cluster(
     right_comb = right_sx * 0.75 + right_rim * 1.65 + right_de * 0.85
     right_prof = np.median(right_comb, axis=0)
     right_cov = np.mean((right_comb > 18.0).astype(np.float32), axis=0)
-    r_off, r_sc = _snap_rect_edge_1d(
-        right_prof, right_cov, prefer_outer=is_top_band, first_strong=not is_top_band, min_score=12.0
+    right_lab_strip = (
+        np.transpose(lab_map[vy1:vy2, right_s:right_e], (1, 0, 2))
+        if outer_frame_win is not None
+        else None
+    )
+    r_off, r_sc, r_in_off = _snap_rect_edge_finite_frame(
+        right_prof,
+        right_cov,
+        min_score=12.0,
+        outer_window=outer_frame_win,
+        lab_strip=right_lab_strip,
+        inner_lab=inner_lab,
+        bg_lab=bg_lab,
     )
     x2 = (right_s + r_off) if r_off is not None else min(w, tx2 + max(18, int(tw * 0.12)))
+    x2_in = (right_s + r_in_off) if r_in_off is not None else x2
 
     # 테두리 림 응답 점수 계산 (상/하/좌/우 5px 띠의 최대 R_rim 중앙값)
     rim_vals: list[float] = []
@@ -1300,6 +1470,12 @@ def _snap_host_rect_around_cluster(
 
     return {
         "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
+        "inner_bbox": [
+            int(max(0, min(x1_in, tx1 - 4))),
+            int(max(0, min(y1_in, ty1 - 4))),
+            int(max(2, min(w, max(x2_in, tx2 + 4)) - max(0, min(x1_in, tx1 - 4)))),
+            int(max(2, min(h, max(y2_in, ty2 + 4)) - max(0, min(y1_in, ty1 - 4)))),
+        ],
         "x1": int(x1),
         "y1": int(y1),
         "x2": int(x2),
@@ -1328,7 +1504,10 @@ def _detect_speech_bubble_tail(
     """본체 사각형 4변의 테두리 결손(Gap)과 외곽 삼각형 꼬리(pointer_dir)를 감지한다.
 
     - 꼬리는 테두리 직선 구간에 국소 결손(Gap)을 만들며, 바깥으로 갈수록 폭이 좁아지는
-      V자 삼각형 형태(taper)를 띤다.
+      V자 삼각형 형태(taper)와 양측 대각선 림 응답(V-shape diagonal rim)을 동시에 띤다.
+    - 반투명 유리 말풍선에서 배경/인접 말풍선에 의한 약한 `de_body` 오탐을 차단하기 위해
+      외곽 림 결손(Gap) + V자 대각선 림 응답 + 국소 테이퍼가 함께 뒷받침되지 않으면
+      약한 힌트를 강제 반환하지 않는다.
     """
     bx, by, bw, bh = body_bbox
     bx1, by1, bx2, by2 = bx, by, bx + bw, by + bh
@@ -1336,6 +1515,11 @@ def _detect_speech_bubble_tail(
     r_rim = maps["r_rim"]
     sx = maps["sx"]
     sy = maps["sy"]
+    gx = maps.get("gx")
+    gy = maps.get("gy")
+    if gx is None or gy is None:
+        gx = cv2.Sobel(maps["gray"], cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(maps["gray"], cv2.CV_32F, 0, 1, ksize=3)
 
     in_y1, in_y2 = min(h - 1, by1 + 6), max(by1 + 7, by2 - 6)
     in_x1, in_x2 = min(w - 1, bx1 + 6), max(bx1 + 7, bx2 - 6)
@@ -1348,6 +1532,15 @@ def _detect_speech_bubble_tail(
     best_dir: str | None = None
     best_score = 0.0
     best_ext_bbox = list(body_bbox)
+
+    def _v_diag_rim_strength(roi_rim: np.ndarray, roi_gx: np.ndarray, roi_gy: np.ndarray) -> float:
+        """V자 꼬리 양측 빗변(`gx*gy > 0` 및 `gx*gy < 0`)의 대각선 림 응답 최소값을 계산한다."""
+        if roi_rim.size < 16:
+            return 0.0
+        diag_mask = (np.abs(roi_gx) >= 10.0) & (np.abs(roi_gy) >= 10.0)
+        pos_diag = roi_rim * (diag_mask & ((roi_gx * roi_gy) > 0.0)).astype(np.float32)
+        neg_diag = roi_rim * (diag_mask & ((roi_gx * roi_gy) < 0.0)).astype(np.float32)
+        return float(min(np.percentile(pos_diag, 96), np.percentile(neg_diag, 96)))
 
     def _eval_side(direction: str) -> tuple[float, list[int]]:
         if direction in ("bottom", "top"):
@@ -1368,31 +1561,48 @@ def _detect_speech_bubble_tail(
             tail_px = ((de_body < 34.0) & (de_bg > 11.0)).astype(np.uint8)
             col_sum = np.sum(tail_px, axis=0)
             active_cols = int((col_sum >= 3).sum())
-            if active_cols < 6 or active_cols > int((sx2 - sx1) * 0.36):
+            if active_cols < 6 or active_cols > int((sx2 - sx1) * 0.42):
                 return 0.0, list(body_bbox)
             peak_h = int(np.max(col_sum))
             if peak_h < 6:
                 return 0.0, list(body_bbox)
             pk_x = int(np.argmax(col_sum))
 
-            # 삼각형 테이퍼링 검증: 본체에 가까운 쪽 폭 > 바깥쪽 폭
-            near_rows = tail_px[:4, :] if direction == "bottom" else tail_px[-4:, :]
-            far_rows = tail_px[min(peak_h - 1, 8) : min(tail_px.shape[0], 14), :] if direction == "bottom" else tail_px[max(0, tail_px.shape[0] - 14) : max(1, tail_px.shape[0] - 8), :]
-            w_near = float(np.mean(np.sum(near_rows, axis=1))) if near_rows.size else 0.0
-            w_far = float(np.mean(np.sum(far_rows, axis=1))) if far_rows.size else 0.0
-            taper_bonus = 18.0 if (w_near >= 6.0 and w_near > w_far * 1.15) else 0.0
-
-            # 테두리 결손(Gap) 검증: 꼬리 밑변 위치에서 본체 림이 뚜렷하게 끊어짐
+            # 1) 테두리 결손(Gap) 검증: 꼬리 밑변 위치에서 본체 림이 뚜렷하게 끊어짐
             rim_line = np.max(r_rim[rim_y1:rim_y2, sx1:sx2], axis=0)
             rim_med = float(np.median(rim_line))
             local_rim = float(np.min(rim_line[max(0, pk_x - 8) : min(len(rim_line), pk_x + 9)]))
-            gap_bonus = 24.0 if (rim_med >= 8.0 and local_rim < rim_med * 0.65) else 0.0
+            has_gap = (rim_med >= 8.0) and (local_rim < rim_med * 0.65) and (local_rim < 12.0)
 
+            # 2) V자 대각선 림 응답 검증 (양측 대각 빗변 모두 림 응답 존재)
             ex1, ex2 = max(0, sx1 + pk_x - 16), min(w, sx1 + pk_x + 17)
+            v_diag_rim = _v_diag_rim_strength(
+                r_rim[sy1:sy2, ex1:ex2], gx[sy1:sy2, ex1:ex2], gy[sy1:sy2, ex1:ex2]
+            )
+            has_v_diag_rim = v_diag_rim >= 5.5
+
+            # 3) 국소 삼각형 테이퍼링 검증: pk_x 인근에서 본체 쪽 폭 > 바깥쪽 폭
+            loc_px = tail_px[:, max(0, pk_x - 16) : min(tail_px.shape[1], pk_x + 17)]
+            near_rows = loc_px[:4, :] if direction == "bottom" else loc_px[-4:, :]
+            far_rows = (
+                loc_px[min(peak_h - 1, 8) : min(loc_px.shape[0], 14), :]
+                if direction == "bottom"
+                else loc_px[max(0, loc_px.shape[0] - 14) : max(1, loc_px.shape[0] - 8), :]
+            )
+            w_near = float(np.mean(np.sum(near_rows, axis=1))) if near_rows.size else 0.0
+            w_far = float(np.mean(np.sum(far_rows, axis=1))) if far_rows.size else 0.0
+            has_taper = (w_near >= 5.0) and (w_near > w_far * 1.20)
+
+            # 외곽 림 결손(Gap) + V자 대각선 림 응답 + 국소 테이퍼 미충족 시 오탐 차단
+            if not (has_gap and has_v_diag_rim and has_taper):
+                return 0.0, list(body_bbox)
+
+            taper_bonus = 18.0
+            gap_bonus = 24.0
             diag_edge = float(np.mean(sx[sy1:sy2, ex1:ex2]))
             # 말풍선 꼬리는 주로 bottom/left/right 방향(top 방향은 배경 오브젝트 오탐 억제 위해 약간 페널티)
             dir_bias = -12.0 if direction == "top" else 0.0
-            sc = peak_h * 1.2 + diag_edge * 0.30 + taper_bonus + gap_bonus + dir_bias
+            sc = peak_h * 1.2 + diag_edge * 0.30 + v_diag_rim * 0.8 + taper_bonus + gap_bonus + dir_bias
             if direction == "bottom":
                 ext_y2 = min(h, by2 + min(tail_len, peak_h + 6))
                 return sc, [bx1, by1, bx2 - bx1, ext_y2 - by1]
@@ -1424,20 +1634,39 @@ def _detect_speech_bubble_tail(
             return 0.0, list(body_bbox)
         pk_y = int(np.argmax(row_sum))
 
-        near_cols = tail_px[:, -4:] if direction == "left" else tail_px[:, :4]
-        far_cols = tail_px[:, max(0, tail_px.shape[1] - 14) : max(1, tail_px.shape[1] - 8)] if direction == "left" else tail_px[:, min(peak_w - 1, 8) : min(tail_px.shape[1], 14)]
-        h_near = float(np.mean(np.sum(near_cols, axis=0))) if near_cols.size else 0.0
-        h_far = float(np.mean(np.sum(far_cols, axis=0))) if far_cols.size else 0.0
-        taper_bonus = 18.0 if (h_near >= 6.0 and h_near > h_far * 1.15) else 0.0
-
+        # 1) 테두리 결손(Gap) 검증
         rim_line = np.max(r_rim[sy1:sy2, rim_x1:rim_x2], axis=1)
         rim_med = float(np.median(rim_line))
         local_rim = float(np.min(rim_line[max(0, pk_y - 8) : min(len(rim_line), pk_y + 9)]))
-        gap_bonus = 24.0 if (rim_med >= 8.0 and local_rim < rim_med * 0.65) else 0.0
+        has_gap = (rim_med >= 8.0) and (local_rim < rim_med * 0.65) and (local_rim < 12.0)
 
+        # 2) V자 대각선 림 응답 검증
         ey1, ey2 = max(0, sy1 + pk_y - 16), min(h, sy1 + pk_y + 17)
+        v_diag_rim = _v_diag_rim_strength(
+            r_rim[ey1:ey2, sx1:sx2], gx[ey1:ey2, sx1:sx2], gy[ey1:ey2, sx1:sx2]
+        )
+        has_v_diag_rim = v_diag_rim >= 5.5
+
+        # 3) 국소 삼각형 테이퍼링 검증
+        loc_px = tail_px[max(0, pk_y - 16) : min(tail_px.shape[0], pk_y + 17), :]
+        near_cols = loc_px[:, -4:] if direction == "left" else loc_px[:, :4]
+        far_cols = (
+            loc_px[:, max(0, loc_px.shape[1] - 14) : max(1, loc_px.shape[1] - 8)]
+            if direction == "left"
+            else loc_px[:, min(peak_w - 1, 8) : min(loc_px.shape[1], 14)]
+        )
+        h_near = float(np.mean(np.sum(near_cols, axis=0))) if near_cols.size else 0.0
+        h_far = float(np.mean(np.sum(far_cols, axis=0))) if far_cols.size else 0.0
+        has_taper = (h_near >= 5.0) and (h_near > h_far * 1.20)
+
+        # 외곽 림 결손(Gap) + V자 대각선 림 응답 + 국소 테이퍼 미충족 시 오탐 차단
+        if not (has_gap and has_v_diag_rim and has_taper):
+            return 0.0, list(body_bbox)
+
+        taper_bonus = 18.0
+        gap_bonus = 24.0
         diag_edge = float(np.mean(sy[ey1:ey2, sx1:sx2]))
-        sc = peak_w * 1.2 + diag_edge * 0.30 + taper_bonus + gap_bonus
+        sc = peak_w * 1.2 + diag_edge * 0.30 + v_diag_rim * 0.8 + taper_bonus + gap_bonus
         if direction == "left":
             ext_x1 = max(0, bx1 - min(tail_len, peak_w + 6))
             return sc, [ext_x1, by1, bx2 - ext_x1, by2 - by1]
@@ -1762,7 +1991,100 @@ def _classify_ui_host(
             },
         }
 
-    # 2) ui_ribbon: 하단(cy > 0.72H) 중앙 가로 저채도 종이 리본/배너 (w/h >= 2.5, 폭 >= 0.36W)
+    # 2-A) [v7.2] 하단 4변 원목/메탈 액자 배너 판별 게이트 (ui_ribbon 분기 직전):
+    #      내부 종이 경계(inner_bbox) 바깥 d ∈ [6, 18]px에서 4변 중 3변 이상이
+    #      이질적인 외곽 프레임 띠(ΔE(frame_band, paper) >= 22.0) + 직선 에지 커버리지 >= 0.55이면
+    #      톱니 종이 리본(ui_ribbon)이 아닌 framed_banner 3D 액자 타일(ui_tile_3d)로 분류한다.
+    if (
+        cy_ratio > 0.72
+        and aspect >= 2.5
+        and bw >= int(w * 0.36)
+        and abs(cx_ratio - 0.50) < 0.16
+        and med_s < 105.0
+        and med_l > 105.0
+    ):
+        ibx, iby, ibw, ibh = snap.get("inner_bbox") or [bx, by, bw, bh]
+        ix1_f, iy1_f = max(0, int(ibx)), max(0, int(iby))
+        ix2_f, iy2_f = min(w, int(ibx + ibw)), min(h, int(iby + ibh))
+        in_y1_f, in_y2_f = min(iy2_f - 1, iy1_f + 4), max(iy1_f + 1, iy2_f - 4)
+        in_x1_f, in_x2_f = min(ix2_f - 1, ix1_f + 4), max(ix1_f + 1, ix2_f - 4)
+        nt_paper = text_mask_u8[in_y1_f:in_y2_f, in_x1_f:in_x2_f] < 127
+        if int(nt_paper.sum()) >= 30:
+            paper_lab = np.median(lab[in_y1_f:in_y2_f, in_x1_f:in_x2_f][nt_paper], axis=0)
+            e_horiz_f = np.maximum(maps["sy_clean"], maps["r_rim"] * 1.5)
+            e_vert_f = np.maximum(maps["sx_clean"], maps["r_rim"] * 1.5)
+            pad_x_f = max(8, int((ix2_f - ix1_f) * 0.06))
+            pad_y_f = max(6, int((iy2_f - iy1_f) * 0.12))
+            frame_sides_specs = [
+                (max(0, iy1_f - 18), max(0, iy1_f - 6), ix1_f + pad_x_f, ix2_f - pad_x_f, e_horiz_f, 1),
+                (min(h, iy2_f + 6), min(h, iy2_f + 18), ix1_f + pad_x_f, ix2_f - pad_x_f, e_horiz_f, 1),
+                (iy1_f + pad_y_f, iy2_f - pad_y_f, max(0, ix1_f - 18), max(0, ix1_f - 6), e_vert_f, 0),
+                (iy1_f + pad_y_f, iy2_f - pad_y_f, min(w, ix2_f + 6), min(w, ix2_f + 18), e_vert_f, 0),
+            ]
+            framed_side_hits = 0
+            for fy1, fy2, fx1, fx2, emap_f, axis_f in frame_sides_specs:
+                if fy2 <= fy1 + 2 or fx2 <= fx1 + 2:
+                    continue
+                band_lab_f = np.median(lab[fy1:fy2, fx1:fx2].reshape(-1, 3), axis=0)
+                de_fp = float(np.linalg.norm(band_lab_f - paper_lab))
+                eb_f = emap_f[fy1:fy2, fx1:fx2]
+                max_cov_f = float(np.max(np.mean((eb_f >= 24.0).astype(np.float32), axis=axis_f)))
+                if de_fp >= 22.0 and max_cov_f >= 0.55:
+                    framed_side_hits += 1
+
+            if framed_side_hits < 3:
+                # 2차 검증: bbox 자체가 이미 외곽 원목 액자까지 포괄한 경우, 내부 14px 외곽 프레임 띠 vs 중앙 크림 코어 비교
+                cx1_i = bx1 + max(16, int(bw * 0.08))
+                cx2_i = bx2 - max(16, int(bw * 0.08))
+                cy1_i = by1 + max(14, int(bh * 0.22))
+                cy2_i = by2 - max(14, int(bh * 0.22))
+                if cx2_i > cx1_i + 20 and cy2_i > cy1_i + 12:
+                    nt_c = text_mask_u8[cy1_i:cy2_i, cx1_i:cx2_i] < 127
+                    if int(nt_c.sum()) >= 30:
+                        core_lab_f = np.median(lab[cy1_i:cy2_i, cx1_i:cx2_i][nt_c], axis=0)
+                        in_frame_specs = [
+                            (by1, min(by2, by1 + 14), bx1 + pad_x_f, bx2 - pad_x_f, e_horiz_f, 1),
+                            (max(by1, by2 - 14), by2, bx1 + pad_x_f, bx2 - pad_x_f, e_horiz_f, 1),
+                            (by1 + pad_y_f, by2 - pad_y_f, bx1, min(bx2, bx1 + 16), e_vert_f, 0),
+                            (by1 + pad_y_f, by2 - pad_y_f, max(bx1, bx2 - 16), bx2, e_vert_f, 0),
+                        ]
+                        in_hits = 0
+                        for fy1, fy2, fx1, fx2, emap_f, axis_f in in_frame_specs:
+                            if fy2 <= fy1 + 2 or fx2 <= fx1 + 2:
+                                continue
+                            band_lab_f = np.median(lab[fy1:fy2, fx1:fx2].reshape(-1, 3), axis=0)
+                            de_fp = float(np.linalg.norm(band_lab_f - core_lab_f))
+                            eb_f = emap_f[fy1:fy2, fx1:fx2]
+                            max_cov_f = float(np.max(np.mean((eb_f >= 22.0).astype(np.float32), axis=axis_f)))
+                            if de_fp >= 22.0 and max_cov_f >= 0.50:
+                                in_hits += 1
+                        framed_side_hits = max(framed_side_hits, in_hits)
+
+            if framed_side_hits >= 3:
+                return {
+                    "kind": "ui_tile_3d",
+                    "semantic_type": "ui_tile_3d",
+                    "level": 2,
+                    "bbox": [int(bx1), int(by1), int(bx2 - bx1), int(by2 - by1)],
+                    "attrs": {
+                        "text_indices": cluster["text_indices"],
+                        "material": "framed_banner",
+                        "grid_group": None,
+                        "pointer_dir": None,
+                        "grid_row": None,
+                        "grid_col": None,
+                        "is_amodal_interpolated": False,
+                        "framed_sides": framed_side_hits,
+                        "med_sat": round(med_s, 1),
+                        "med_L": round(med_l, 1),
+                        "std_L": round(std_l, 1),
+                        "rim_score": rim_score,
+                        "rim_min": rim_min,
+                        **geom_attrs,
+                    },
+                }
+
+    # 2-B) ui_ribbon: 하단(cy > 0.72H) 중앙 가로 저채도 톱니/물결 종이 리본 (w/h >= 2.5, 폭 >= 0.36W)
     if (
         cy_ratio > 0.72
         and aspect >= 2.5
@@ -1854,6 +2176,17 @@ def _classify_ui_host(
         }
 
     # 4) ui_tile_3d: 3D 입체 사각 타일 / 소형 라벨 타일
+    # [v7.2] 소형 단독 건물/도로 위 간판(예: s04 건물 위 라벨) 가짜 ui_tile_3d 승격 차단:
+    #        bh < 46이고 4변 3D 베벨/림이 뚜렷하지 않으면(rim_min < 6.0) 디오라마 내부로 유지한다.
+    #        (s02, s03의 3D 격자 타일은 bh >= 50이거나 뚜렷한 4변 3D 림 rim_min >= 11 이상이므로 보존)
+    if (
+        bh < 46
+        and geom_type not in ("diamond", "rotated_rect_or_quad")
+        and rim_min < 6.0
+        and (border_sides < 3 or area_ratio < 0.008)
+    ):
+        return None
+
     # 마름모/회전 사변형은 추출기 Stage C가 하향 빗변 베벨을 직접 확장하므로 하드 패딩(+6) 생략!
     bevel_y2 = by2 if geom_type in ("diamond", "rotated_rect_or_quad") else min(h, by2 + 6)
     return {
@@ -2979,8 +3312,22 @@ def _build_scene_3d_graph(
 
     # 1-A2) [v7.1] 형제 말풍선 승격 패스: 확정 ui_speech_bubble이 존재할 때
     #       med_l >= 160, med_s < 135, rim_score >= 10.0 이고 계단식 근접(gap <= 60px)한
-    #       ui_tile_3d를 ui_speech_bubble로 재분류한다 (연쇄 승격 지원).
+    #       ui_tile_3d를 ui_speech_bubble로 재분류한다 (단, 2행 이상 수직 격자 비교표 타일은 제외!).
     if any(n["kind"] == "ui_speech_bubble" for n in ui_nodes):
+        tile_candidates = [n for n in ui_nodes if n["kind"] == "ui_tile_3d"]
+        # 수직 다중 행 격자 열(예: s03 3x2 비교표 타일) 소속 노드 식별
+        grid_col_ids: set[str] = set()
+        for t1 in tile_candidates:
+            cx1_t = t1["bbox"][0] + 0.5 * t1["bbox"][2]
+            same_col = [
+                t2 for t2 in tile_candidates
+                if abs((t2["bbox"][0] + 0.5 * t2["bbox"][2]) - cx1_t) <= max(28.0, 0.22 * min(t1["bbox"][2], t2["bbox"][2]))
+                and abs(t2["bbox"][2] - t1["bbox"][2]) <= max(45.0, 0.30 * max(t1["bbox"][2], t2["bbox"][2]))
+            ]
+            if len(same_col) >= 3:
+                for tc in same_col:
+                    grid_col_ids.add(str(tc.get("id", "")))
+
         promoted_any = True
         while promoted_any:
             promoted_any = False
@@ -2988,7 +3335,11 @@ def _build_scene_3d_graph(
             for n in ui_nodes:
                 if n["kind"] != "ui_tile_3d":
                     continue
+                if str(n.get("id", "")) in grid_col_ids:
+                    continue
                 n_attrs = n.get("attrs") or {}
+                if n_attrs.get("material") == "framed_banner":
+                    continue
                 if (
                     float(n_attrs.get("med_L", 0.0)) < 160.0
                     or float(n_attrs.get("med_sat", 999.0)) >= 135.0
@@ -3026,7 +3377,13 @@ def _build_scene_3d_graph(
     )
 
     # 2) ui_tile_3d 격자 정합(ALIGNED_GRID) + 가려진 타일 bbox 보간 복원
-    tile_nodes = [n for n in ui_nodes if n["kind"] == "ui_tile_3d"]
+    #    (단독 하단 액자 배너 framed_banner는 격자 정합 대상에서 제외)
+    tile_nodes = [
+        n
+        for n in ui_nodes
+        if n["kind"] == "ui_tile_3d"
+        and (n.get("attrs") or {}).get("material") != "framed_banner"
+    ]
     grid_groups, grid_edges, occluded_tile_hints = _align_tile_grids_and_amodal_restore(
         tile_nodes, maps, text_mask_u8, h, w
     )
