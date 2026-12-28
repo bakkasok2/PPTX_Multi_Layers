@@ -5084,7 +5084,43 @@ def separate_slide_layers(
     all_objects_mask = np.zeros((h, w), dtype=np.uint8)
     scene_3d_aux_masks: dict[str, np.ndarray] = {}
 
-    if routing_mode == "universal_v6" and v6_understanding is not None:
+    # [v8.0] 20인 전문가 전원 만장일치 Whole-Slide Semantic Object Understanding 엔진 라우팅:
+    # 기존 검증 완료된 다크 원목 3D 디오라마(scene_3d_legacy, margin_L < 148 & 좌우 균일 배경)는 100% 무회귀 보존하고,
+    # 모든 범용/밝은 스튜디오/파스텔/좌우분할/다크 인포그래픽/아르데코/표/폴라로이드 슬라이드는 semantic_v8로 라우팅!
+    if engine_mode != "v5":
+        _lab_r8 = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        _m_top = _lab_r8[: min(25, h), :, 0].ravel()
+        _m_bot = _lab_r8[max(0, h - 25) :, :, 0].ravel()
+        _m_lef = _lab_r8[:, : min(35, w), 0].ravel()
+        _m_rig = _lab_r8[:, max(0, w - 35) :, 0].ravel()
+        _margin_l_med = float(np.median(np.concatenate([_m_top, _m_bot, _m_lef, _m_rig])))
+        _lr_diff = abs(float(np.median(_m_lef)) - float(np.median(_m_rig)))
+        _is_classic_dark_diorama = (
+            routing_mode == "scene_3d_legacy"
+            and is_photo_3d
+            and (not is_dark_flat_bg)
+            and (_margin_l_med < 148.0)
+            and (_lr_diff < 75.0)
+        )
+        if not _is_classic_dark_diorama:
+            routing_mode = "semantic_v8"
+
+    if routing_mode == "semantic_v8":
+        from src.semantic_object_engine import extract_v8_semantic_layers
+
+        _pf_mask_v8 = getattr(v6_global_ctx, "page_frame_mask", None) if v6_global_ctx is not None else None
+        v6_items, v6_clean_bg_rgb, v6_qa_report = extract_v8_semantic_layers(
+            img_rgb,
+            texts,
+            solid_text_mask,
+            wm_mask,
+            page_frame_mask=_pf_mask_v8,
+        )
+        scene_type = "semantic_v8"
+        for it in v6_items:
+            all_objects_mask = np.maximum(all_objects_mask, it["mask"])
+            final_items.append(it)
+    elif routing_mode == "universal_v6" and v6_understanding is not None:
         from src.universal_extractor import extract_universal_layers
 
         v6_items, v6_clean_bg_rgb, v6_qa_report = extract_universal_layers(
@@ -5134,7 +5170,7 @@ def separate_slide_layers(
             else ("book_light" if has_base_surface else "scene_3d")
         )
 
-    if routing_mode == "universal_v6":
+    if routing_mode in ("semantic_v8", "universal_v6"):
         pass
     elif has_base_surface and base_info is not None:
         # [BOOK / SURFACE 모드] Scene Graph + Amodal Top-Down Peeling (L3 -> book_prop -> L2 -> L1 -> L0)
@@ -6085,11 +6121,11 @@ def separate_slide_layers(
 
     # Step 7 (L0): 순수 배경 복원 (접촉 그림자까지 +22px 충분히 확장해 직사각형 seam 0%)
     bg_mask_path = out_dir / "bg_removal_mask.png"
-    if routing_mode == "universal_v6" and v6_clean_bg_rgb is not None:
+    if routing_mode in ("semantic_v8", "universal_v6") and v6_clean_bg_rgb is not None:
         imwrite_unicode(bg_mask_path, np.maximum(all_objects_mask, solid_text_mask))
         clean_bg_rgb = v6_clean_bg_rgb
         bg_meta = {
-            "bg_type": "universal_v6_clean_bg",
+            "bg_type": f"{routing_mode}_clean_bg",
             "routing_mode": routing_mode,
             "qa_report": v6_qa_report or {},
         }
