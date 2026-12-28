@@ -1998,13 +1998,17 @@ def extract_text_layers(
                 full_text_mask[my0:my1, mx0:mx1], local_mask
             )
 
-        # 우하단 NotebookLM 등 워터마크인 경우 글자 좌측 로고 아이콘 + 반투명 배지까지 전체 마스크 확장
+        # [v7.1] 우하단 NotebookLM 등 워터마크: 과도한 좌측(-54px)/상단(-15px) 확장 제거 ->
+        # 실로고 폭(1.65*wbh) 기반 타이트 박스로 인접 소품(s09 수첩 모서리 등) 100% 보존!
         if is_wm:
             wbx, wby, wbw, wbh = feat["bbox"]
-            wm_x0 = max(0, wbx - max(42, int(wbh * 2.6)) - 12)
-            wm_y0 = max(0, wby - max(10, int(wbh * 0.65)))
-            wm_x1 = min(img_w, wbx + wbw + 22)
-            wm_y1 = min(img_h, wby + wbh + max(10, int(wbh * 0.60)))
+            pad_l_wm = max(20, min(30, int(round(wbh * 1.65))))
+            pad_y_wm = max(3, min(6, int(round(wbh * 0.30))))
+            pad_r_wm = max(6, min(12, int(round(wbh * 0.50))))
+            wm_x0 = max(int(img_w * 0.88), wbx - pad_l_wm)
+            wm_y0 = max(int(img_h * 0.93), wby - pad_y_wm)
+            wm_x1 = min(img_w, wbx + wbw + pad_r_wm)
+            wm_y1 = min(img_h, wby + wbh + pad_y_wm)
             full_text_mask[wm_y0:wm_y1, wm_x0:wm_x1] = 255
 
         # 선두 불릿(•/·) 잔상 방지 및 텍스트 보존: 수평 텍스트 줄 좌측 바깥에 텍스트와 유사한 색상의 소형 고립 점이 있으면 마스크 포함 + 플래그 기록

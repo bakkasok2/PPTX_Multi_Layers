@@ -764,37 +764,45 @@ def _detect_watermark_mask(
     wm_mask = np.zeros((h, w), dtype=np.uint8)
     detected = False
 
-    # 1) texts 목록에 워터마크 키워드가 남아있는 경우
+    # 1) texts 목록에 워터마크 키워드가 남아있는 경우 (실로고 폭 1.65*bh 기반 타이트 박스)
     wm_keywords = ("notebooklm", "notebook1m", "watermark", "made with", "gamma", "canva")
     for item in texts:
         txt = str(item.get("text", "")).lower().replace(" ", "")
         if any(k in txt for k in wm_keywords):
             bx, by, bw, bh = [int(round(v)) for v in item["bbox"]]
+            pad_l1 = max(20, min(30, int(round(bh * 1.65))))
+            pad_y1 = max(3, min(6, int(round(bh * 0.35))))
             wm_mask[
-                max(0, by - max(12, int(bh * 0.65))) : min(h, by + bh + max(12, int(bh * 0.6))),
-                max(0, bx - max(42, int(bh * 2.6)) - 12) : min(w, bx + bw + 22),
+                max(int(h * 0.93), by - pad_y1) : min(h, by + bh + pad_y1),
+                max(int(w * 0.88), bx - pad_l1) : min(w, bx + bw + 8),
             ] = 255
             detected = True
 
-    # 2) text_ocr.py에서 이미 워터마크 텍스트를 제거하고 solid_text_mask에만 기록한 경우 (우하단 코너 연동)
+    # 2) [v7.1] text_ocr.py가 이미 좌측 로고까지 기록한 solid_text_mask 우하단 코너 연동 (2중 좌측 재확장 전면 폐기!)
     if solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w):
-        br_x0, br_y0 = int(w * 0.82), int(h * 0.905)
+        br_x0, br_y0 = int(w * 0.88), int(h * 0.93)
         br_tmask = solid_text_mask[br_y0:h, br_x0:w] > 127
-        if int(br_tmask.sum()) >= 40:
-            ys, xs = np.where(br_tmask)
-            tx0, tx1 = int(xs.min()) + br_x0, int(xs.max()) + br_x0
-            ty0, ty1 = int(ys.min()) + br_y0, int(ys.max()) + br_y0
-            th = max(14, ty1 - ty0)
-            # 좌측 아치 로고와 반투명 배지까지 충분히 포함하도록 좌·상·하·우 확장
-            wx0 = max(int(w * 0.80), tx0 - max(46, int(th * 2.6)))
-            wy0 = max(int(h * 0.90), ty0 - max(10, int(th * 0.55)))
-            wx1 = min(w, tx1 + 22)
-            wy1 = min(h, ty1 + max(10, int(th * 0.55)))
+        if int(br_tmask.sum()) >= 30:
+            roi_br = img_rgb[br_y0:h, br_x0:w]
+            gray_br = cv2.cvtColor(roi_br, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            hp_br = np.abs(gray_br - cv2.GaussianBlur(gray_br, (21, 21), 0))
+            ed_br = cv2.Canny(gray_br.astype(np.uint8), 40, 130)
+            ink_br = ((hp_br > 14.0) | (ed_br > 0)) & br_tmask
+            ink_cl = cv2.morphologyEx(
+                ink_br.astype(np.uint8) * 255,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (7, 5)),
+            ) > 127
+            ys, xs = np.where(ink_cl if int(ink_cl.sum()) >= 20 else br_tmask)
+            wx0 = max(br_x0, int(xs.min()) + br_x0 - 3)
+            wy0 = max(br_y0, int(ys.min()) + br_y0 - 3)
+            wx1 = min(w, int(xs.max()) + br_x0 + 4)
+            wy1 = min(h, int(ys.max()) + br_y0 + 4)
             wm_mask[wy0:wy1, wx0:wx1] = 255
             detected = True
 
-    # 3) 시각 기반 우하단 NotebookLM 로고+텍스트+반투명 배지 감지 (OCR 미탐·저대비·나무결 배경 대응)
-    rx1, ry1 = int(w * 0.82), int(h * 0.915)
+    # 3) 시각 기반 우하단 NotebookLM 로고+텍스트 감지 (ROI를 우하단 12%x6.5%로 제한해 인접 수첩/소품 100% 보호)
+    rx1, ry1 = int(w * 0.88), int(h * 0.935)
     roi = img_rgb[ry1:h, rx1:w]
     if roi.size > 0:
         gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY).astype(np.float32)
@@ -807,13 +815,13 @@ def _detect_watermark_mask(
             num_l, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
             for lbl in range(1, num_l):
                 cx, cy, cw, ch, _ = stats[lbl]
-                # 우측 하단 가장자리에 밀착된 가로형 로고+텍스트 띠
+                # 우측 하단 가장자리에 밀착된 가로형 로고+텍스트 띠 (이미 아치 로고 포함 -> 과확장 없이 ±4px)
                 right_edge = rx1 + cx + cw
-                if cw >= 35 and 8 <= ch <= int(h * 0.085) and (cw / max(ch, 1)) >= 1.6 and right_edge >= int(w * 0.92):
-                    wx0 = max(int(w * 0.80), rx1 + cx - max(44, int(ch * 2.2)))
-                    wy0 = max(int(h * 0.90), ry1 + cy - 10)
-                    wx1 = min(w, right_edge + 18)
-                    wy1 = min(h, ry1 + cy + ch + 12)
+                if cw >= 35 and 6 <= ch <= int(h * 0.065) and (cw / max(ch, 1)) >= 2.0 and right_edge >= int(w * 0.94):
+                    wx0 = max(rx1, rx1 + cx - 4)
+                    wy0 = max(ry1, ry1 + cy - 4)
+                    wx1 = min(w, right_edge + 4)
+                    wy1 = min(h, ry1 + cy + ch + 4)
                     wm_mask[wy0:wy1, wx0:wx1] = 255
                     detected = True
 
@@ -3086,6 +3094,7 @@ def _extract_scene_3d_objects_v5(
     is_photo_3d: bool = False,
     de_bg_map: np.ndarray | None = None,
     noise_floor_de: float = 10.0,
+    tight_text_mask: np.ndarray | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, np.ndarray]]:
     """v5.0 Semantic Scene Graph 기반 3D 디오라마 4단계 분리 엔진.
 
@@ -3114,6 +3123,7 @@ def _extract_scene_3d_objects_v5(
             solid_text_mask,
             fastsam_raw=fastsam_raw,
             texts=texts,
+            tight_text_mask=tight_text_mask,
         )
     except Exception as exc:
         logger.warning("v5.0 extract_ui_cards 실행 실패(폴백 진행): %s", exc)
@@ -5325,6 +5335,7 @@ def separate_slide_layers(
             is_photo_3d=is_photo_3d,
             de_bg_map=de_bg_map_v6,
             noise_floor_de=noise_floor_de_v6,
+            tight_text_mask=tight_text_mask,
         )
         for it in v5_items:
             all_objects_mask = np.maximum(all_objects_mask, it["mask"])
@@ -6102,7 +6113,9 @@ def separate_slide_layers(
             else ((float(np.median(_margin_l)) < 40.0) if _margin_l.size > 0 else False)
         )
 
-        wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)), iterations=1)
+        # [v7.1] 타이트 워터마크 7x7 최소 페더(인접 수첩/소품 100% 보존) + txt_dil에서 워터마크 영역 분리
+        wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
+        txt_for_bg = ((solid_text_mask > 127) & (wm_mask <= 127)).astype(np.uint8) * 255
 
         # 실제 L1으로 추출된 외곽 개체(`periph_extracted`)만 분리 (미추출 픽셀 원천 차단!)
         periph_raw = scene_3d_aux_masks.get("peripheral_prop_mask")
@@ -6111,7 +6124,7 @@ def separate_slide_layers(
         else:
             periph_extracted = np.zeros((h, w), dtype=bool)
 
-        # `peripheral_remove_mask`: 오직 실제 추출된 외곽 개체 25x25 팽창 + 워터마크(19x19)로만 구성!
+        # `peripheral_remove_mask`: 오직 실제 추출된 외곽 개체 25x25 팽창 + 타이트 워터마크(7x7)로만 구성!
         peripheral_remove_mask: np.ndarray | None = None
         if (not is_dark_flat_bg) and int(periph_extracted.sum()) > 0:
             p_dil = cv2.dilate(
@@ -6123,7 +6136,7 @@ def separate_slide_layers(
 
         if is_dark_flat_bg:
             obj_dil = cv2.dilate(all_objects_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
-            txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), iterations=1)
+            txt_dil = cv2.dilate(txt_for_bg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), iterations=1)
         else:
             if peripheral_remove_mask is not None:
                 central_obj_mask = ((all_objects_mask > 127) & (~periph_extracted)).astype(np.uint8) * 255
@@ -6157,7 +6170,7 @@ def separate_slide_layers(
                     iterations=1,
                 )
                 obj_dil = np.maximum(obj_dil, gb_dil)
-            txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
+            txt_dil = cv2.dilate(txt_for_bg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
 
         bg_remove_mask = np.maximum(np.maximum(obj_dil, txt_dil), wm_dil)
 
@@ -6238,10 +6251,49 @@ def separate_slide_layers(
                     bg_remove_mask[_sy1:_sy2, _sx1:_sx2], _sliver_u8
                 )
 
-        # [v6.9] 개체 외곽 팽창 띠(dilate_halo)에 걸린 얇은 밝은 지시선/연결선(예: s08 사선 흰색 지시선) 보호
-        # 개체 본체 바깥의 팽창 패딩에서만 얇은 흰색/저채도 그래픽 선을 제거 마스크에서 제외해 LaMa 왜곡 0% 보장!
+        # [v7.0/v7.1] 외곽 미추출 소품 끝단 연결 성분 완성 그래프(예: s06 우하단 핀셋 끝단 잔여):
+        # 단, 우하단 워터마크(wm_dil) 전용 픽셀은 시드에서 제외해 인접 수첩 모서리(s09) 오흡수 0% 차단!
+        _seed_no_wm = np.maximum(obj_dil, txt_dil)
+        if peripheral_remove_mask is not None:
+            _p_only = ((peripheral_remove_mask > 127) & (wm_dil <= 127)).astype(np.uint8) * 255
+            _seed_rm_u8 = np.maximum(_seed_no_wm, _p_only)
+        else:
+            _seed_rm_u8 = _seed_no_wm
+        _dist_to_rm = cv2.distanceTransform((_seed_rm_u8 <= 127).astype(np.uint8), cv2.DIST_L2, 5)
+        _near_rm_band = (_dist_to_rm > 0.0) & (_dist_to_rm <= 85.0) & (all_objects_mask <= 127)
+        _tip_add = np.zeros((h, w), dtype=np.uint8)
+        _tip_dil = np.zeros((h, w), dtype=np.uint8)
+        if int(_near_rm_band.sum()) >= 50:
+            _gray_p = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            _local_bg_p = cv2.GaussianBlur(_gray_p, (0, 0), sigmaX=18.0)
+            _dark_tip_cand = _near_rm_band & ((_local_bg_p - _gray_p) >= 22.0)
+            _tip_closed = cv2.morphologyEx(
+                _dark_tip_cand.astype(np.uint8) * 255,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            ) > 127
+            _tip_closed &= _near_rm_band
+            _seed_touch = cv2.dilate((_seed_rm_u8 > 127).astype(np.uint8) * 255, np.ones((7, 7), np.uint8)) > 127
+            _nt, _lt, _stt, _ = cv2.connectedComponentsWithStats(_tip_closed.astype(np.uint8), connectivity=8)
+            for _tid in range(1, _nt):
+                _ta = int(_stt[_tid, cv2.CC_STAT_AREA])
+                if 15 <= _ta <= 3200:
+                    _tcomp = _lt == _tid
+                    if (_tcomp & _seed_touch).any():
+                        _tip_add[_tcomp] = 255
+            if int(_tip_add.sum()) > 0:
+                _tip_dil = cv2.dilate(_tip_add, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+                _tip_dil[all_objects_mask > 127] = 0
+                bg_remove_mask = np.maximum(bg_remove_mask, _tip_dil)
+
+        # [v7.1] 개체 외곽 팽창 띠(dilate_halo + peripheral_remove_mask)에 걸린 얇은 밝은 지시선/연결선(예: s08 사선 흰색 지시선) 보호
+        # _tip_dil 병합 직후 실행 + (11, 11) 5px 배경 쿠션 포함 + peripheral_remove_mask 동시 해제로 LaMa White-Seed Bleed 0% 보장!
         _exact_matter = (all_objects_mask > 127) | (solid_text_mask > 127) | (wm_mask > 127)
-        _dil_halo = (bg_remove_mask > 127) & (~_exact_matter)
+        _combined_rm_bool = bg_remove_mask > 127
+        if peripheral_remove_mask is not None:
+            _combined_rm_bool = _combined_rm_bool | (peripheral_remove_mask > 127)
+        _dil_halo = _combined_rm_bool & (~_exact_matter)
+        _thin_white_line = np.zeros((h, w), dtype=bool)
         if int(_dil_halo.sum()) >= 20:
             _gray_bg = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
             _hsv_s_bg = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)[:, :, 1]
@@ -6255,47 +6307,14 @@ def separate_slide_layers(
                 _twl_protect = (
                     cv2.dilate(
                         _thin_white_line.astype(np.uint8) * 255,
-                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
                         iterations=1,
                     )
                     > 127
                 ) & (~_exact_matter)
                 bg_remove_mask[_twl_protect] = 0
-
-        # [v7.0] 외곽 미추출 소품 끝단 연결 성분 완성 그래프(예: s06 우하단 핀셋 끝단 잔여):
-        # bg_remove_mask / peripheral_remove_mask에 직접 8-연결된 미추출 어두운 금속/소품 끝단(최대 80px, 면적 15~3200px)을
-        # bg_remove_mask에 자동 병합하여 배경 위 공중 부유 잔여물 0% 달성!
-        _seed_rm_u8 = (
-            np.maximum(bg_remove_mask, peripheral_remove_mask)
-            if peripheral_remove_mask is not None
-            else bg_remove_mask
-        )
-        _dist_to_rm = cv2.distanceTransform((_seed_rm_u8 <= 127).astype(np.uint8), cv2.DIST_L2, 5)
-        _near_rm_band = (_dist_to_rm > 0.0) & (_dist_to_rm <= 85.0) & (all_objects_mask <= 127)
-        if int(_near_rm_band.sum()) >= 50:
-            _gray_p = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
-            _local_bg_p = cv2.GaussianBlur(_gray_p, (0, 0), sigmaX=18.0)
-            _dark_tip_cand = _near_rm_band & ((_local_bg_p - _gray_p) >= 22.0)
-            # 3x3 close로 미세 1px 끊김 연결 후 seed_rm과 8-연결된 소형 끝단 성분만 흡수
-            _tip_closed = cv2.morphologyEx(
-                _dark_tip_cand.astype(np.uint8) * 255,
-                cv2.MORPH_CLOSE,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
-            ) > 127
-            _tip_closed &= _near_rm_band
-            _seed_touch = cv2.dilate((_seed_rm_u8 > 127).astype(np.uint8) * 255, np.ones((7, 7), np.uint8)) > 127
-            _nt, _lt, _stt, _ = cv2.connectedComponentsWithStats(_tip_closed.astype(np.uint8), connectivity=8)
-            _tip_add = np.zeros((h, w), dtype=np.uint8)
-            for _tid in range(1, _nt):
-                _ta = int(_stt[_tid, cv2.CC_STAT_AREA])
-                if 15 <= _ta <= 3200:
-                    _tcomp = _lt == _tid
-                    if (_tcomp & _seed_touch).any():
-                        _tip_add[_tcomp] = 255
-            if int(_tip_add.sum()) > 0:
-                _tip_dil = cv2.dilate(_tip_add, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
-                _tip_dil[all_objects_mask > 127] = 0
-                bg_remove_mask = np.maximum(bg_remove_mask, _tip_dil)
+                if peripheral_remove_mask is not None:
+                    peripheral_remove_mask[_twl_protect] = 0
 
         # [안전 가드] 어떤 경우에도 (all_objects_mask | solid_text_mask | wm_mask)의 반경 35px(71x71) 팽창
         # 바깥 픽셀은 절대 제거 마스크에 포함되지 않도록 강제 클립! (공중 증발 물리적 0% 보장)
@@ -6329,6 +6348,18 @@ def separate_slide_layers(
             wm_mask=wm_mask,
             peripheral_remove_mask=peripheral_remove_mask,
         )
+
+        # [v7.1] 보호된 얇은 밝은 지시선(_thin_white_line)에 LaMa 내부 페더 팽창이 침범한 경우 원본 선명 픽셀 100% 복구
+        if int(_thin_white_line.sum()) >= 6:
+            _twl_restore = (
+                cv2.dilate(
+                    _thin_white_line.astype(np.uint8) * 255,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                    iterations=1,
+                )
+                > 127
+            ) & (~_exact_matter)
+            clean_bg_rgb[_twl_restore] = img_rgb[_twl_restore]
 
         # [v5.2.7] 어두운 평면 배경(bg_L < 48)에서 밝은 인접 박스(크림색 다이어그램 등)의 흰색이
         # 하단 텍스트 인페인팅 영역으로 번지는 현상(white bleed) 자동 정화!
@@ -6366,8 +6397,9 @@ def separate_slide_layers(
             tr_corner[int(h * 0.34) : int(h * 0.66), int(w * 0.89) : int(w * 0.95)] = 255
             obj_dil = np.maximum(obj_dil, tr_corner)
 
-        txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
-        wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)), iterations=1)
+        txt_for_bg2 = ((solid_text_mask > 127) & (wm_mask <= 127)).astype(np.uint8) * 255
+        txt_dil = cv2.dilate(txt_for_bg2, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
+        wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
         bg_remove_mask = np.maximum(np.maximum(obj_dil, txt_dil), wm_dil)
 
         # [v4.1] 최상단 경계(y < 25)에 인접한 전경 마스크가 있으면 y=0까지 수직 확장(top-edge closing/dilation)하여

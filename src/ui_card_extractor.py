@@ -126,6 +126,8 @@ def _get_node_text_anchor_bbox(
 def _compute_edge_and_rim_maps(
     img_rgb: np.ndarray,
     solid_text_mask: np.ndarray | None = None,
+    *,
+    is_tight: bool = False,
 ) -> dict[str, np.ndarray]:
     """방향성 에지(Sy, Sx), 밝은 림 응답(R_rim), Lab 색차 스텝 맵을 사전 계산한다."""
     h, w = img_rgb.shape[:2]
@@ -149,15 +151,19 @@ def _compute_edge_and_rim_maps(
     de_h = np.zeros((h, w), dtype=np.float32)
     de_h[:, step : w - step] = np.linalg.norm(lab[:, step * 2 :] - lab[:, : w - step * 2], axis=2)
 
-    # 텍스트 영역 에지 감쇄용 가중치 맵 (내부 텍스트가 외곽 스냅을 방해하지 않도록)
+    # [v7.1] 텍스트 영역 에지 감쇄 가중치 맵:
+    # tight_text_mask(+1px) 전달 시 3x3(+1px, 총 +2px)만 감쇄해 5~7px 근접 내부 림(s04 B등급 등) 감쇄 붕괴 0% 차단!
+    # 일반 solid_text_mask(이미 ±5px 팽창) 폴백 시에는 추가 팽창 금지, 7x7 침식 코어만 감쇄.
     txt_weight = np.ones((h, w), dtype=np.float32)
     if solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w):
-        if int((solid_text_mask > 127).sum()) > 0:
-            t_dil = cv2.dilate(
-                (solid_text_mask > 127).astype(np.uint8) * 255,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
-            ) > 127
-            txt_weight[t_dil] = 0.12
+        t_bin_u8 = (solid_text_mask > 127).astype(np.uint8) * 255
+        if int((t_bin_u8 > 127).sum()) > 0:
+            if is_tight:
+                t_att = cv2.dilate(t_bin_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 127
+            else:
+                t_er = cv2.erode(t_bin_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127
+                t_att = t_er if int(t_er.sum()) >= 20 else (t_bin_u8 > 127)
+            txt_weight[t_att] = 0.12
 
     return {
         "gray": gray,
@@ -3177,6 +3183,18 @@ def _detect_bubble_tail_on_side(
         if _tip_in_neighbor(p_tip_a[0], p_tip_a[1]):
             continue
 
+        # [v7.1] 비종결 가늘고 긴 사선 지시선/연결선(예: s08 사선 흰색 지시선) 가짜 꼬리 오탐 차단 3중 가드
+        base_w_opt = max(1.0, float(opt_s2 - opt_s1))
+        if base_w_opt < 9.0 or (float(opt_tt) / base_w_opt) > 1.85:
+            continue
+        skew_opt = abs(float(opt_ts) - 0.5 * (float(opt_s1) + float(opt_s2)))
+        if skew_opt > max(base_w_opt * 1.35, float(opt_tt) * 1.15):
+            continue
+        if tip_t >= t_max - 2:
+            ceil_cols = np.where(comp[max(0, t_max - 2) :, :].any(axis=0))[0]
+            if len(ceil_cols) > 0 and (int(ceil_cols.max()) - int(ceil_cols.min()) + 1) <= 8:
+                continue
+
         g_slice = gap_mask[int(opt_s1) : int(opt_s2) + 1]
         gap_ratio = float(g_slice.mean()) if len(g_slice) > 0 else 0.0
         # [v7.2] 닫힌 밝은 유리 테두리(unbroken rim: med > 7.5 & 결손 비율 < 35%) 바깥 외부 소품 오탐 차단
@@ -5618,6 +5636,7 @@ def extract_ui_cards(
     fastsam_raw: list[tuple[np.ndarray, float]] | None = None,
     texts: list[dict[str, Any]] | None = None,
     bg_rgb: np.ndarray | None = None,
+    tight_text_mask: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic Scene Graph(v5.0)의 UI 4종 노드를 정밀 추출하여 `magic_layer.py` 호환 리스트로 반환한다.
 
@@ -5659,8 +5678,9 @@ def extract_ui_cards(
     if not (glass_nodes or bubble_nodes or tile_nodes or ribbon_nodes):
         return []
 
-    # 공통 방향성 에지·림·Lab 맵 1회 사전 계산
-    maps = _compute_edge_and_rim_maps(img_rgb, solid_text_mask)
+    # 공통 방향성 에지·림·Lab 맵 1회 사전 계산 (tight_text_mask 우선 사용으로 근접 내부 림 감쇄 붕괴 차단!)
+    edge_tmask = tight_text_mask if tight_text_mask is not None else solid_text_mask
+    maps = _compute_edge_and_rim_maps(img_rgb, edge_tmask, is_tight=(tight_text_mask is not None))
     items: list[dict[str, Any]] = []
 
     # 1) 반투명 프로스티드 유리 제목바
