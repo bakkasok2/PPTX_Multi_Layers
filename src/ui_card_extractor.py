@@ -487,6 +487,53 @@ def _expand_double_rim_4sides(
             else:
                 d_final[side] = d_med
 
+    # [v6.8] Gap-Band 재질·휘도 진위 게이트:
+    # 실제 이중 림 유리/아크릴 베젤은 갭(gap) 영역이 내부 면과 유사하거나 배경보다 밝고 림 응답이 강하다.
+    # 반면 어두운 원목 그림자·배경 띠(L_inner - L_gap > 38)는 오승격을 차단하여 단일 테두리로 보존한다.
+    lab_map = maps["lab"]
+    tw_map = maps["txt_weight"]
+    in_lab_roi = lab_map[my1:my2, mx1:mx2]
+    in_tw_roi = tw_map[my1:my2, mx1:mx2]
+    in_valid = in_lab_roi[in_tw_roi > 0.5]
+    if in_valid.size < 30:
+        in_valid = in_lab_roi.reshape(-1, 3)
+    inner_lab = np.median(in_valid, axis=0).astype(np.float32)
+    l_inner = float(inner_lab[0])
+
+    auth_sides = 0
+    strong_rim_or_close = 0
+    for side in side_names:
+        ds = int(d_final[side])
+        if ds < 4:
+            continue
+        if side == "top":
+            g_sl = lab_map[max(0, iy1 - ds + 1) : max(1, iy1 - 1), mx1:mx2]
+            b_sl = lab_map[max(0, iy1 - ds - 8) : max(1, iy1 - ds - 1), mx1:mx2]
+        elif side == "bot":
+            g_sl = lab_map[min(h - 1, iy2 + 1) : min(h, iy2 + ds - 1), mx1:mx2]
+            b_sl = lab_map[min(h - 1, iy2 + ds + 1) : min(h, iy2 + ds + 8), mx1:mx2]
+        elif side == "left":
+            g_sl = lab_map[my1:my2, max(0, ix1 - ds + 1) : max(1, ix1 - 1)]
+            b_sl = lab_map[my1:my2, max(0, ix1 - ds - 8) : max(1, ix1 - ds - 1)]
+        else:
+            g_sl = lab_map[my1:my2, min(w - 1, ix2 + 1) : min(w, ix2 + ds - 1)]
+            b_sl = lab_map[my1:my2, min(w - 1, ix2 + ds + 1) : min(w, ix2 + ds + 8)]
+        if g_sl.size < 12 or b_sl.size < 12:
+            continue
+        gap_lab = np.median(g_sl.reshape(-1, 3), axis=0).astype(np.float32)
+        bg_lab = np.median(b_sl.reshape(-1, 3), axis=0).astype(np.float32)
+        l_gap = float(gap_lab[0])
+        l_bg = float(bg_lab[0])
+        de_gi = float(np.linalg.norm(gap_lab - inner_lab))
+        de_gb = float(np.linalg.norm(gap_lab - bg_lab))
+        rm_v = float(per_side_table[side].get(ds, (0.0, 0.0, 0.0))[1])
+        if (l_inner - l_gap) <= 38.0 and (de_gi <= de_gb + 12.0 or l_gap >= l_bg + 15.0):
+            auth_sides += 1
+            if rm_v >= 6.0 or de_gi <= 28.0:
+                strong_rim_or_close += 1
+    if auth_sides < 3 or strong_rim_or_close < 2:
+        return ix1, iy1, ix2, iy2, False
+
     ox1 = max(2, ix1 - d_final["left"])
     oy1 = max(2, iy1 - d_final["top"])
     ox2 = min(w - 2, ix2 + d_final["right"])
@@ -1563,11 +1610,121 @@ def _snap_quad_edges_subpixel(
         cy_i = int(np.clip(round(centroid[1]), 0, h - 1))
         lab_in_med = lab_map[cy_i, cx_i].astype(np.float32)
 
+    cos_12deg = math.cos(math.radians(12.0))
+
+    # [v6.8] 2-Stage Coarse-to-Fine: 대형 3D 타일(max_side >= 160)의 초기 4각형 오차(+20~38px) 보정
+    # 연속 표면 검증(중간 구간이 타일 본체 색 유지)으로 인접 카드 오점프를 원천 차단한 상태에서 1차 조대 정합
+    max_side = float(np.max(edge_lens))
+    r_coarse = max(18, min(42, int(round(0.22 * min_side))))
+    if (not is_glass) and kind == "ui_tile_3d" and max_side >= 160.0 and r_coarse > r_search:
+        tc_grid = np.arange(-r_coarse, r_coarse + 1, 1.0, dtype=np.float64)
+        n_tc = len(tc_grid)
+        idx_zero = int(r_coarse)
+        coarse_lines: list[tuple[np.ndarray, float]] = []
+        coarse_moved = False
+        for k in range(4):
+            pa = q0[k].astype(np.float64)
+            pb = q0[(k + 1) % 4].astype(np.float64)
+            lk = max(1e-6, float(np.linalg.norm(pb - pa)))
+            tk = (pb - pa) / lk
+            nk = np.array([tk[1], -tk[0]], dtype=np.float64)
+            mid_k = 0.5 * (pa + pb)
+            if float(np.dot(mid_k - centroid, nk)) < 0.0:
+                nk = -nk
+            d0_k = float(np.dot(nk, mid_k))
+
+            margin_f = min(0.16, 6.0 / lk)
+            m_pts = max(16, min(40, int(round(lk / 4.0))))
+            s_fracs = np.linspace(margin_f, 1.0 - margin_f, m_pts)
+            q_pts = pa[None, :] + s_fracs[:, None] * (pb - pa)[None, :]
+
+            px = q_pts[:, 0:1] + tc_grid[None, :] * nk[0]
+            py = q_pts[:, 1:2] + tc_grid[None, :] * nk[1]
+            xi = np.clip(np.round(px).astype(np.int32), 0, w - 1)
+            yi = np.clip(np.round(py).astype(np.int32), 0, h - 1)
+            in_b = (px >= 2.0) & (px <= w - 3.0) & (py >= 2.0) & (py <= h - 3.0)
+
+            g_dir = np.abs(gx_map[yi, xi] * nk[0] + gy_map[yi, xi] * nk[1])
+            tw = txt_w[yi, xi]
+            xi_out = np.clip(np.round(px + 3.0 * nk[0]).astype(np.int32), 0, w - 1)
+            yi_out = np.clip(np.round(py + 3.0 * nk[1]).astype(np.int32), 0, h - 1)
+            xi_in = np.clip(np.round(px - 3.0 * nk[0]).astype(np.int32), 0, w - 1)
+            yi_in = np.clip(np.round(py - 3.0 * nk[1]).astype(np.int32), 0, h - 1)
+            lab_out = lab_map[yi_out, xi_out]
+            lab_in = lab_map[yi_in, xi_in]
+            de_step = np.linalg.norm(lab_out - lab_in, axis=2)
+            de_in_tile = np.linalg.norm(lab_in - lab_in_med[None, None, :], axis=2)
+            de_out_tile = np.linalg.norm(lab_out - lab_in_med[None, None, :], axis=2)
+            de_cur_tile = np.linalg.norm(lab_map[yi, xi] - lab_in_med[None, None, :], axis=2)
+            l_drop = lab_in[:, :, 0] - lab_out[:, :, 0]
+            polarity_ok = ((de_out_tile > de_in_tile + 6.0) & (de_in_tile < 56.0)) | (
+                (nk[1] > 0.30) & (l_drop > 12.0) & (lab_in[:, :, 0] > 30.0)
+            )
+            resp_c = np.where(in_b, (g_dir * 0.85 + de_step * 0.80) * tw * np.where(polarity_ok, 1.0, 0.22), 0.0)
+
+            c_pts: list[np.ndarray] = []
+            c_ws: list[float] = []
+            for j in range(m_pts):
+                row_r = resp_c[j].copy()
+                # 바깥 방향(t > 12) 후보는 [0..t-3] 구간이 타일 표면과 연속일 때만 허용 (인접 카드 점프 차단)
+                for idx_t in range(idx_zero + 13, n_tc):
+                    if row_r[idx_t] < 10.0:
+                        continue
+                    seg_de = de_cur_tile[j, idx_zero + 1 : max(idx_zero + 2, idx_t - 2)]
+                    if seg_de.size > 0 and float(np.median(seg_de)) > 44.0:
+                        row_r[idx_t] = 0.0
+                idx_m = int(np.argmax(row_r))
+                v_m = float(row_r[idx_m])
+                if v_m < 10.0:
+                    continue
+                c_pts.append(q_pts[j] + float(tc_grid[idx_m]) * nk)
+                c_ws.append(math.sqrt(max(1.0, v_m)))
+
+            n_c, d_c = nk.copy(), d0_k
+            if len(c_pts) >= max(4, int(0.40 * m_pts)):
+                nf, df = _huber_irls_fit_line(np.asarray(c_pts, dtype=np.float64), np.asarray(c_ws, dtype=np.float64), nk, n_iter=3)
+                if float(np.dot(nf, nk)) >= cos_12deg:
+                    if abs(df - d0_k) >= 6.0:
+                        coarse_moved = True
+                    n_c, d_c = nf, df
+            coarse_lines.append((n_c, d_c))
+
+        if coarse_moved:
+            q_c_pts: list[np.ndarray | None] = []
+            for k in range(4):
+                na, da = coarse_lines[(k - 1) % 4]
+                nb, db = coarse_lines[k]
+                det_c = float(na[0] * nb[1] - na[1] * nb[0])
+                if abs(det_c) < 1e-6:
+                    q_c_pts.append(None)
+                else:
+                    q_c_pts.append(
+                        np.array([(da * nb[1] - na[1] * db) / det_c, (na[0] * db - da * nb[0]) / det_c], dtype=np.float32)
+                    )
+            if all(p is not None for p in q_c_pts):
+                cand_qc = _order_quad_cw(np.stack([p for p in q_c_pts if p is not None], axis=0).astype(np.float32))
+                if np.all(np.isfinite(cand_qc)):
+                    qc_int = np.round(cand_qc).astype(np.int32)
+                    a0_c = max(1.0, float(cv2.contourArea(np.round(q0).astype(np.int32))))
+                    a1_c = float(cv2.contourArea(qc_int))
+                    if (
+                        bool(cv2.isContourConvex(qc_int))
+                        and (0.60 <= (a1_c / a0_c) <= 1.65)
+                        and float(cand_qc[:, 0].min()) >= -16.0
+                        and float(cand_qc[:, 0].max()) <= w + 16.0
+                        and float(cand_qc[:, 1].min()) >= -16.0
+                        and float(cand_qc[:, 1].max()) <= h + 16.0
+                    ):
+                        q0 = cand_qc
+                        centroid = np.mean(q0, axis=0).astype(np.float64)
+                        edge_lens = np.array([float(np.linalg.norm(q0[(k + 1) % 4] - q0[k])) for k in range(4)], dtype=np.float64)
+                        min_side = max(12.0, float(np.min(edge_lens)))
+                        r_search = max(8, min(14, int(round(0.10 * min_side))))
+
     fitted_lines: list[tuple[np.ndarray, float]] = []
     fit_ok_flags: list[bool] = []
     bevel_extended_edges: list[int] = []
     double_border_edges_cnt = 0
-    cos_12deg = math.cos(math.radians(12.0))
 
     # Stage B + Stage C: 4변 독립 피팅 및 3D 하향 베벨 확장
     t_grid = np.arange(-r_search, r_search + 1, 1.0, dtype=np.float64)
@@ -2764,6 +2921,7 @@ def _extract_glass_bar(
                 "canonical_wh": quad_info["canonical_wh"],
             },
             "rotation_deg": float(eff_angle),
+            "is_framed_plaque": bool((node.get("attrs") or {}).get("is_framed_plaque", False)),
             "label": "ui_glass_bar",
             "layer_level": 3,
             "layer_tier": "ui_glass_bar",
@@ -2776,8 +2934,10 @@ def _extract_glass_bar(
             res_dict["photo_lock"] = photo_lock
         return res_dict
 
-    # 수평 무회귀 게이트 (abs(angle_deg) < 2.0): 기존 수평 추출 + 외곽 프린지 트리밍
-    x1, y1, x2, y2, radius = _snap_glass_box_4sides(maps, seed_bbox, anchor_bbox, is_bubble=False)
+    # 수평 무회귀 게이트 (abs(angle_deg) < 2.0): 기존 수평 추출 + 외곽 프린지 트리밍 + 이중 림 메타 반환
+    x1, y1, x2, y2, radius, snap_meta = _snap_glass_box_4sides(
+        maps, seed_bbox, anchor_bbox, is_bubble=False, return_meta=True
+    )
     alpha_f = _draw_rounded_rect_alpha(h, w, x1, y1, x2, y2, radius)
     alpha_f = _trim_exterior_mat_fringe(img_rgb, maps, alpha_f, solid_text_mask)
     mask_u8 = (alpha_f >= 0.5).astype(np.uint8) * 255
@@ -2789,6 +2949,9 @@ def _extract_glass_bar(
         "source_rgb": img_rgb,
         "alpha_f": alpha_f,
         "bbox": [int(x1), int(y1), int(x2 - x1), int(y2 - y1)],
+        "inner_bbox": list(snap_meta["inner_bbox"]),
+        "is_double_rim": bool(snap_meta["is_double_rim"]),
+        "is_framed_plaque": bool((node.get("attrs") or {}).get("is_framed_plaque", False)),
         "corner_radius": float(radius),
         "rotation_deg": float(angle_deg),
         "label": "ui_glass_bar",
@@ -3308,7 +3471,9 @@ def _extract_speech_bubble(
     # 3) 꼬리 통합 (2x 슈퍼샘플링 fillPoly로 1px 부드러운 AA 유지)
     alpha_f = alpha_body.copy()
     tail_pts: list[list[int]] | None = None
-    if best_poly is not None and best_score >= 18.0:
+    node_tail_sc = float(attrs.get("tail_score", 0.0) or 0.0)
+    min_tail_thr = 30.0 if (node_tail_sc <= 0.0 and preferred_side is None and not is_double_rim) else 18.0
+    if best_poly is not None and best_score >= min_tail_thr:
         pts_np = np.array(best_poly, dtype=np.int32)
         tx_min = max(0, int(pts_np[:, 0].min()) - 4)
         ty_min = max(0, int(pts_np[:, 1].min()) - 4)
@@ -4171,7 +4336,7 @@ def _snap_single_3d_tile_box(
 
         def _scan_frame_side(side: str) -> list[tuple[int, float, float, float]]:
             cands: list[tuple[int, float, float, float]] = []
-            for d in range(5, 19):
+            for d in range(5, 23):
                 if side == "top":
                     pos = iy1 - d
                     if pos < 6:
@@ -4227,8 +4392,8 @@ def _snap_single_3d_tile_box(
         if len(valid_f_sides) >= 3:
             best_f_combo: dict[str, tuple[int, float, float, float]] | None = None
             best_f_key: tuple[int, float, float] = (-1, -1e9, -1e9)
-            for d0 in range(5, 19):
-                d1 = min(18, d0 + 6)
+            for d0 in range(5, 23):
+                d1 = min(22, d0 + 6)
                 matched_f: dict[str, tuple[int, float, float, float]] = {}
                 for s in valid_f_sides:
                     in_w = [c for c in frame_cands[s] if d0 <= c[0] <= d1]
@@ -4688,8 +4853,30 @@ def _extract_3d_tiles_batch(
             solid_text_mask=solid_text_mask,
             fastsam_raw=fastsam_raw,
         )
-        if geom_type in ("ellipse_circle", "freeform_3d"):
+        if geom_type == "ellipse_circle":
             continue
+        if geom_type == "freeform_3d":
+            # [v6.8] 회전된 폴라로이드·사진 카드(텍스트 캡션 주변이 균일한 밝은 여백)는 rotated_rect_or_quad로 구제
+            rescued_tilted = False
+            if abs(ang) >= 2.0:
+                ax1, ay1, ax2, ay2 = anchor_bbox
+                px1, py1 = max(0, ax1 - 10), max(0, ay1 - 10)
+                px2, py2 = min(w, ax2 + 10), min(h, ay2 + 10)
+                if px2 > px1 + 10 and py2 > py1 + 8:
+                    sub_l_a = maps["lab"][py1:py2, px1:px2, 0]
+                    sub_nt_a = (
+                        solid_text_mask[py1:py2, px1:px2] <= 127
+                        if solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w)
+                        else np.ones(sub_l_a.shape, dtype=bool)
+                    )
+                    vals_a = sub_l_a[sub_nt_a]
+                    if vals_a.size >= 40 and float(np.std(vals_a)) <= 26.0 and float(np.median(vals_a)) >= 140.0:
+                        geom_type = "rotated_rect_or_quad"
+                        quad_init = None
+                        eff_ang = ang
+                        rescued_tilted = True
+            if not rescued_tilted:
+                continue
         # [v7.1] quad_init 4변이 모두 축 편차 < 2.0°이고 abs(ang) < 2.0이면 axis_rect로 정규화
         if quad_init is not None and abs(ang) < 2.0:
             q_chk = np.asarray(quad_init, dtype=np.float32).reshape(4, 2)
@@ -4934,8 +5121,8 @@ def _extract_3d_tiles_batch(
     for rec in records:
         x1, y1, x2, y2 = rec["x1"], rec["y1"], rec["x2"], rec["y2"]
         is_framed_banner = str(rec.get("material") or "").strip().lower() == "framed_banner"
-        # [v5.2.5] 밝은 명판(금색 바 등)이 어두운 배경/구분선까지 과확장된 경우 좌·우 어두운 여백 정밀 트리밍
-        # (단, framed_banner는 의도된 짙은 원목 액자 테두리를 보존해야 하므로 트리밍 제외)
+        # [v5.2.5/v6.8] 밝은 명판(금색 바 등)이 어두운 배경/구분선까지 과확장된 경우 좌·우 어두운 여백 정밀 트리밍
+        # (단, framed_banner 또는 4변 대칭 어두운 액자 테두리가 있는 카드는 의도된 프레임 보존을 위해 제외)
         if (not is_framed_banner) and (x2 - x1) >= 80 and (y2 - y1) >= 24:
             sub_l_map = maps["lab"][y1 + 4 : max(y1 + 5, y2 - 4), x1:x2, 0]
             sub_t_map = (
@@ -4946,7 +5133,17 @@ def _extract_3d_tiles_batch(
             col_l = np.median(sub_l_map, axis=0)
             core_l_vals = sub_l_map[sub_t_map] if int(sub_t_map.sum()) >= 30 else sub_l_map.ravel()
             p75_l = float(np.percentile(core_l_vals, 75)) if core_l_vals.size > 0 else 0.0
-            if p75_l >= 95.0:
+            # 4변 대칭 어두운 프레임(상·하·좌·우 외곽 10px 띠가 모두 내부보다 32 이상 어두움) 확인
+            has_4side_dark_frame = False
+            if p75_l >= 95.0 and (y2 - y1) >= 40:
+                bw_f = min(10, max(4, (y2 - y1) // 6))
+                t_l = float(np.median(maps["lab"][y1 : y1 + bw_f, x1 + bw_f : max(x1 + bw_f + 1, x2 - bw_f), 0]))
+                b_l = float(np.median(maps["lab"][max(y1, y2 - bw_f) : y2, x1 + bw_f : max(x1 + bw_f + 1, x2 - bw_f), 0]))
+                l_l = float(np.median(maps["lab"][y1 + bw_f : max(y1 + bw_f + 1, y2 - bw_f), x1 : x1 + bw_f, 0]))
+                r_l = float(np.median(maps["lab"][y1 + bw_f : max(y1 + bw_f + 1, y2 - bw_f), max(x1, x2 - bw_f) : x2, 0]))
+                if all(v < p75_l - 32.0 for v in (t_l, b_l, l_l, r_l)):
+                    has_4side_dark_frame = True
+            if p75_l >= 95.0 and not has_4side_dark_frame:
                 dark_thr = p75_l - 50.0
                 # 우측에서 안쪽으로 어두운 배경 띠 제거
                 trim_r = len(col_l)
@@ -5185,11 +5382,33 @@ def _extract_paper_ribbon(
     ly1, ly2 = y1 - ry1, y2 - ry1
     ltx1, ltx2 = max(0, tx1 - rx1), min(rw, tx2 - rx1)
 
-    # 3) Lab 색차 + 색도(Chroma) 영역 성장으로 초기 종이 마스크 구축
-    #    (램프 불빛을 받은 나무 책상은 밝아도 황갈색 색도(a*, b*)가 높으므로 chroma 필터로 완벽 차단!)
-    de_paper = np.linalg.norm(roi_lab - paper_lab[None, None, :], axis=2)
+    # 3) [v6.8] 좌우 조명 기울기 보정 1D L_trend(x) + 색도(Chroma) 기반 영역 성장
+    #    (우측 스탠드 램프 등으로 좌->우 밝기 기울기가 큰 종이 리본의 좌/우 톱니 잘림 원천 해결!)
+    xs_grid = np.arange(rw, dtype=np.float32)
+    l_trend_row = np.full(rw, float(paper_lab[0]), dtype=np.float32)
+    try:
+        tr_y1 = min(ly2 - 1, ly1 + 3)
+        tr_y2 = max(tr_y1 + 1, ly2 - 3)
+        tr_lab = roi_lab[tr_y1:tr_y2, ltx1:ltx2]
+        if solid_text_mask is not None and solid_text_mask.shape[:2] == (h, w):
+            tr_nt = solid_text_mask[ry1 + tr_y1 : ry1 + tr_y2, rx1 + ltx1 : rx1 + ltx2] <= 127
+        else:
+            tr_nt = np.ones(tr_lab.shape[:2], dtype=bool)
+        if int(tr_nt.sum()) >= 40 and (ltx2 - ltx1) >= 40:
+            yy_t, xx_t = np.where(tr_nt)
+            ls_t = tr_lab[yy_t, xx_t, 0].astype(np.float32)
+            xx_abs = (xx_t + ltx1).astype(np.float32)
+            slope_l, intercept_l = np.polyfit(xx_abs, ls_t, 1)
+            slope_l = float(np.clip(slope_l, -0.12, 0.12))
+            x_mid_t = float(np.mean(xx_abs))
+            l_mid_t = float(np.median(ls_t))
+            l_trend_row = np.clip(l_mid_t + slope_l * (xs_grid - x_mid_t), 40.0, 250.0).astype(np.float32)
+    except Exception:
+        pass
+
     d_chroma = np.hypot(roi_lab[:, :, 1] - paper_lab[1], roi_lab[:, :, 2] - paper_lab[2])
-    l_diff = paper_lab[0] - roi_lab[:, :, 0]  # 양수면 종이보다 어두움
+    dl_local = l_trend_row[None, :] - roi_lab[:, :, 0]  # 양수면 국소 종이 밝기 추세보다 어두움
+    de_illum = np.sqrt(dl_local ** 2 + d_chroma ** 2)
 
     # [v7.2] 시드/강제 편입을 텍스트 영역(ty1-2..ty2+2)으로만 제한해 비종이 원목 픽셀 강제 편입 제거
     lty1 = max(ly1, (ty1 - 2) - ry1)
@@ -5200,27 +5419,32 @@ def _extract_paper_ribbon(
     seed_mask = np.zeros((rh, rw), dtype=bool)
     seed_mask[lty1:lty2, ltx1:ltx2] = True
 
-    # 영역 성장 가능 후보: [ly1 : ly2] 띠 안에서 종이 색/색도와 유사한 픽셀만 허용
+    # 영역 성장 가능 후보: [ly1 : ly2] 띠 안에서 국소 조명 보정 종이 색/색도와 유사한 픽셀 허용
     grow_cand = np.zeros((rh, rw), dtype=bool)
-    grow_cand[ly1:ly2, :] = (de_paper[ly1:ly2, :] < 24.0) & (d_chroma[ly1:ly2, :] < 11.5) & (l_diff[ly1:ly2, :] < 24.0)
+    grow_cand[ly1:ly2, :] = (
+        (d_chroma[ly1:ly2, :] < 12.0)
+        & (dl_local[ly1:ly2, :] < 24.0)
+        & (dl_local[ly1:ly2, :] > -28.0)
+        & (de_illum[ly1:ly2, :] < 30.0)
+    )
     grow_cand |= seed_mask
 
     # 좌/우 톱니 끝단의 수직 경계(Sx + de_h) 하드 스톱 장벽:
-    # 텍스트 바깥쪽에서 강한 수직 에지 대역이 나타나면 그 바깥 12px 이후로의 누수 원천 차단!
+    # 톱니 이빨 여유 마진 28px 확보하여 뾰족한 톱니 끝단 절단 방지!
     ev_roi = maps["sx"][ry1:ry2, rx1:rx2] * 0.7 + maps["de_h"][ry1:ry2, rx1:rx2] * 1.1
     band_ev = np.mean(ev_roi[ly1 + 4 : max(ly1 + 5, ly2 - 4), :], axis=0)
     if ltx1 > 12:
         l_win = band_ev[: ltx1 - 6]
         if len(l_win) > 0 and float(l_win.max()) >= 14.0:
             l_stop = _pick_nearest_strong_peak(l_win, from_end=True, rel_thr=0.52, min_abs=14.0)
-            if l_stop is not None and l_stop > 12:
-                grow_cand[:, : max(0, l_stop - 12)] = False
+            if l_stop is not None and l_stop > 28:
+                grow_cand[:, : max(0, l_stop - 28)] = False
     if ltx2 + 12 < rw:
         r_win = band_ev[ltx2 + 6 :]
         if len(r_win) > 0 and float(r_win.max()) >= 14.0:
             r_stop = _pick_nearest_strong_peak(r_win, from_end=False, rel_thr=0.52, min_abs=14.0)
             if r_stop is not None:
-                grow_cand[:, min(rw, ltx2 + 6 + r_stop + 12) :] = False
+                grow_cand[:, min(rw, ltx2 + 6 + r_stop + 28) :] = False
 
     # 텍스트 영역(ty1-2..ty2+2)도 내부이므로 성장 허용 (비종이 원목 픽셀 강제 편입 방지)
     if solid_text_mask is not None:
@@ -5242,22 +5466,22 @@ def _extract_paper_ribbon(
     # 상/하 직선 바깥쪽은 확실한 배경
     gc_mask[:ly1, :] = cv2.GC_BGD
     gc_mask[ly2:, :] = cv2.GC_BGD
-    # 성장 끝단에서 10px 이상 바깥쪽은 확실한 배경
-    if gx_min > 10:
-        gc_mask[:, : gx_min - 10] = cv2.GC_BGD
-    if gx_max + 10 < rw:
-        gc_mask[:, gx_max + 10 :] = cv2.GC_BGD
+    # 성장 끝단에서 12px 이상 바깥쪽은 확실한 배경
+    if gx_min > 12:
+        gc_mask[:, : gx_min - 12] = cv2.GC_BGD
+    if gx_max + 12 < rw:
+        gc_mask[:, gx_max + 12 :] = cv2.GC_BGD
 
-    # 확실한 전경: 중앙부(끝단 24px 안쪽) 및 색차가 매우 작은 내부
+    # 확실한 전경: 3x3 축소로 톱니 이빨 끝단 훼손 방지 + 중앙부 확정
     sure_fg = grown.copy()
-    sure_fg = cv2.erode(sure_fg.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    sure_fg = cv2.erode(sure_fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     if gx_max - gx_min > 60:
         sure_fg[ly1 + 4 : max(ly1 + 5, ly2 - 4), gx_min + 24 : gx_max - 24] = True
     gc_mask[grown] = cv2.GC_PR_FGD
     gc_mask[sure_fg] = cv2.GC_FGD
 
     # 톱니 끝단 주변의 확실히 어두운 그림자 또는 고채도 나무 책상은 BGD 지정
-    dark_bg = ((de_paper > 32.0) & (l_diff > 20.0)) | (d_chroma > 13.5)
+    dark_bg = ((de_illum > 36.0) & (dl_local > 24.0)) | (d_chroma > 14.5)
     gc_mask[dark_bg & (~sure_fg)] = cv2.GC_BGD
 
     try:
@@ -5284,10 +5508,14 @@ def _extract_paper_ribbon(
     # 내부 홀 채우기
     refined = ndimage.binary_fill_holes(refined)
 
-    # 5) Canny + 방향성 에지 기반 좌/우 톱니 윤곽 정밀 스냅 (톱니 이빨 보존!)
-    roi_gray_u8 = np.clip(maps["gray"][ry1:ry2, rx1:rx2], 0, 255).astype(np.uint8)
-    canny = cv2.Canny(roi_gray_u8, 45, 130) > 0
+    # 5) [v6.8] 3채널 Lab 수평 색차 에지 + 색도 단차 기반 좌/우 톱니 윤곽 ±6px 정밀 스냅
     roi_sx = maps["sx"][ry1:ry2, rx1:rx2]
+    roi_lab_gx = np.zeros((rh, rw), dtype=np.float32)
+    chroma_step = np.zeros((rh, rw), dtype=np.float32)
+    if rw >= 3:
+        roi_lab_gx[:, 1:-1] = np.linalg.norm(roi_lab[:, 2:] - roi_lab[:, :-2], axis=2).astype(np.float32)
+        chroma_step[:, 1:-1] = np.abs(d_chroma[:, 2:] - d_chroma[:, :-2]).astype(np.float32)
+    lab_edge = roi_lab_gx * 0.75 + roi_sx * 0.35 + chroma_step * 0.85
 
     left_xs = np.full(ly2 - ly1, -1, dtype=np.int32)
     right_xs = np.full(ly2 - ly1, -1, dtype=np.int32)
@@ -5298,26 +5526,15 @@ def _extract_paper_ribbon(
             continue
         lx0, rx0 = int(row_fg.min()), int(row_fg.max())
 
-        # 좌측 경계: ±3px 이내에 Canny 또는 강한 Sx 에지가 있으면 정밀 스냅
-        ls_a, ls_b = max(0, lx0 - 3), min(rw - 1, lx0 + 3)
-        c_pos = np.where(canny[y, ls_a : ls_b + 1])[0]
-        if len(c_pos) > 0:
-            # 가장 가까운 Canny 픽셀
-            best_c = ls_a + int(c_pos[np.argmin(np.abs((ls_a + c_pos) - lx0))])
-            lx_snap = best_c
-        else:
-            sx_seg = roi_sx[y, ls_a : ls_b + 1]
-            lx_snap = (ls_a + int(np.argmax(sx_seg))) if float(sx_seg.max()) > 22.0 else lx0
+        # 좌측 경계: ±6px 이내 3채널 Lab+색도 최강 에지로 스냅
+        ls_a, ls_b = max(0, lx0 - 6), min(rw - 1, lx0 + 6)
+        l_seg = lab_edge[y, ls_a : ls_b + 1]
+        lx_snap = (ls_a + int(np.argmax(l_seg))) if float(l_seg.max()) >= 14.0 else lx0
 
-        # 우측 경계: ±3px 이내 Canny/Sx 스냅
-        rs_a, rs_b = max(0, rx0 - 3), min(rw - 1, rx0 + 3)
-        c_pos_r = np.where(canny[y, rs_a : rs_b + 1])[0]
-        if len(c_pos_r) > 0:
-            best_cr = rs_a + int(c_pos_r[np.argmin(np.abs((rs_a + c_pos_r) - rx0))])
-            rx_snap = best_cr
-        else:
-            sx_seg_r = roi_sx[y, rs_a : rs_b + 1]
-            rx_snap = (rs_a + int(np.argmax(sx_seg_r))) if float(sx_seg_r.max()) > 22.0 else rx0
+        # 우측 경계: ±6px 이내 3채널 Lab+색도 최강 에지로 스냅
+        rs_a, rs_b = max(0, rx0 - 6), min(rw - 1, rx0 + 6)
+        r_seg = lab_edge[y, rs_a : rs_b + 1]
+        rx_snap = (rs_a + int(np.argmax(r_seg))) if float(r_seg.max()) >= 14.0 else rx0
 
         left_xs[idx_y] = lx_snap
         right_xs[idx_y] = rx_snap

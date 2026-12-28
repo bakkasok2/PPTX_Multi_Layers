@@ -1411,7 +1411,7 @@ def _snap_host_rect_around_cluster(
                 fm_b = fm > 127
                 f_area = int(fm_b.sum())
                 area_r = f_area / img_area
-                if area_r < 0.012 or area_r > 0.35:
+                if area_r < 0.012 or area_r > 0.42:
                     continue
                 cov_t = float(fm_b[ty1:ty2, tx1:tx2].sum()) / float(anchor_area)
                 if cov_t < 0.65:
@@ -1424,7 +1424,7 @@ def _snap_host_rect_around_cluster(
                 fy1, fy2 = int(ys_f.min()), int(ys_f.max()) + 1
                 fx1, fx2 = int(xs_f.min()), int(xs_f.max()) + 1
                 fw_f, fh_f = fx2 - fx1, fy2 - fy1
-                if fw_f > int(w * 0.55) or fh_f > int(h * 0.65):
+                if fw_f > int(w * 0.55) or fh_f > int(h * 0.82):
                     continue
                 # 캡션 띠 위쪽으로 확장되는 폴라로이드 프레임 형태 확인
                 if (y1 - fy1) < max(24, int(th * 0.8)):
@@ -1842,6 +1842,71 @@ def _has_real_card_container(
     return has_container, med_de, valid_sides
 
 
+def _has_3d_bottom_bevel(
+    bx1: int,
+    by1: int,
+    bx2: int,
+    by2: int,
+    maps: dict[str, np.ndarray],
+    text_mask_u8: np.ndarray,
+    h: int,
+    w: int,
+    rim_min: float = 0.0,
+) -> bool:
+    """불투명 3D 입체 타일의 하단 어두운 두께(베벨) 띠 존재 여부를 판별한다.
+
+    - 4변 균일 밝은 유리 림(rim_min >= 18.0)이 뚜렷한 순수 프로스티드 유리 카드는 제외.
+    - 본체 바로 아래 [by2+1 : by2+9] 띠가 본체 내부 대비 충분히 어둡고(L_inner - L_bevel >= 20.0),
+      유사 색조(ΔC <= 24.0)이며, 상단 대칭 띠 [by1-9 : by1-1]에는 동일한 어두운 두께가 없을 때
+      (dL_bot - dL_top >= 20.0, 균일한 베벨 면 stdL_bot <= 24.0) 불투명 3D 입체 타일로 판정한다.
+    """
+    if rim_min >= 18.0:
+        return False
+    bw = bx2 - bx1
+    bh = by2 - by1
+    if bw < 24 or bh < 16:
+        return False
+    lab = maps["lab"]
+    roi_t = text_mask_u8[by1:by2, bx1:bx2] < 127
+    if int(roi_t.sum()) < 30:
+        return False
+    inner_lab = np.median(lab[by1:by2, bx1:bx2][roi_t], axis=0)
+
+    pad_x = max(6, int(bw * 0.12))
+    x_lo = min(bx2 - 1, bx1 + pad_x)
+    x_hi = max(x_lo + 1, bx2 - pad_x)
+    if (x_hi - x_lo) < 6:
+        return False
+
+    bot_y1 = min(h, by2 + 1)
+    bot_y2 = min(h, by2 + 9)
+    if (bot_y2 - bot_y1) < 2:
+        return False
+    bot_band = lab[bot_y1:bot_y2, x_lo:x_hi]
+    bot_lab = np.median(bot_band.reshape(-1, 3), axis=0)
+    dL_bot = float(inner_lab[0] - bot_lab[0])
+    if dL_bot < 20.0:
+        return False
+    dC_bot = float(np.linalg.norm(inner_lab[1:] - bot_lab[1:]))
+    if dC_bot > 24.0:
+        return False
+    stdL_bot = float(np.std(bot_band[:, :, 0]))
+    if stdL_bot > 24.0:
+        return False
+
+    top_y1 = max(0, by1 - 9)
+    top_y2 = max(0, by1 - 1)
+    if (top_y2 - top_y1) >= 2:
+        top_band = lab[top_y1:top_y2, x_lo:x_hi]
+        dL_top = float(inner_lab[0] - np.median(top_band[:, :, 0]))
+    else:
+        dL_top = 0.0
+    if (dL_bot - dL_top) < 20.0:
+        return False
+
+    return True
+
+
 def _classify_ui_host(
     cluster: dict[str, Any],
     snap: dict[str, Any],
@@ -1976,6 +2041,40 @@ def _classify_ui_host(
 
     # 1) ui_glass_bar: 상단(cy < 0.25H) 가로 반투명 유리 제목바 (w/h >= 2.2, 어두운 배경 위 맨 텍스트 오탐 차단 위해 med_l >= 75)
     if cy_ratio < 0.25 and aspect >= 2.2 and med_l >= 75.0 and (bw >= int(w * 0.24) or rim_score >= 6.0):
+        # [v7.3] 상단 바 외곽 14px 이질 프레임 띠 검증 (s15 상단 원목 액자 명판 테두리 보호)
+        is_framed_plaque = False
+        if bw >= int(w * 0.24):
+            cx1_p = bx1 + max(16, int(bw * 0.08))
+            cx2_p = bx2 - max(16, int(bw * 0.08))
+            cy1_p = by1 + max(14, int(bh * 0.22))
+            cy2_p = by2 - max(14, int(bh * 0.22))
+            if cx2_p > cx1_p + 20 and cy2_p > cy1_p + 12:
+                nt_p = text_mask_u8[cy1_p:cy2_p, cx1_p:cx2_p] < 127
+                if int(nt_p.sum()) >= 30:
+                    core_lab_p = np.median(lab[cy1_p:cy2_p, cx1_p:cx2_p][nt_p], axis=0)
+                    e_horiz_p = np.maximum(maps["sy_clean"], maps["r_rim"] * 1.5)
+                    e_vert_p = np.maximum(maps["sx_clean"], maps["r_rim"] * 1.5)
+                    pad_x_p = max(8, int(bw * 0.06))
+                    pad_y_p = max(6, int(bh * 0.12))
+                    plaque_specs = [
+                        (by1, min(by2, by1 + 14), bx1 + pad_x_p, bx2 - pad_x_p, e_horiz_p, 1),
+                        (max(by1, by2 - 14), by2, bx1 + pad_x_p, bx2 - pad_x_p, e_horiz_p, 1),
+                        (by1 + pad_y_p, by2 - pad_y_p, bx1, min(bx2, bx1 + 16), e_vert_p, 0),
+                        (by1 + pad_y_p, by2 - pad_y_p, max(bx1, bx2 - 16), bx2, e_vert_p, 0),
+                    ]
+                    plaque_hits = 0
+                    for fy1, fy2, fx1, fx2, emap_p, axis_p in plaque_specs:
+                        if fy2 <= fy1 + 2 or fx2 <= fx1 + 2:
+                            continue
+                        band_lab_p = np.median(lab[fy1:fy2, fx1:fx2].reshape(-1, 3), axis=0)
+                        de_p = float(np.linalg.norm(band_lab_p - core_lab_p))
+                        eb_p = emap_p[fy1:fy2, fx1:fx2]
+                        max_cov_p = float(np.max(np.mean((eb_p >= 22.0).astype(np.float32), axis=axis_p)))
+                        if de_p >= 20.0 and max_cov_p >= 0.50:
+                            plaque_hits += 1
+                    if plaque_hits >= 3:
+                        is_framed_plaque = True
+
         return {
             "kind": "ui_glass_bar",
             "semantic_type": "ui_glass_bar",
@@ -1987,11 +2086,12 @@ def _classify_ui_host(
                 "grid_group": None,
                 "pointer_dir": None,
                 "rim_score": rim_score,
+                "is_framed_plaque": is_framed_plaque,
                 **geom_attrs,
             },
         }
 
-    # 2-A) [v7.2] 하단 4변 원목/메탈 액자 배너 판별 게이트 (ui_ribbon 분기 직전):
+    # 2-A) [v7.2 -> v7.3] 하단 4변 원목/메탈 액자 배너 판별 게이트 (ui_ribbon 분기 직전):
     #      내부 종이 경계(inner_bbox) 바깥 d ∈ [6, 18]px에서 4변 중 3변 이상이
     #      이질적인 외곽 프레임 띠(ΔE(frame_band, paper) >= 22.0) + 직선 에지 커버리지 >= 0.55이면
     #      톱니 종이 리본(ui_ribbon)이 아닌 framed_banner 3D 액자 타일(ui_tile_3d)로 분류한다.
@@ -2000,7 +2100,7 @@ def _classify_ui_host(
         and aspect >= 2.5
         and bw >= int(w * 0.36)
         and abs(cx_ratio - 0.50) < 0.16
-        and med_s < 105.0
+        and med_s < 145.0
         and med_l > 105.0
     ):
         ibx, iby, ibw, ibh = snap.get("inner_bbox") or [bx, by, bw, bh]
@@ -2119,9 +2219,13 @@ def _classify_ui_host(
         }
 
     # 3) ui_speech_bubble: 4변 균일 밝은 유리 림 + 저채도 반투명 본체
+    #    [v7.3] 하단 3D 입체 베벨 두께 띠가 감지된 불투명 3D 타일은 말풍선 진입 원천 차단
+    has_3d_bevel = _has_3d_bottom_bevel(
+        bx1, by1, bx2, by2, maps, text_mask_u8, h, w, rim_min=rim_min
+    )
     #    (밝은 스탠드 조명 인근 백색 반투명 말풍선은 본체 휘도가 매우 높아(med_l >= 195)
     #     림 대비가 다소 완만할 수 있으므로 완화된 림 기준을 병행한다.)
-    is_frosted_body = (
+    is_frosted_body = (not has_3d_bevel) and (
         (
             rim_score >= 19.5
             and rim_min >= 12.0
@@ -2137,18 +2241,21 @@ def _classify_ui_host(
             and bh >= 58
         )
     )
-    # [v7.1] 따뜻한 원목 배경 투과 말풍선 분기 (s04 A/B등급 등)
+    # [v7.1 -> v7.3] 따뜻한 원목 배경 투과 말풍선 분기 (s04 A/B등급 등)
+    # - tail_score == 0.0인데 rim_score >= 12.0만으로 승격하는 지름길 차단
+    # - 반드시 (not has_3d_bevel) AND (warm_tail_res[2] >= 18.0 OR (rim_min >= 8.0 and std_L < 22.0))
     is_warm_wood_bubble = False
     warm_tail_res: tuple[str | None, list[int], float] | None = None
-    if (not is_frosted_body) and (med_l >= 165.0 and med_s < 130.0 and bh >= 52):
-        if rim_score >= 12.0 and rim_min >= 4.5:
+    if (
+        (not has_3d_bevel)
+        and (not is_frosted_body)
+        and (med_l >= 165.0 and med_s < 130.0 and bh >= 52)
+    ):
+        warm_tail_res = _detect_speech_bubble_tail(
+            [bx, by, bw, bh], maps, text_mask_u8, h, w
+        )
+        if warm_tail_res[2] >= 18.0 or (rim_score >= 12.0 and rim_min >= 8.0 and std_l < 22.0):
             is_warm_wood_bubble = True
-        else:
-            warm_tail_res = _detect_speech_bubble_tail(
-                [bx, by, bw, bh], maps, text_mask_u8, h, w
-            )
-            if warm_tail_res[2] >= 22.0:
-                is_warm_wood_bubble = True
 
     if is_frosted_body or is_warm_wood_bubble:
         if warm_tail_res is not None:
@@ -2168,6 +2275,9 @@ def _classify_ui_host(
                 "grid_group": None,
                 "pointer_dir": tail_dir,
                 "body_bbox": [bx, by, bw, bh],
+                "med_sat": round(med_s, 1),
+                "med_L": round(med_l, 1),
+                "std_L": round(std_l, 1),
                 "rim_score": rim_score,
                 "rim_min": rim_min,
                 "tail_score": tail_score,
@@ -2202,6 +2312,7 @@ def _classify_ui_host(
             "grid_row": None,
             "grid_col": None,
             "is_amodal_interpolated": False,
+            "has_3d_bevel": has_3d_bevel,
             "med_sat": round(med_s, 1),
             "med_L": round(med_l, 1),
             "std_L": round(std_l, 1),
@@ -3310,28 +3421,120 @@ def _build_scene_3d_graph(
             }
         )
 
-    # 1-A2) [v7.1] 형제 말풍선 승격 패스: 확정 ui_speech_bubble이 존재할 때
-    #       med_l >= 160, med_s < 135, rim_score >= 10.0 이고 계단식 근접(gap <= 60px)한
-    #       ui_tile_3d를 ui_speech_bubble로 재분류한다 (단, 2행 이상 수직 격자 비교표 타일은 제외!).
+    # 1-A2) [v7.1 -> v7.3] 수직 격자 비교표 보호·역강등 + 형제 말풍선 승격 패스:
+    #       - 판정 풀을 모든 비-유리바 UI 노드(ui_tile_3d + ui_speech_bubble)로 확장하여
+    #         3행 이상 수직 열 또는 2행 이상 + 동일 행 인접 3D 타일 비교표 열을 grid_col_ids로 보호한다.
+    #       - grid_col_ids 소속 노드 중 tail_score < 18.0으로 오분류된 ui_speech_bubble은
+    #         즉시 ui_tile_3d(material="matte_tile", level=2)로 역강등 복원한다.
+    #       - 형제 말풍선 승격 시드는 실제 꼬리(tail_score >= 18.0) 또는 확정 프로스티드 유리
+    #         (rim_score >= 19.5) 시드(및 시드에서 연쇄 승격된 노드)만 인정한다.
     if any(n["kind"] == "ui_speech_bubble" for n in ui_nodes):
-        tile_candidates = [n for n in ui_nodes if n["kind"] == "ui_tile_3d"]
-        # 수직 다중 행 격자 열(예: s03 3x2 비교표 타일) 소속 노드 식별
+        grid_pool = [
+            n
+            for n in ui_nodes
+            if n["kind"] in ("ui_tile_3d", "ui_speech_bubble")
+            and (n.get("attrs") or {}).get("material") != "framed_banner"
+        ]
+        # 수직 다중 행 격자 열(예: s03 3x3 비교표 타일) 소속 노드 식별
         grid_col_ids: set[str] = set()
-        for t1 in tile_candidates:
-            cx1_t = t1["bbox"][0] + 0.5 * t1["bbox"][2]
-            same_col = [
-                t2 for t2 in tile_candidates
-                if abs((t2["bbox"][0] + 0.5 * t2["bbox"][2]) - cx1_t) <= max(28.0, 0.22 * min(t1["bbox"][2], t2["bbox"][2]))
-                and abs(t2["bbox"][2] - t1["bbox"][2]) <= max(45.0, 0.30 * max(t1["bbox"][2], t2["bbox"][2]))
-            ]
-            if len(same_col) >= 3:
+        for t1 in grid_pool:
+            b1 = (t1.get("attrs") or {}).get("body_bbox") or t1["bbox"]
+            cx1_t = b1[0] + 0.5 * b1[2]
+            same_col = []
+            for t2 in grid_pool:
+                b2 = (t2.get("attrs") or {}).get("body_bbox") or t2["bbox"]
+                cx2_t = b2[0] + 0.5 * b2[2]
+                if (
+                    abs(cx2_t - cx1_t) <= max(28.0, 0.22 * min(b1[2], b2[2]))
+                    and abs(b2[2] - b1[2]) <= max(38.0, 0.25 * max(b1[2], b2[2]))
+                ):
+                    same_col.append(t2)
+
+            if len(same_col) < 2:
+                continue
+
+            # 동일 행에 인접한 3D 타일(비교표 인접 열)이 존재하는지 확인
+            same_col_ids_tmp = {str(tc.get("id", "")) for tc in same_col}
+            has_row_adj_tile = False
+            for tc in same_col:
+                bc = (tc.get("attrs") or {}).get("body_bbox") or tc["bbox"]
+                tc_y1, tc_y2 = bc[1], bc[1] + bc[3]
+                tc_x1, tc_x2 = bc[0], bc[0] + bc[2]
+                for other in grid_pool:
+                    if str(other.get("id", "")) in same_col_ids_tmp:
+                        continue
+                    if other["kind"] != "ui_tile_3d":
+                        continue
+                    bo = other["bbox"]
+                    oy1, oy2 = bo[1], bo[1] + bo[3]
+                    ox1, ox2 = bo[0], bo[0] + bo[2]
+                    v_ov = max(0, min(tc_y2, oy2) - max(tc_y1, oy1))
+                    min_h = max(1, min(bc[3], bo[3]))
+                    h_gap = max(0, max(tc_x1, ox1) - min(tc_x2, ox2))
+                    if (v_ov / float(min_h)) >= 0.40 and h_gap <= max(120, int(w * 0.22)):
+                        has_row_adj_tile = True
+                        break
+                if has_row_adj_tile:
+                    break
+
+            # 순수 고대비 프로스티드 유리 카드 3단 적층(예: s13 우측 3단 유리 카드, 인접 3D 타일 없음)은 보호
+            all_pure_glass = all(
+                tc["kind"] == "ui_speech_bubble"
+                and float((tc.get("attrs") or {}).get("rim_score", 0.0)) >= 25.0
+                and float((tc.get("attrs") or {}).get("rim_min", 0.0)) >= 20.0
+                for tc in same_col
+            )
+            if (len(same_col) >= 3 and (has_row_adj_tile or not all_pure_glass)) or (
+                len(same_col) >= 2 and has_row_adj_tile
+            ):
                 for tc in same_col:
                     grid_col_ids.add(str(tc.get("id", "")))
+
+        # 수직 격자 열에 속한 노드가 tail_score < 18.0으로 ui_speech_bubble 오분류된 경우 즉시 ui_tile_3d 역강등 복원
+        for n in ui_nodes:
+            if n["kind"] != "ui_speech_bubble":
+                continue
+            if str(n.get("id", "")) not in grid_col_ids:
+                continue
+            n_attrs = n.get("attrs") or {}
+            if float(n_attrs.get("tail_score", 0.0)) >= 18.0:
+                continue
+            body_box = list(n_attrs.get("body_bbox") or n["bbox"])
+            bx_d, by_d, bw_d, bh_d = [int(v) for v in body_box]
+            geom_d = str(n_attrs.get("geom_type") or "axis_rect")
+            bevel_y2_d = (
+                by_d + bh_d
+                if geom_d in ("diamond", "rotated_rect_or_quad")
+                else min(h, by_d + bh_d + 6)
+            )
+            n["kind"] = "ui_tile_3d"
+            n["semantic_type"] = "ui_tile_3d"
+            n["level"] = 2
+            n["bbox"] = [bx_d, by_d, bw_d, max(2, bevel_y2_d - by_d)]
+            n_attrs["material"] = "matte_tile"
+            n_attrs["pointer_dir"] = None
+            n_attrs["grid_group"] = None
+            n_attrs["grid_row"] = None
+            n_attrs["grid_col"] = None
+            n_attrs["is_amodal_interpolated"] = False
+            n_attrs["demoted_grid_tile"] = True
 
         promoted_any = True
         while promoted_any:
             promoted_any = False
-            confirmed_bubbles = [n for n in ui_nodes if n["kind"] == "ui_speech_bubble"]
+            confirmed_bubbles = [
+                n
+                for n in ui_nodes
+                if n["kind"] == "ui_speech_bubble"
+                and str(n.get("id", "")) not in grid_col_ids
+                and (
+                    float((n.get("attrs") or {}).get("tail_score", 0.0)) >= 18.0
+                    or float((n.get("attrs") or {}).get("rim_score", 0.0)) >= 19.5
+                    or bool((n.get("attrs") or {}).get("promoted_sibling_bubble", False))
+                )
+            ]
+            if not confirmed_bubbles:
+                break
             for n in ui_nodes:
                 if n["kind"] != "ui_tile_3d":
                     continue

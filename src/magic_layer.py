@@ -680,7 +680,7 @@ def _build_text_masks(
             loaded = cv2.resize(loaded, (w, h), interpolation=cv2.INTER_NEAREST)
         stroke_mask = (loaded > 127).astype(np.uint8) * 255
 
-    k_rot_solid = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    k_rot_solid = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     k_rot_tight = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
     for item in texts:
@@ -5468,11 +5468,20 @@ def separate_slide_layers(
     solid_text_mask_3d = (
         cv2.dilate(
             solid_text_mask,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
             iterations=1,
         )
         if not has_base_surface
         else solid_text_mask
+    )
+    tight_text_mask_ui = (
+        cv2.dilate(
+            tight_text_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            iterations=1,
+        )
+        if not has_base_surface
+        else tight_text_mask
     )
 
     _UI_TIERS_EXACT_TXT = frozenset({"ui_glass_bar", "ui_speech_bubble", "ui_ribbon", "ui_tile_3d"})
@@ -5489,6 +5498,128 @@ def separate_slide_layers(
         if arr.shape[:2] == (sh, sw):
             return arr
         return cv2.resize(arr.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST)
+
+    def _build_bezel_lock_roi(
+        item_d: dict[str, Any],
+        roi_rgb_u8: np.ndarray,
+        roi_mask_u8: np.ndarray,
+        roi_txt_u8: np.ndarray | None,
+        rx1_: int,
+        ry1_: int,
+        base_photo_lock_roi: np.ndarray | None,
+    ) -> np.ndarray | None:
+        """이중 테두리 베젤(`is_double_rim` + `inner_bbox`) 및 액자 명판(`is_framed_plaque`)
+        외곽 프레임 띠를 `bezel_lock`으로 산출해 `photo_lock`에 OR-결합한다."""
+        sh_r, sw_r = roi_mask_u8.shape[:2]
+        obj_b = roi_mask_u8 > 127
+        bezel_lock = np.zeros((sh_r, sw_r), dtype=bool)
+
+        if bool(item_d.get("is_double_rim", False)):
+            ib = item_d.get("inner_bbox")
+            if isinstance(ib, (list, tuple)) and len(ib) >= 4:
+                ix, iy, iw, ih = [int(round(float(v))) for v in ib[:4]]
+                if iw > 2 and ih > 2:
+                    lx1 = max(0, min(sw_r, (ix + 1) - rx1_))
+                    ly1 = max(0, min(sh_r, (iy + 1) - ry1_))
+                    lx2 = max(0, min(sw_r, (ix + iw - 1) - rx1_))
+                    ly2 = max(0, min(sh_r, (iy + ih - 1) - ry1_))
+                    if lx2 > lx1 and ly2 > ly1:
+                        inner_rect_mask = np.zeros((sh_r, sw_r), dtype=bool)
+                        inner_rect_mask[ly1:ly2, lx1:lx2] = True
+                        bezel_lock |= obj_b & (~inner_rect_mask)
+
+        if bool(item_d.get("is_framed_plaque", False)):
+            inner_core = (
+                cv2.erode(
+                    obj_b.astype(np.uint8) * 255,
+                    cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)),
+                    borderType=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                > 127
+            )
+            if int(inner_core.sum()) >= 16:
+                outer_band = obj_b & (~inner_core)
+                core_ref = inner_core & (~(roi_txt_u8 > 127)) if roi_txt_u8 is not None else inner_core
+                if int(core_ref.sum()) < 16:
+                    core_ref = inner_core
+                roi_lab = cv2.cvtColor(roi_rgb_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+                core_lab_med = np.median(roi_lab[core_ref], axis=0)
+                de_core = np.linalg.norm(roi_lab - core_lab_med[None, None, :], axis=2)
+                bezel_lock |= outer_band & (de_core >= 18.0)
+
+        if base_photo_lock_roi is not None:
+            if not bezel_lock.any():
+                return base_photo_lock_roi
+            base_arr = np.asarray(base_photo_lock_roi)
+            if base_arr.ndim == 3:
+                base_arr = base_arr[:, :, 0]
+            if base_arr.shape[:2] != (sh_r, sw_r):
+                base_arr = cv2.resize(base_arr.astype(np.uint8), (sw_r, sh_r), interpolation=cv2.INTER_NEAREST)
+            base_b = (
+                base_arr.astype(bool)
+                if base_arr.dtype == np.bool_
+                else ((base_arr > 127) if int(base_arr.max()) > 1 else (base_arr > 0))
+            )
+            return (bezel_lock | base_b).astype(np.uint8) * 255
+        if bezel_lock.any():
+            return bezel_lock.astype(np.uint8) * 255
+        return None
+
+    def _resolve_fallback_masks(
+        erase_meta: dict[str, Any],
+        comb_txt_u8: np.ndarray,
+        shape_hw: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """허용 재질 폴백용 마스크 구성:
+        - `residual_mask`가 있으면 `residual_mask`(+3px, 7x7)에만 적용, 없으면 `comb_txt` 3x3 축소 팽창.
+        - `top_face_mask`가 있으면 `border_lock_mask = ~top_face_mask` 산출.
+        """
+        sh_r, sw_r = shape_hw
+        fb_extra_u8: np.ndarray | None = None
+        res_raw = erase_meta.get("residual_mask")
+        if res_raw is not None:
+            rm_arr = np.asarray(res_raw)
+            if rm_arr.size > 0:
+                if rm_arr.ndim == 3:
+                    rm_arr = rm_arr[:, :, 0]
+                if rm_arr.shape[:2] != (sh_r, sw_r):
+                    rm_arr = cv2.resize(rm_arr.astype(np.uint8), (sw_r, sh_r), interpolation=cv2.INTER_NEAREST)
+                rm_b = (
+                    rm_arr.astype(bool)
+                    if rm_arr.dtype == np.bool_
+                    else ((rm_arr > 127) if int(rm_arr.max()) > 1 else (rm_arr > 0))
+                )
+                if rm_b.any():
+                    fb_extra_u8 = cv2.dilate(
+                        rm_b.astype(np.uint8) * 255,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                        iterations=1,
+                    )
+        if fb_extra_u8 is None:
+            fb_extra_u8 = cv2.dilate(
+                comb_txt_u8,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                iterations=1,
+            )
+
+        border_lock_u8: np.ndarray | None = None
+        tf_raw = erase_meta.get("top_face_mask")
+        if tf_raw is not None:
+            tf_arr = np.asarray(tf_raw)
+            if tf_arr.size > 0:
+                if tf_arr.ndim == 3:
+                    tf_arr = tf_arr[:, :, 0]
+                if tf_arr.shape[:2] != (sh_r, sw_r):
+                    tf_arr = cv2.resize(tf_arr.astype(np.uint8), (sw_r, sh_r), interpolation=cv2.INTER_NEAREST)
+                tf_b = (
+                    tf_arr.astype(bool)
+                    if tf_arr.dtype == np.bool_
+                    else ((tf_arr > 127) if int(tf_arr.max()) > 1 else (tf_arr > 0))
+                )
+                border_lock_u8 = (~tf_b).astype(np.uint8) * 255
+
+        return fb_extra_u8, border_lock_u8
 
     def _resolve_quad_info_roi(qi_raw: Any, rx1_: int, ry1_: int) -> dict[str, Any] | None:
         if isinstance(qi_raw, dict):
@@ -5600,7 +5731,13 @@ def separate_slide_layers(
 
             has_txt_rm = bool(item.get("has_text_removed", False))
             mat_hint = str(item.get("material_type") or tier)
-            txt_src_mask = solid_text_mask if tier in _UI_TIERS_EXACT_TXT else solid_text_mask_3d
+            if tier in _UI_TIERS_EXACT_TXT:
+                if bool(item.get("is_double_rim", False)) or bool(item.get("is_framed_plaque", False)):
+                    txt_src_mask = tight_text_mask_ui
+                else:
+                    txt_src_mask = solid_text_mask
+            else:
+                txt_src_mask = solid_text_mask_3d
 
             if "precomputed_rgba" in item:
                 ox, oy = item["precomputed_origin"]
@@ -5632,6 +5769,15 @@ def separate_slide_layers(
                     if (not has_txt_rm) and (txt_ov >= 1 or wm_ov >= 1):
                         comb_txt = np.maximum(roi_txt, roi_wm)
                         item_photo_lock_roi = _slice_photo_lock_roi(item.get("photo_lock"), ry1, ry2, rx1, rx2)
+                        item_photo_lock_roi = _build_bezel_lock_roi(
+                            item,
+                            rgba_work[:sub_h, :sub_w, :3],
+                            obj_u8,
+                            comb_txt,
+                            rx1,
+                            ry1,
+                            item_photo_lock_roi,
+                        )
                         item_quad_info = _resolve_quad_info_roi(item.get("quad_info"), rx1, ry1)
                         cleaned_rgb, _erase_meta = erase_text_on_layer(
                             rgba_work[:sub_h, :sub_w, :3],
@@ -5646,47 +5792,51 @@ def separate_slide_layers(
                         _mat_norm = _MATERIAL_ALIASES.get(mat_hint.strip().lower(), mat_hint.strip().lower())
                         _is_forbid = (
                             bool(_erase_meta.get("is_lama_forbidden", False))
+                            or (str(_erase_meta.get("branch", "")) in ("A_matte_optical", "B_anisotropic_wood"))
                             or (_mat_norm in LAMA_FORBIDDEN_MATERIALS)
                             or (str(_erase_meta.get("material", "")) in LAMA_FORBIDDEN_MATERIALS)
                         )
-                        if (not _is_forbid) and (
-                            not bool(_erase_meta.get("zero_residual_ok", True))
-                            or int(_erase_meta.get("residual_final", 0)) > 0
-                        ):
-                            comb_extra = cv2.dilate(
-                                comb_txt,
-                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-                                iterations=1,
+                        if not _is_forbid:
+                            comb_extra, _fb_border_lock = _resolve_fallback_masks(
+                                _erase_meta, comb_txt, (sub_h, sub_w)
                             )
-                            in_extra = ((obj_u8 > 127) & (comb_extra > 127)).astype(np.uint8) * 255
-                            if amodal_clean_roi is not None:
-                                in_extra[amodal_clean_roi > 127] = 0
-                            if int((in_extra > 127).sum()) >= 10:
-                                cleaned_rgb = safe_hybrid_fallback(
-                                    cleaned_rgb,
-                                    in_extra,
-                                    obj_u8,
-                                    photo_lock=item_photo_lock_roi,
-                                    max_side=768,
-                                    feather_ksize=5,
+                            if (
+                                not bool(_erase_meta.get("zero_residual_ok", True))
+                                or int(_erase_meta.get("residual_final", 0)) > 0
+                            ):
+                                in_extra = ((obj_u8 > 127) & (comb_extra > 127)).astype(np.uint8) * 255
+                                if amodal_clean_roi is not None:
+                                    in_extra[amodal_clean_roi > 127] = 0
+                                if int((in_extra > 127).sum()) >= 10:
+                                    cleaned_rgb = safe_hybrid_fallback(
+                                        cleaned_rgb,
+                                        in_extra,
+                                        obj_u8,
+                                        border_lock_mask=_fb_border_lock,
+                                        photo_lock=item_photo_lock_roi,
+                                        max_side=768,
+                                        feather_ksize=5,
+                                    )
+                            # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거
+                            obj_inner = cv2.erode(obj_u8, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
+                            edge_txt_p = ((obj_u8 > 127) & (~obj_inner) & (comb_txt > 127)).astype(np.uint8) * 255
+                            if int((edge_txt_p > 127).sum()) >= 12:
+                                edge_txt_dil_p = cv2.dilate(
+                                    edge_txt_p, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
                                 )
-                        # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거
-                        obj_inner = cv2.erode(obj_u8, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
-                        edge_txt_p = ((obj_u8 > 127) & (~obj_inner) & (comb_txt > 127)).astype(np.uint8) * 255
-                        if int((edge_txt_p > 127).sum()) >= 12 and (not _is_forbid):
-                            edge_txt_dil_p = cv2.dilate(edge_txt_p, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-                            edge_in_p = ((obj_u8 > 127) & (edge_txt_dil_p > 127)).astype(np.uint8) * 255
-                            if amodal_clean_roi is not None:
-                                edge_in_p[amodal_clean_roi > 127] = 0
-                            if int((edge_in_p > 127).sum()) >= 12:
-                                cleaned_rgb = safe_hybrid_fallback(
-                                    cleaned_rgb,
-                                    edge_in_p,
-                                    obj_u8,
-                                    photo_lock=item_photo_lock_roi,
-                                    max_side=768,
-                                    feather_ksize=5,
-                                )
+                                edge_in_p = ((obj_u8 > 127) & (edge_txt_dil_p > 127)).astype(np.uint8) * 255
+                                if amodal_clean_roi is not None:
+                                    edge_in_p[amodal_clean_roi > 127] = 0
+                                if int((edge_in_p > 127).sum()) >= 12:
+                                    cleaned_rgb = safe_hybrid_fallback(
+                                        cleaned_rgb,
+                                        edge_in_p,
+                                        obj_u8,
+                                        border_lock_mask=_fb_border_lock,
+                                        photo_lock=item_photo_lock_roi,
+                                        max_side=768,
+                                        feather_ksize=5,
+                                    )
                         rgba_work[:sub_h, :sub_w, :3] = cleaned_rgb
                         has_txt_rm = True
                 cropped_rgba, bbox = _tight_crop_rgba(rgba_work, ox, oy, alpha_thr=12)
@@ -5723,6 +5873,15 @@ def separate_slide_layers(
                 if txt_ov >= 1 or wm_ov >= 1:
                     comb_txt = np.maximum(roi_txt, roi_wm)
                     item_photo_lock_roi = _slice_photo_lock_roi(item.get("photo_lock"), ry1, ry2, rx1, rx2)
+                    item_photo_lock_roi = _build_bezel_lock_roi(
+                        item,
+                        roi_rgb,
+                        roi_mask,
+                        comb_txt,
+                        rx1,
+                        ry1,
+                        item_photo_lock_roi,
+                    )
                     item_quad_info = _resolve_quad_info_roi(item.get("quad_info"), rx1, ry1)
                     roi_rgb, _erase_meta = erase_text_on_layer(
                         roi_rgb,
@@ -5737,47 +5896,51 @@ def separate_slide_layers(
                     _mat_norm = _MATERIAL_ALIASES.get(mat_hint.strip().lower(), mat_hint.strip().lower())
                     _is_forbid = (
                         bool(_erase_meta.get("is_lama_forbidden", False))
+                        or (str(_erase_meta.get("branch", "")) in ("A_matte_optical", "B_anisotropic_wood"))
                         or (_mat_norm in LAMA_FORBIDDEN_MATERIALS)
                         or (str(_erase_meta.get("material", "")) in LAMA_FORBIDDEN_MATERIALS)
                     )
-                    if (not _is_forbid) and (
-                        not bool(_erase_meta.get("zero_residual_ok", True))
-                        or int(_erase_meta.get("residual_final", 0)) > 0
-                    ):
-                        comb_extra = cv2.dilate(
-                            comb_txt,
-                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-                            iterations=1,
+                    if not _is_forbid:
+                        comb_extra, _fb_border_lock = _resolve_fallback_masks(
+                            _erase_meta, comb_txt, roi_mask.shape[:2]
                         )
-                        in_extra = ((roi_mask > 127) & (comb_extra > 127)).astype(np.uint8) * 255
-                        if amodal_clean_roi is not None:
-                            in_extra[amodal_clean_roi > 127] = 0
-                        if int((in_extra > 127).sum()) >= 10:
-                            roi_rgb = safe_hybrid_fallback(
-                                roi_rgb,
-                                in_extra,
-                                roi_mask,
-                                photo_lock=item_photo_lock_roi,
-                                max_side=768,
-                                feather_ksize=5,
+                        if (
+                            not bool(_erase_meta.get("zero_residual_ok", True))
+                            or int(_erase_meta.get("residual_final", 0)) > 0
+                        ):
+                            in_extra = ((roi_mask > 127) & (comb_extra > 127)).astype(np.uint8) * 255
+                            if amodal_clean_roi is not None:
+                                in_extra[amodal_clean_roi > 127] = 0
+                            if int((in_extra > 127).sum()) >= 10:
+                                roi_rgb = safe_hybrid_fallback(
+                                    roi_rgb,
+                                    in_extra,
+                                    roi_mask,
+                                    border_lock_mask=_fb_border_lock,
+                                    photo_lock=item_photo_lock_roi,
+                                    max_side=768,
+                                    feather_ksize=5,
+                                )
+                        # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거 (파란/초록 오염 0%!)
+                        roi_inner = cv2.erode(roi_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
+                        edge_txt = ((roi_mask > 127) & (~roi_inner) & (comb_txt > 127)).astype(np.uint8) * 255
+                        if int((edge_txt > 127).sum()) >= 12:
+                            edge_txt_dil = cv2.dilate(
+                                edge_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
                             )
-                    # 외곽 5px 경계(m_inner 바깥)에 겹친 텍스트 잔상까지 안전 폴백으로 완전 소거 (파란/초록 오염 0%!)
-                    roi_inner = cv2.erode(roi_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))) > 127
-                    edge_txt = ((roi_mask > 127) & (~roi_inner) & (comb_txt > 127)).astype(np.uint8) * 255
-                    if int((edge_txt > 127).sum()) >= 12 and (not _is_forbid):
-                        edge_txt_dil = cv2.dilate(edge_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-                        edge_in = ((roi_mask > 127) & (edge_txt_dil > 127)).astype(np.uint8) * 255
-                        if amodal_clean_roi is not None:
-                            edge_in[amodal_clean_roi > 127] = 0
-                        if int((edge_in > 127).sum()) >= 12:
-                            roi_rgb = safe_hybrid_fallback(
-                                roi_rgb,
-                                edge_in,
-                                roi_mask,
-                                photo_lock=item_photo_lock_roi,
-                                max_side=768,
-                                feather_ksize=5,
-                            )
+                            edge_in = ((roi_mask > 127) & (edge_txt_dil > 127)).astype(np.uint8) * 255
+                            if amodal_clean_roi is not None:
+                                edge_in[amodal_clean_roi > 127] = 0
+                            if int((edge_in > 127).sum()) >= 12:
+                                roi_rgb = safe_hybrid_fallback(
+                                    roi_rgb,
+                                    edge_in,
+                                    roi_mask,
+                                    border_lock_mask=_fb_border_lock,
+                                    photo_lock=item_photo_lock_roi,
+                                    max_side=768,
+                                    feather_ksize=5,
+                                )
                     has_txt_rm = True
 
                 # UI 도형이 정밀 해석적 SDF/AA `alpha_f`를 제공한 경우 그대로 보존
@@ -5989,6 +6152,83 @@ def separate_slide_layers(
             txt_dil = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)), iterations=1)
 
         bg_remove_mask = np.maximum(np.maximum(obj_dil, txt_dil), wm_dil)
+
+        # [s01_m01 L0 배경 슬리버 보조 안전망]
+        # 회전된 ui_tile_3d(|rotation_deg| >= 2.0) 외곽 4~22px 띠에서 타일 내부 대표색과 ΔE < 14.0 이면서
+        # 주변 책상과 ΔE >= 22.0 인 미추출 흰 종이 슬리버만 bg_remove_mask에 자동 병합해 배경 흰 띠 잔존 0% 보장
+        _margin_lab_pts = np.concatenate(
+            [
+                _bg_lab_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.02) : int(w * 0.05)].reshape(-1, 3),
+                _bg_lab_chk[int(h * 0.14) : int(h * 0.86), int(w * 0.95) : int(w * 0.98)].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        _margin_lab_ref = (
+            np.median(_margin_lab_pts, axis=0)
+            if _margin_lab_pts.size > 0
+            else np.array([128.0, 128.0, 128.0], dtype=np.float32)
+        )
+        for _rot_it in final_items:
+            if str(_rot_it.get("layer_tier", "")) != "ui_tile_3d":
+                continue
+            if abs(float(_rot_it.get("rotation_deg", 0.0) or 0.0)) < 2.0:
+                continue
+            _tm_raw = _rot_it.get("mask")
+            if _tm_raw is None or _tm_raw.shape[:2] != (h, w):
+                continue
+            _tys, _txs = np.where((_tm_raw > 127) & (all_objects_mask > 127))
+            if len(_txs) < 100:
+                continue
+            _spad = 48
+            _sx1 = max(0, int(_txs.min()) - _spad)
+            _sy1 = max(0, int(_tys.min()) - _spad)
+            _sx2 = min(w, int(_txs.max()) + _spad + 1)
+            _sy2 = min(h, int(_tys.max()) + _spad + 1)
+            _tile_roi_b = _tm_raw[_sy1:_sy2, _sx1:_sx2] > 127
+            _all_obj_roi_b = all_objects_mask[_sy1:_sy2, _sx1:_sx2] > 127
+            _txt_roi_b = solid_text_mask[_sy1:_sy2, _sx1:_sx2] > 127
+            _wm_roi_b = wm_mask[_sy1:_sy2, _sx1:_sx2] > 127
+            _roi_lab = _bg_lab_chk[_sy1:_sy2, _sx1:_sx2]
+
+            _tile_core = (
+                cv2.erode(
+                    _tile_roi_b.astype(np.uint8) * 255,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                    borderType=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                > 127
+            ) & (~_txt_roi_b)
+            if int(_tile_core.sum()) < 24:
+                _tile_core = _tile_roi_b & (~_txt_roi_b)
+            if int(_tile_core.sum()) < 16:
+                _tile_core = _tile_roi_b
+            _tile_lab_ref = np.median(_roi_lab[_tile_core], axis=0)
+
+            _dist_out = cv2.distanceTransform((~_tile_roi_b).astype(np.uint8), cv2.DIST_L2, 5)
+            _sliver_band = (_dist_out >= 4.0) & (_dist_out <= 22.0) & (~_all_obj_roi_b)
+            if not _sliver_band.any():
+                continue
+
+            _desk_ring = (_dist_out >= 26.0) & (_dist_out <= 44.0) & (~_all_obj_roi_b) & (~_txt_roi_b) & (~_wm_roi_b)
+            if int(_desk_ring.sum()) < 32:
+                _desk_ring = (_dist_out > 22.0) & (~_all_obj_roi_b) & (~_txt_roi_b) & (~_wm_roi_b)
+            _desk_lab_ref = (
+                np.median(_roi_lab[_desk_ring], axis=0) if int(_desk_ring.sum()) >= 32 else _margin_lab_ref
+            )
+
+            _de_tile = np.linalg.norm(_roi_lab - _tile_lab_ref[None, None, :], axis=2)
+            _de_desk = np.linalg.norm(_roi_lab - _desk_lab_ref[None, None, :], axis=2)
+            _sliver_cand = _sliver_band & (_de_tile < 14.0) & (_de_desk >= 22.0)
+            if int(_sliver_cand.sum()) >= 8:
+                _sliver_u8 = cv2.dilate(
+                    _sliver_cand.astype(np.uint8) * 255,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                    iterations=1,
+                )
+                bg_remove_mask[_sy1:_sy2, _sx1:_sx2] = np.maximum(
+                    bg_remove_mask[_sy1:_sy2, _sx1:_sx2], _sliver_u8
+                )
 
         # [안전 가드] 어떤 경우에도 (all_objects_mask | solid_text_mask | wm_mask)의 반경 35px(71x71) 팽창
         # 바깥 픽셀은 절대 제거 마스크에 포함되지 않도록 강제 클립! (공중 증발 물리적 0% 보장)

@@ -1090,6 +1090,90 @@ def _extract_line_features(
         ix, iy, iw, ih = attrs["ink_bbox"]
         ink_bbox = [cx0 + ix, cy0 + iy, iw, ih]
 
+        # [v6.8.0] 선두 단색 그래픽 아이콘 자동 분리 (_strip_leading_icon_from_line)
+        # RapidOCR이 카드 소제목 앞의 단색 픽토그램(빌딩·학사모·신전 등)을 텍스트 박스에 합쳐 검출할 때
+        # 아이콘이 text_mask.png에 의해 지워지고 텍스트가 좌편향되는 현상을 범용 기하·위상 증거로 차단한다.
+        leading_icon_cut_x: int | None = None
+        raw_txt_chk = str(item.get("text") or "").strip()
+        non_space_chars = [ch for ch in raw_txt_chk if not ch.isspace()]
+        if (
+            abs(angle_deg) < 2.5
+            and poly_h >= 20.0
+            and len(non_space_chars) >= 2
+            and not raw_txt_chk.startswith(("•", "·", "▪", "-", "*", "※", "○", "●", "■", "□"))
+        ):
+            ink_m_icon = (attrs.get("ink_mask") > 127).astype(np.uint8)
+            n_ic, lbl_ic, st_ic, _ = cv2.connectedComponentsWithStats(ink_m_icon, connectivity=8)
+            # 유효 CC 수집 후 x 구간 겹침/2px 이내 병합하여 문자/아이콘 클러스터 구성
+            cc_boxes = []
+            for cid in range(1, n_ic):
+                ca = int(st_ic[cid, cv2.CC_STAT_AREA])
+                if ca < 6:
+                    continue
+                ccx = int(st_ic[cid, cv2.CC_STAT_LEFT])
+                ccy = int(st_ic[cid, cv2.CC_STAT_TOP])
+                ccw = int(st_ic[cid, cv2.CC_STAT_WIDTH])
+                cch = int(st_ic[cid, cv2.CC_STAT_HEIGHT])
+                cc_boxes.append((ccx, ccx + ccw, ccy, ccy + cch, ca, [cid]))
+            cc_boxes.sort(key=lambda b: b[0])
+            clusters_x: list[list] = []
+            for b in cc_boxes:
+                if not clusters_x or b[0] > clusters_x[-1][1] + 2:
+                    clusters_x.append([b[0], b[1], b[2], b[3], b[4], list(b[5])])
+                else:
+                    prev = clusters_x[-1]
+                    prev[1] = max(prev[1], b[1])
+                    prev[2] = min(prev[2], b[2])
+                    prev[3] = max(prev[3], b[3])
+                    prev[4] += b[4]
+                    prev[5].extend(b[5])
+            if len(clusters_x) >= 2:
+                c0 = clusters_x[0]
+                c1 = clusters_x[1]
+                c0_w = c0[1] - c0[0]
+                c0_h = c0[3] - c0[2]
+                gap_01 = c1[0] - c0[1]
+                fill_0 = float(c0[4]) / float(max(1, c0_w * c0_h))
+                if (
+                    gap_01 >= max(4, int(round(0.16 * poly_h)))
+                    and 0.58 <= (c0_w / float(max(1, c0_h))) <= 1.55
+                    and c0_h >= 0.58 * poly_h
+                    and c0[4] >= 0.20 * c0_h * c0_h
+                ):
+                    # 위상 증거: 선두 클러스터 내부 닫힌 구멍(hole) 개수 >= 3 (빌딩 창문/복합 픽토그램 vs 한글 <= 2)
+                    c0_mask = np.isin(lbl_ic[c0[2] : c0[3], c0[0] : c0[1]], c0[5])
+                    c0_pad = np.pad(c0_mask, 1, mode="constant", constant_values=False)
+                    from scipy import ndimage as _ndi_ic
+                    c0_holes = _ndi_ic.binary_fill_holes(c0_pad) & (~c0_pad)
+                    n_h_ic, _, st_h_ic, _ = cv2.connectedComponentsWithStats(c0_holes.astype(np.uint8), connectivity=4)
+                    valid_holes = sum(1 for hid in range(1, n_h_ic) if int(st_h_ic[hid, cv2.CC_STAT_AREA]) >= 2)
+
+                    # 밀도+폭 보조 증거: 우측 클러스터 폭이 문자수 대비 정상 글자폭 + 선두 클러스터가 꽉 찬 대형 아이콘
+                    right_x1 = c1[0]
+                    right_x2 = clusters_x[-1][1]
+                    right_w = max(1, right_x2 - right_x1)
+                    char_h_est = max(12.0, float(np.median([cl[3] - cl[2] for cl in clusters_x[1:]])))
+                    expected_w = max(1.0, len(non_space_chars) * char_h_est * 0.85)
+                    width_ratio_ok = 0.55 <= (right_w / expected_w) <= 1.65
+                    dense_icon_ok = (
+                        fill_0 >= 0.48
+                        and c0_h >= 0.72 * poly_h
+                        and c0_w >= 0.80 * c0_h
+                        and width_ratio_ok
+                        and gap_01 >= max(6, int(round(0.22 * poly_h)))
+                    )
+                    if valid_holes >= 3 or dense_icon_ok:
+                        new_abs_x = cx0 + right_x1 - 1
+                        if new_abs_x > x + 6 and (x + w - new_abs_x) >= 14:
+                            leading_icon_cut_x = cx0 + right_x1 - 2
+                            x_shift = new_abs_x - x
+                            x = new_abs_x
+                            w = max(12, w - x_shift)
+                            poly_w = float(w)
+                            pts[:, 0] = np.maximum(pts[:, 0], float(new_abs_x))
+                            ink_bbox = [cx0 + right_x1, ink_bbox[1], max(8, right_x2 - right_x1), ink_bbox[3]]
+                            ink_w = min(float(ink_bbox[2]), poly_w * 0.98)
+
     # 2-Tier 인페인팅용 스트로크 마스크 추출 (저임계 inpaint_mask + 줄 크기별 적응형 팽창)
     mx0 = max(0, x - pad_x)
     my0 = max(0, y - pad_y)
@@ -1118,6 +1202,11 @@ def _extract_line_features(
     else:
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         local_mask = cv2.dilate(local_mask, k5, iterations=1)
+
+    if abs(angle_deg) < 2.5 and "leading_icon_cut_x" in locals() and leading_icon_cut_x is not None:
+        cut_col = max(0, min(local_mask.shape[1], int(leading_icon_cut_x - mx0)))
+        if cut_col > 0:
+            local_mask[:, :cut_col] = 0
 
     text_str = _postprocess_korean_spacing(item["text"])
     score_val = float(item["score"])

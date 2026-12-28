@@ -691,15 +691,15 @@ def enforce_zero_hole_alpha(
             m_ref_u8 = (m_bi_filled if m_bi_filled.any() else m_inst_solid).astype(np.uint8) * 255
             k_g25 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))
             k_g7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+            # [v6.8.0] 배경 링 샘플링 정화: 항상 (~m_inst_solid)를 AND 강제해 b_a≈0 동색 객체 자체 픽셀 오염 차단
             bg_ring_g = (
                 (cv2.dilate(m_ref_u8, k_g25) > 127)
                 & (~(cv2.dilate(m_ref_u8, k_g7) > 127))
+                & (~m_inst_solid)
                 & (b_a_f < 0.08)
             )
             if int(bg_ring_g.sum()) < 15:
                 bg_ring_g = (~m_inst_solid) & (b_a_f < 0.08)
-            if int(bg_ring_g.sum()) < 15:
-                bg_ring_g = b_a_f < 0.08
             if int(bg_ring_g.sum()) >= 15:
                 bg_lab_use = np.median(lab_roi_guard[bg_ring_g], axis=0).astype(np.float32)
 
@@ -714,18 +714,31 @@ def enforce_zero_hole_alpha(
             l_g = lab_roi_guard[:, :, 0]
             bg_l_val = float(bg_lab_use[0])
 
-            shadow_or_bg = (
-                (de_bg_g < 16.0)
-                | ((l_g < (bg_l_val - 8.0)) & (c_ab_g < 14.0) & (edge_mag_g < 18.0))
-            )
+            # [v6.8.0] shadow_or_bg 적용을 외곽 8px 경계 띠에만 엄격 한정(FastSAM 내부 코어 파먹힘 원천 차단!)
+            outer_8 = m_inst_solid & (~_border_aware_erode(m_inst_solid, 8, border_touch))
+            raw_shadow_bg = (
+                ((de_bg_g < 12.0) & (edge_mag_g < 12.0))
+                | ((l_g < (bg_l_val - 8.0)) & (c_ab_g < 14.0) & (edge_mag_g < 16.0))
+            ) & outer_8
+            # 외곽 경계(~m_inst_solid)에 직접 연결된 성분만 허용
+            if raw_shadow_bg.any():
+                ext_adj = (cv2.dilate((~m_inst_solid).astype(np.uint8) * 255, np.ones((3, 3), np.uint8)) > 127) & raw_shadow_bg
+                if ext_adj.any():
+                    n_sh, lbl_sh = cv2.connectedComponents(raw_shadow_bg.astype(np.uint8), connectivity=8)
+                    touch_ids = set(np.unique(lbl_sh[ext_adj]).tolist()) - {0}
+                    if touch_ids:
+                        shadow_or_bg = np.isin(lbl_sh, list(touch_ids))
 
     # -------------------------------------------------------------------------
     # BiRefNet 파먹힘(survival < 0.62) 0% 복원 vs 정상 FastSAM 내부 코어 보존 하한선
     # -------------------------------------------------------------------------
     if inst_solid_cnt > 0 and survival < 0.62:
         # BiRefNet이 흰 머그컵·하늘·원목 원판 등의 38% 이상을 파먹은 경우:
-        # 외부 투영 그림자/배경 삼각형(shadow_or_bg)은 강제 복원에서 제외하되, 내부 닫힌 구멍은 100% 유지!
+        # 외부 투영 그림자/배경 삼각형(shadow_or_bg)은 외곽 8px에서만 제외하되,
+        # 과침식 롤백 가드(< 88% 보존)로 동색 소품 본체(예: s03 원목 램프 받침대) 파먹힘을 0% 차단!
         m_inst_no_shadow = boundary_aware_fill_holes(m_inst_solid & (~shadow_or_bg), border_touch)
+        if int(m_inst_no_shadow.sum()) < int(round(inst_solid_cnt * 0.88)):
+            m_inst_no_shadow = m_inst_solid
         m_inst_keep = (m_inst_no_shadow | (h_all & (~v_true))) & (~v_true) & gate_b
         a_inst_floor = cv2.GaussianBlur(m_inst_keep.astype(np.float32), (5, 5), 0.0)
         if v_true.any():
@@ -864,6 +877,18 @@ def trim_cast_shadow_and_refine_contour(
         new_holes = fg_filled & (~fg_after) & fg_orig
         if new_holes.any():
             out_a[new_holes] = np.maximum(out_a[new_holes], a[new_holes])
+
+        # [v6.8.0] 외곽 경계 국소 오목 노치(톱니 결손 15~300px, 예: s03 칼날 아래) 자동 복원
+        k_close11 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        fg_closed = cv2.morphologyEx((out_a >= 0.35).astype(np.uint8) * 255, cv2.MORPH_CLOSE, k_close11) > 127
+        notch_cand = fg_closed & (~(out_a >= 0.35)) & fg_orig
+        if notch_cand.any():
+            n_nc, lbl_nc, st_nc, _ = cv2.connectedComponentsWithStats(notch_cand.astype(np.uint8), connectivity=8)
+            for cid in range(1, n_nc):
+                na = int(st_nc[cid, cv2.CC_STAT_AREA])
+                if 15 <= na <= 300:
+                    nm = lbl_nc == cid
+                    out_a[nm] = np.maximum(out_a[nm], a[nm])
 
     return np.clip(out_a, 0.0, 1.0).astype(np.float32)
 
