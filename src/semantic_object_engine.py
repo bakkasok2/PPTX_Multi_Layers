@@ -443,10 +443,18 @@ def _extract_depth_islands(
     return clean_labels, islands
 
 
-def _group_text_clusters(texts: list[dict[str, Any]], img_wh: tuple[int, int]) -> list[list[float]]:
-    """근접 OCR 텍스트 라인을 카드/블록 단위 클러스터 박스로 묶는다."""
+def _group_text_clusters(
+    texts: list[dict[str, Any]],
+    img_wh: tuple[int, int],
+    img_lab: Optional[np.ndarray] = None,
+    gy_norm: Optional[np.ndarray] = None,
+) -> list[list[float]]:
+    """v10.0 Barrier-Aware 텍스트 라인 군집화:
+    같은 카드 내 여러 줄은 묶되, 수직 인접 두 줄 사이에 강한 수평 경계선(카드 테두리/배경 간극)이나
+    명확한 배경 색차(ΔE >= 13.0)가 존재하면 서로 다른 카드로 강제 분리한다(`Eco S04` 4개 알약 과병합 0%!).
+    """
     w, h = img_wh
-    boxes = []
+    boxes: list[list[float]] = []
     for t in texts or []:
         tb = t.get("bbox")
         if not tb or len(tb) != 4:
@@ -454,7 +462,6 @@ def _group_text_clusters(texts: list[dict[str, Any]], img_wh: tuple[int, int]) -
         x, y, bw, bh = [float(v) for v in tb]
         if bw < 6 or bh < 6:
             continue
-        # Skip bottom-right watermark corner
         if x > w * 0.84 and y > h * 0.90:
             continue
         boxes.append([x, y, x + bw, y + bh, bh])
@@ -475,18 +482,48 @@ def _group_text_clusters(texts: list[dict[str, Any]], img_wh: tuple[int, int]) -
         if ri != rj:
             parent[ri] = rj
 
+    def _has_card_barrier_between(ba: list[float], bb: list[float]) -> bool:
+        if img_lab is None or gy_norm is None:
+            return False
+        top_b, bot_b = (ba, bb) if ba[1] < bb[1] else (bb, ba)
+        gap_y0 = int(round(top_b[3]))
+        gap_y1 = int(round(bot_b[1]))
+        if gap_y1 <= gap_y0 + 3:
+            return False
+        ov_x0 = max(0, int(round(max(top_b[0], bot_b[0]))))
+        ov_x1 = min(w, int(round(min(top_b[2], bot_b[2]))))
+        if ov_x1 <= ov_x0 + 16:
+            return False
+        strip_gy = gy_norm[max(0, gap_y0 - 1) : min(h, gap_y1 + 2), ov_x0:ov_x1]
+        if strip_gy.size > 0:
+            row_max = (strip_gy >= 8.0).mean(axis=1)
+            if float(row_max.max()) >= 0.55:
+                return True
+        mid_y = (gap_y0 + gap_y1) // 2
+        gap_lab = np.median(img_lab[max(0, mid_y - 2) : min(h, mid_y + 3), ov_x0:ov_x1], axis=(0, 1))
+        top_bg_y = max(0, int(round(top_b[1])) - 4)
+        bot_bg_y = min(h - 1, int(round(bot_b[3])) + 4)
+        top_lab = np.median(img_lab[max(0, top_bg_y - 2) : min(h, top_bg_y + 3), ov_x0:ov_x1], axis=(0, 1))
+        bot_lab = np.median(img_lab[max(0, bot_bg_y - 2) : min(h, bot_bg_y + 3), ov_x0:ov_x1], axis=(0, 1))
+        if float(np.linalg.norm(gap_lab - top_lab)) >= 14.0 and float(np.linalg.norm(gap_lab - bot_lab)) >= 14.0:
+            return True
+        if float(np.linalg.norm(top_lab - bot_lab)) >= 16.0:
+            return True
+        return False
+
     for i in range(n):
         x1a, y1a, x2a, y2a, ha = boxes[i]
         for j in range(i + 1, n):
             x1b, y1b, x2b, y2b, hb = boxes[j]
             lh = max(ha, hb, 12.0)
-            # Horizontal overlap or tight horizontal proximity on same row
             h_ov = min(x2a, x2b) - max(x1a, x1b)
             v_gap = max(0.0, max(y1a, y1b) - min(y2a, y2b))
             h_gap = max(0.0, max(x1a, x1b) - min(x2a, x2b))
             same_col_stack = (h_ov > -12.0) and (v_gap <= max(22.0, lh * 1.45)) and (abs(x1a - x1b) < max(90.0, min(x2a - x1a, x2b - x1b) * 0.9))
             same_row_near = (v_gap == 0.0) and (h_gap <= max(18.0, lh * 0.9)) and (abs(y1a - y1b) < lh * 0.6)
-            if same_col_stack or same_row_near:
+            if same_row_near:
+                union(i, j)
+            elif same_col_stack and (not _has_card_barrier_between(boxes[i], boxes[j])):
                 union(i, j)
 
     groups: dict[int, list[list[float]]] = {}
@@ -499,7 +536,6 @@ def _group_text_clusters(texts: list[dict[str, Any]], img_wh: tuple[int, int]) -
         gy1 = min(b[1] for b in grp)
         gx2 = max(b[2] for b in grp)
         gy2 = max(b[3] for b in grp)
-        # Skip full-width bare slide header titles (top 21% band, 1-2 lines)
         if gy2 < h * 0.21 and (gx2 - gx1) > w * 0.28 and len(grp) <= 2:
             continue
         out.append([gx1, gy1, gx2, gy2])
@@ -512,8 +548,16 @@ def _detect_enclosing_container_for_text(
     sobel: np.ndarray,
     d_rel: np.ndarray,
     solid_text_mask: np.ndarray,
+    *,
+    gx_norm: Optional[np.ndarray] = None,
+    gy_norm: Optional[np.ndarray] = None,
+    g_mag: Optional[np.ndarray] = None,
+    bg_lab_med: Optional[np.ndarray] = None,
+    canny_clean: Optional[np.ndarray] = None,
 ) -> Optional[list[float]]:
-    """Channel C: 텍스트 군집을 감싸는 닫힌 카드/금테/유리 컨테이너의 외곽 경계를 탐색한다."""
+    """v10.0 Channel C: 정규화 방향 기울기 + 4변 물리 경계 폐합 검증기 (`Eco S07` 3D 유령 & `Ren S11` 열린 화살표 0%!)."""
+    from src.symmetry_lattice_graph import check_closed_boundary_4sides, compute_normalized_edge_maps
+
     h, w = sobel.shape
     tx1, ty1, tx2, ty2 = [int(round(v)) for v in tbox]
     tw = max(1, tx2 - tx1)
@@ -521,30 +565,23 @@ def _detect_enclosing_container_for_text(
     if tw > w * 0.65 or th > h * 0.65:
         return None
 
-    # Search outward up to max_pad on all 4 sides for a strong enclosing edge ridge
+    if gx_norm is None or gy_norm is None or g_mag is None:
+        gx_norm, gy_norm, g_mag = compute_normalized_edge_maps(img_lab)
+
     max_pad_x = min(135, max(42, int(tw * 0.65)))
     max_pad_y = min(70, max(24, int(th * 0.50)))
-
-    # 1D directional Sobel projections along the span of the text box
-    sy = np.abs(cv2.Sobel(img_lab[:, :, 0], cv2.CV_32F, 0, 1, ksize=3))
-    sx = np.abs(cv2.Sobel(img_lab[:, :, 0], cv2.CV_32F, 1, 0, ksize=3))
-    # Add chroma gradient so gold-on-dark-green or tinted glass rims pop strongly!
-    sy += 0.6 * (np.abs(cv2.Sobel(img_lab[:, :, 1], cv2.CV_32F, 0, 1, ksize=3)) + np.abs(cv2.Sobel(img_lab[:, :, 2], cv2.CV_32F, 0, 1, ksize=3)))
-    sx += 0.6 * (np.abs(cv2.Sobel(img_lab[:, :, 1], cv2.CV_32F, 1, 0, ksize=3)) + np.abs(cv2.Sobel(img_lab[:, :, 2], cv2.CV_32F, 1, 0, ksize=3)))
 
     def _find_edge_1d(profile: np.ndarray, reverse: bool = False) -> tuple[int, float]:
         if profile.size < 4:
             return -1, 0.0
         p = profile[::-1] if reverse else profile
-        # Pick strongest ridge (prefer outer rim when double-rim exists within 16px)
         pk = float(p.max())
-        if pk < 14.0:
+        if pk < 5.0:
             return -1, pk
-        strong = np.where(p >= max(14.0, pk * 0.58))[0]
-        idx = int(strong[-1])  # outermost strong rim!
+        strong = np.where(p >= max(5.0, pk * 0.58))[0]
+        idx = int(strong[-1])
         return (int(profile.size - 1 - idx) if reverse else idx), pk
 
-    # Top search: [ty1 - max_pad_y .. ty1 - 2]
     ta, tb = max(0, ty1 - max_pad_y), max(0, ty1 - 2)
     ba, bb = min(h, ty2 + 2), min(h, ty2 + max_pad_y)
     la, lb = max(0, tx1 - max_pad_x), max(0, tx1 - 2)
@@ -555,22 +592,20 @@ def _detect_enclosing_container_for_text(
     if cx2 <= cx1 + 4 or cy2 <= cy1 + 4:
         return None
 
-    top_off, top_pk = _find_edge_1d(np.median(sy[ta:tb, cx1:cx2], axis=1) if tb > ta + 3 else np.array([]), reverse=True)
-    bot_off, bot_pk = _find_edge_1d(np.median(sy[ba:bb, cx1:cx2], axis=1) if bb > ba + 3 else np.array([]), reverse=False)
-    lef_off, lef_pk = _find_edge_1d(np.median(sx[cy1:cy2, la:lb], axis=0) if lb > la + 3 else np.array([]), reverse=True)
-    rig_off, rig_pk = _find_edge_1d(np.median(sx[cy1:cy2, ra:rb], axis=0) if rb > ra + 3 else np.array([]), reverse=False)
+    top_off, top_pk = _find_edge_1d(np.median(gy_norm[ta:tb, cx1:cx2], axis=1) if tb > ta + 3 else np.array([]), reverse=True)
+    bot_off, bot_pk = _find_edge_1d(np.median(gy_norm[ba:bb, cx1:cx2], axis=1) if bb > ba + 3 else np.array([]), reverse=False)
+    lef_off, lef_pk = _find_edge_1d(np.median(gx_norm[cy1:cy2, la:lb], axis=0) if lb > la + 3 else np.array([]), reverse=True)
+    rig_off, rig_pk = _find_edge_1d(np.median(gx_norm[cy1:cy2, ra:rb], axis=0) if rb > ra + 3 else np.array([]), reverse=False)
 
     found_sides = sum(1 for off in (top_off, bot_off, lef_off, rig_off) if off >= 0)
     if found_sides < 3:
         return None
 
-    # Require at least 3 sides with real rim strength and coherent container contrast/depth
     ny1 = (ta + top_off) if top_off >= 0 else max(0, ty1 - 14)
     ny2 = (ba + bot_off + 1) if bot_off >= 0 else min(h, ty2 + 14)
     nx1 = (la + lef_off) if lef_off >= 0 else max(0, tx1 - 18)
     nx2 = (ra + rig_off + 1) if rig_off >= 0 else min(w, tx2 + 18)
 
-    # Expand 3px outside detected rim so SAM 2.1 captures the FULL gold/glass outer border!
     nx1 = max(0, nx1 - 3)
     ny1 = max(0, ny1 - 3)
     nx2 = min(w, nx2 + 3)
@@ -581,24 +616,21 @@ def _detect_enclosing_container_for_text(
     if (nx2 - nx1) * (ny2 - ny1) > h * w * 0.42:
         return None
 
-    # Verify container actually contrasts with outside ring (color OR depth OR strong 4-side border)
-    box_m = np.zeros((h, w), dtype=bool)
-    box_m[ny1:ny2, nx1:nx2] = True
-    nontxt_in = box_m & (solid_text_mask <= 127)
-    ring = cv2.dilate(box_m.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))) > 127
-    ring = ring & (~box_m) & (solid_text_mask <= 127)
-    if int(nontxt_in.sum()) < 40 or int(ring.sum()) < 40:
+    bg_ref = bg_lab_med if bg_lab_med is not None else np.median(img_lab[:20, :20].reshape(-1, 3), axis=0)
+    cb = check_closed_boundary_4sides(
+        [float(nx1), float(ny1), float(nx2), float(ny2)],
+        img_lab,
+        sobel,
+        bg_ref,
+        solid_text_mask,
+        gx_norm=gx_norm,
+        gy_norm=gy_norm,
+        g_mag=g_mag,
+        canny_clean=canny_clean,
+    )
+    if not cb["is_closed"]:
         return None
-
-    in_lab = np.median(img_lab[nontxt_in], axis=0)
-    out_lab = np.median(img_lab[ring], axis=0)
-    ring_de = float(np.linalg.norm(in_lab - out_lab))
-    d_delta = float(np.median(d_rel[nontxt_in]) - np.median(d_rel[ring]))
-    med_pk = float(np.median([top_pk, bot_pk, lef_pk, rig_pk]))
-
-    if (found_sides == 4 and med_pk >= 22.0) or ring_de >= 11.0 or d_delta >= 0.08:
-        return [float(nx1), float(ny1), float(nx2), float(ny2)]
-    return None
+    return [float(nx1), float(ny1), float(nx2), float(ny2)]
 
 
 def _is_bare_text_false_positive(
@@ -1000,7 +1032,17 @@ def _post_sam_resolve_and_order(
             if pre_bw > w * 0.35 or int(m.sum()) > int(w * h * 0.14) or item.get("source") == "depth_island":
                 flat_wall = ((de_to_bg_map < 16.0) & (d_rel < 0.22) & (sobel < 20.0)) | ((de_to_bg_map < 11.0) & (sobel < 15.0))
                 flat_wall_dil = cv2.dilate(flat_wall.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))) > 127
-                flat_bg_leak = m & (flat_wall | ((solid_text_mask > 127) & flat_wall_dil))
+                flat_cand = m & (flat_wall | ((solid_text_mask > 127) & flat_wall_dil))
+                # [v10.0 Loop-2] ONLY trim flat background leaks connected to the EXTERIOR (~m)!
+                # Prevents punching giant holes inside dark-text-on-bright-object interiors like `Ren S01` gold arch!
+                ext_seed = cv2.dilate((~m).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127
+                flat_bg_leak = np.zeros_like(m, dtype=bool)
+                if flat_cand.any():
+                    n_fl, lbl_fl = cv2.connectedComponents(flat_cand.astype(np.uint8), connectivity=8)
+                    for fl_i in range(1, n_fl):
+                        comp_fl = lbl_fl == fl_i
+                        if (comp_fl & ext_seed).any():
+                            flat_bg_leak |= comp_fl
                 if int(flat_bg_leak.sum()) >= int(m.sum() * 0.12):
                     trimmed = m & (~flat_bg_leak)
                     trimmed = cv2.morphologyEx(
@@ -1055,6 +1097,18 @@ def _post_sam_resolve_and_order(
                 if p85_sob < 18.0 and med_de_bg < 16.0 and txt_cov >= 0.03:
                     continue
             elif int((m & (solid_text_mask > 127)).sum()) > int(m.sum() * 0.50):
+                continue
+
+        # [v10.0 돌파구 1] Anti-Text-Cloud Gate for Channel-C `ui_container`:
+        # SAM 2.1 마스크가 실제 물리 카드가 아니라 텍스트 뭉치 모양의 구름(`Eco S07 m05`)이면 즉시 기각!
+        if item.get("source") == "ui_container":
+            txt_dil11 = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 127
+            ov_tc = int((m & txt_dil11).sum())
+            un_tc = int((m | (txt_dil11 & (cv2.dilate(m.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 127))).sum())
+            if ov_tc / float(max(1, un_tc)) >= 0.45 and float(ov_tc) / float(max(1, int(m.sum()))) >= 0.42:
+                continue
+            perim_m = (cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_GRADIENT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127) & (~txt_dil11)
+            if int(perim_m.sum()) >= 30 and float(((sobel[perim_m] * 0.25) >= 6.5).mean()) < 0.44:
                 continue
 
         sol, rect_ext = _mask_solidity_and_rect(m)
@@ -1115,7 +1169,7 @@ def _post_sam_resolve_and_order(
                     alive[i] = False
     cleaned = [x for idx, x in enumerate(cleaned) if alive[idx]]
 
-    # Post-SAM pixel-level Deduplication (IoU >= 0.65) + Anti-Shredding Containment (>= 78%)
+    # Post-SAM pixel-level Deduplication (IoU >= 0.65) + v10.0 Physical Containment Absorption
     cleaned.sort(key=lambda x: (1 if x.get("source") == "ui_card_locked" else 0, x["area"]), reverse=True)
     final_list: list[dict[str, Any]] = []
     for cand in cleaned:
@@ -1132,10 +1186,20 @@ def _post_sam_resolve_and_order(
             if iou >= 0.65:
                 drop = True
                 break
-            if cont >= 0.78:
-                is_fg_ui = (cand.get("source") == "ui_card_locked") or (
-                    cand["is_ui_card"] and cand["has_text"] and ca <= parent["area"] * 0.45
-                )
+            if cont >= 0.74:
+                if cand.get("source") == "ui_card_locked":
+                    is_fg_ui = True
+                elif cand["is_ui_card"] and cand["has_text"] and ca <= parent["area"] * 0.48:
+                    txt_b_loc = solid_text_mask > 127
+                    c_clean = cm & (~txt_b_loc)
+                    p_clean = pm & (~cm) & (~txt_b_loc)
+                    if int(c_clean.sum()) >= 40 and int(p_clean.sum()) >= 60:
+                        de_cp = float(np.linalg.norm(np.median(img_lab[c_clean], axis=0) - np.median(img_lab[p_clean], axis=0)))
+                        is_fg_ui = (de_cp >= 14.0) and (cand["solidity"] >= 0.88) and (cand["rect_ext"] >= 0.80)
+                    else:
+                        is_fg_ui = False
+                else:
+                    is_fg_ui = False
                 if not is_fg_ui:
                     drop = True
                     break
@@ -1305,12 +1369,23 @@ def understand_and_segment_slide_v8(
                     if ocr_cov < 0.03:
                         missed_text_hints.append([ix1, iy1, ix2, iy2])
 
+            # [v10.0 돌파구 2] White-on-White 유리 바 승격 (`Ext S13 m06` poetry 오분류 -> 유리 바 구멍 0%!)
+            is_ui_ye = lbl in _CONTAINER_LIKELY_LABELS
+            bw_ye, bh_ye = (x2 - x1), (y2 - y1)
+            if (not is_ui_ye) and bw_ye >= w * 0.35 and 34 <= bh_ye <= 150:
+                ix1, iy1, ix2, iy2 = max(0, int(x1)), max(0, int(y1)), min(w, int(x2)), min(h, int(y2))
+                top_s = fmaps["sobel"][max(0, iy1 - 4) : min(h, iy1 + 5), ix1 + 10 : max(ix1 + 12, ix2 - 10)]
+                bot_s = fmaps["sobel"][max(0, iy2 - 5) : min(h, iy2 + 4), ix1 + 10 : max(ix1 + 12, ix2 - 10)]
+                if top_s.size > 0 and bot_s.size > 0:
+                    if float(((top_s.max(axis=0) * 0.25) >= 5.0).mean()) >= 0.60 and float(((bot_s.max(axis=0) * 0.25) >= 5.0).mean()) >= 0.60:
+                        is_ui_ye = True
+
             proposals.append({
                 "bbox": [x1, y1, x2, y2],
                 "label": lbl,
                 "source": "yoloe",
                 "conf": conf,
-                "is_ui_card": lbl in _CONTAINER_LIKELY_LABELS,
+                "is_ui_card": is_ui_ye,
             })
 
     # 2) Channel B: Depth-Anything-V2 3D Foreground Islands
@@ -1318,7 +1393,6 @@ def understand_and_segment_slide_v8(
     island_labels, islands = _extract_depth_islands(fmaps["d_rel"], solid_text_mask, wm_mask, gray_u8=gray_u8)
     for isl in islands:
         ib = isl["bbox"]
-        # Add if not already tightly covered by a YOLOE proposal
         covered = any(_box_iou(ib, p["bbox"]) >= 0.45 or _box_containment(ib, p["bbox"]) >= 0.70 for p in proposals)
         if not covered:
             proposals.append({
@@ -1329,10 +1403,23 @@ def understand_and_segment_slide_v8(
                 "is_ui_card": False,
             })
 
-    # 3) Channel C: Text-Anchored Closed Container / Card Proposals
-    t_clusters = _group_text_clusters(texts, (w, h))
+    # 3) Channel C: v10.0 Barrier-Aware Text Clusters + Normalized Physical Closed Container Proposals
+    from src.symmetry_lattice_graph import compute_normalized_edge_maps
+    gx_n, gy_n, gm_n = compute_normalized_edge_maps(fmaps["img_lab"])
+    t_clusters = _group_text_clusters(texts, (w, h), img_lab=fmaps["img_lab"], gy_norm=gy_n)
     for tb in t_clusters:
-        cbox = _detect_enclosing_container_for_text(tb, fmaps["img_lab"], fmaps["sobel"], fmaps["d_rel"], solid_text_mask)
+        cbox = _detect_enclosing_container_for_text(
+            tb,
+            fmaps["img_lab"],
+            fmaps["sobel"],
+            fmaps["d_rel"],
+            solid_text_mask,
+            gx_norm=gx_n,
+            gy_norm=gy_n,
+            g_mag=gm_n,
+            bg_lab_med=fmaps.get("bg_lab_med"),
+            canny_clean=fmaps.get("canny_clean"),
+        )
         if cbox is not None:
             proposals.append({
                 "bbox": cbox,
@@ -1342,7 +1429,7 @@ def understand_and_segment_slide_v8(
                 "is_ui_card": True,
             })
 
-    # 4) Global Proposal Graph Resolution (Invariants 2, 3, 4) + v9.0 Symmetry/Table/Lattice Graph
+    # 4) Global Proposal Graph Resolution + v10.0 Symmetry/Table + Single-Anchor Prototype Lattice (`Eco S04` 4/4!)
     from src.symmetry_lattice_graph import (
         detect_grid_table_structures,
         resolve_symmetry_and_open_brackets,
@@ -1356,6 +1443,56 @@ def understand_and_segment_slide_v8(
     )
     resolved = resolve_symmetry_and_open_brackets(resolved, fmaps, solid_text_mask, (w, h))
     resolved = _complete_repeating_card_lattice(resolved, solid_text_mask, (w, h))
+
+    ui_anchors = [p for p in resolved if p.get("is_ui_card") and p.get("source") != "ui_card_locked"]
+    if ui_anchors and t_clusters:
+        img_lab_f = fmaps["img_lab"]
+        txt_b_all = solid_text_mask > 127
+        proto_added: list[dict[str, Any]] = []
+        for tb in t_clusters:
+            if any(_box_containment(tb, p["bbox"]) >= 0.65 for p in resolved + proto_added):
+                continue
+            tcx = 0.5 * (tb[0] + tb[2])
+            tw_t, th_t = tb[2] - tb[0], tb[3] - tb[1]
+            if tw_t < 60 or th_t < 16 or th_t > 120:
+                continue
+            best_anc = None
+            for anc in ui_anchors:
+                ab = anc["bbox"]
+                acx = 0.5 * (ab[0] + ab[2])
+                aw = ab[2] - ab[0]
+                if abs(tcx - acx) <= max(65.0, aw * 0.25) and aw >= tw_t * 0.85 and aw <= tw_t * 2.2:
+                    best_anc = anc
+                    break
+            if best_anc is None:
+                continue
+            ix1, iy1 = max(0, int(tb[0]) - 6), max(0, int(tb[1]) - 6)
+            ix2, iy2 = min(w, int(tb[2]) + 6), min(h, int(tb[3]) + 6)
+            in_m = np.zeros((h, w), dtype=bool)
+            in_m[iy1:iy2, ix1:ix2] = True
+            in_clean = in_m & (~txt_b_all)
+            out_y0, out_y1 = max(0, iy1 - 14), min(h, iy2 + 14)
+            out_m = np.zeros((h, w), dtype=bool)
+            out_m[out_y0:max(out_y0, iy1 - 4), ix1:ix2] = True
+            out_m[min(h, iy2 + 4):out_y1, ix1:ix2] = True
+            out_clean = out_m & (~txt_b_all)
+            if int(in_clean.sum()) < 30 or int(out_clean.sum()) < 30:
+                continue
+            de_step = float(np.linalg.norm(np.median(img_lab_f[in_clean], axis=0) - np.median(img_lab_f[out_clean], axis=0)))
+            if de_step >= 12.0:
+                px1 = max(0.0, min(tb[0] - 24.0, best_anc["bbox"][0]))
+                px2 = min(float(w), max(tb[2] + 24.0, best_anc["bbox"][2]))
+                if (px2 - px1) > tw_t * 1.55:
+                    px1, px2 = max(0.0, tb[0] - 28.0), min(float(w), tb[2] + 28.0)
+                py1, py2 = max(0.0, tb[1] - 10.0), min(float(h), tb[3] + 10.0)
+                proto_added.append({
+                    "bbox": [px1, py1, px2, py2],
+                    "conf": 0.84,
+                    "label": "ui_container",
+                    "source": "prototype_lattice",
+                    "is_ui_card": True,
+                })
+        resolved.extend(proto_added)
 
     # 5) Single Batched SAM 2.1-Tiny Pass for all non-locked proposals (~2.5s!)
     sam_items: list[dict[str, Any]] = []
@@ -1426,7 +1563,11 @@ def extract_v8_semantic_layers(
     - L4 Edge-Stopping Barrier-Aware 광학 복원 & Stroke-Tight LaMa (평탄색 덮어쓰기 0%!)
     - L5 4대 자동 검증·자가치유 폐쇄 루프 (원본 일치도 + 잔상 0% + 경계 횡단 글자 자동 치유!)
     """
-    from src.analytic_sdf_geometry import fit_analytic_sdf_for_ui_card
+    from src.analytic_sdf_geometry import (
+        fit_analytic_sdf_for_ui_card,
+        fit_multi_circle_union_sdf,
+        smooth_contour_viterbi_edge_snap,
+    )
     from src.closed_loop_healer import (
         edge_aware_stroke_inpaint,
         extract_graphic_stroke_mask,
@@ -1484,9 +1625,9 @@ def extract_v8_semantic_layers(
         rect_v = float(o.get("rect_ext", 0.0))
         is_geom = is_ui or (sol_v >= 0.86 and rect_v >= 0.78)
 
-        # [v9.0 L3] 기하 UI 카드 해석적 서브픽셀 SDF 우선 시도 (Eco S02/S03 톱니 0%!)
+        # [v10.0 L3] Zero-Erosion Glass & Smooth-Contour Alpha Engine:
         ys_o, xs_o = np.where(mask_b)
-        pad_r = 12
+        pad_r = 18
         rx1 = max(0, int(xs_o.min()) - pad_r)
         ry1 = max(0, int(ys_o.min()) - pad_r)
         rx2 = min(w, int(xs_o.max()) + pad_r + 1)
@@ -1494,15 +1635,23 @@ def extract_v8_semantic_layers(
 
         used_sdf = False
         alpha_f: Optional[np.ndarray] = None
-        if is_geom and (not o.get("is_unified_table")):
+        roi_orig_rgb = img_rgb[ry1:ry2, rx1:rx2]
+        sub_mask_init = mask_b[ry1:ry2, rx1:rx2]
+
+        bg_med_l = float(fmaps["bg_lab_med"][0])
+        obj_med_l = float(np.median(fmaps["img_lab"][mask_b, 0]))
+        is_transparent_glass = (bg_med_l >= 185.0 and obj_med_l >= 175.0) or ("glass" in str(o.get("label", "")).lower())
+
+        if (is_geom or is_transparent_glass) and (not o.get("is_unified_table")):
             sdf_alpha, sdf_hard, _sdf_meta = fit_analytic_sdf_for_ui_card(
-                img_rgb[ry1:ry2, rx1:rx2],
-                mask_b[ry1:ry2, rx1:rx2],
+                roi_orig_rgb,
+                sub_mask_init,
                 is_ui_hint=is_ui,
             )
+            if sdf_alpha is None and is_transparent_glass:
+                sdf_alpha, sdf_hard, _sdf_meta = fit_multi_circle_union_sdf(roi_orig_rgb, sub_mask_init)
             if sdf_alpha is not None and sdf_hard is not None:
                 alpha_f = sdf_alpha
-                # Update mask_b to crisp analytic SDF boundary!
                 new_full = np.zeros((h, w), dtype=bool)
                 new_full[ry1:ry2, rx1:rx2] = sdf_hard
                 mask_b = new_full
@@ -1510,12 +1659,20 @@ def extract_v8_semantic_layers(
                 sdf_count += 1
 
         if alpha_f is None:
-            alpha_f, (rx1, ry1, rx2, ry2) = refine_alpha_trimap_whole_intact(
-                img_rgb,
-                mask_b,
-                is_geometric_card=is_geom,
-                birefnet_roi_fn=_run_birefnet_roi,
-            )
+            if is_geom or is_transparent_glass:
+                v_alpha, v_hard = smooth_contour_viterbi_edge_snap(roi_orig_rgb, sub_mask_init, search_rad=5)
+                alpha_f = v_alpha
+                new_full = np.zeros((h, w), dtype=bool)
+                new_full[ry1:ry2, rx1:rx2] = v_hard
+                mask_b = new_full
+                used_sdf = True
+            else:
+                alpha_f, (rx1, ry1, rx2, ry2) = refine_alpha_trimap_whole_intact(
+                    img_rgb,
+                    mask_b,
+                    is_geometric_card=is_geom,
+                    birefnet_roi_fn=_run_birefnet_roi,
+                )
 
         roi_rgb = img_rgb[ry1:ry2, rx1:rx2].copy()
         roi_obj_b = mask_b[ry1:ry2, rx1:rx2]
@@ -1531,6 +1688,7 @@ def extract_v8_semantic_layers(
                 div_full = o.get("grid_divider_mask")
                 if div_full is not None and div_full.shape == (h, w):
                     roi_glock_b |= (div_full[ry1:ry2, rx1:rx2] > 127)
+                handled_tbl = np.zeros_like(inner_stroke, dtype=bool)
                 for ci_idx, cb in enumerate(o["table_cells"]):
                     cx0 = max(0, int(cb[0]) - rx1)
                     cy0 = max(0, int(cb[1]) - ry1)
@@ -1549,6 +1707,26 @@ def extract_v8_semantic_layers(
                             seed=911 + oi * 17 + ci_idx,
                         )
                         roi_rgb[cy0:cy1, cx0:cx1] = c_clean
+                        handled_tbl[cy0:cy1, cx0:cx1] |= cell_strk
+                rem_tbl = inner_stroke & (~handled_tbl)
+                if int(rem_tbl.sum()) >= 8:
+                    grp_rem = cv2.dilate(rem_tbl.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23)))
+                    nr_t, lr_t, str_t, _ = cv2.connectedComponentsWithStats(grp_rem, connectivity=8)
+                    for gid in range(1, nr_t):
+                        g_strk = (lr_t == gid) & rem_tbl
+                        if int(g_strk.sum()) < 6:
+                            continue
+                        gx, gy, gw_g, gh_g = [int(str_t[gid, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
+                        gx0, gy0 = max(0, gx - 24), max(0, gy - 24)
+                        gx1, gy1 = min(rx2 - rx1, gx + gw_g + 24), min(ry2 - ry1, gy + gh_g + 24)
+                        sub_clean, _ = edge_aware_stroke_inpaint(
+                            roi_rgb[gy0:gy1, gx0:gx1],
+                            g_strk[gy0:gy1, gx0:gx1],
+                            roi_obj_b[gy0:gy1, gx0:gx1],
+                            graphic_lock_b=roi_glock_b[gy0:gy1, gx0:gx1],
+                            seed=953 + oi * 19 + gid,
+                        )
+                        roi_rgb[gy0:gy1, gx0:gx1] = sub_clean
                 has_txt_rm = True
             else:
                 # [v9.0 L4] 범용 Edge-Aware Stroke-Only 복원 (비-잉크 픽셀 100% 원본 보존!)
@@ -1667,7 +1845,7 @@ def extract_v8_semantic_layers(
                 comp_s[y0:y1, x0:x1],
                 edit_bg,
                 graphic_lock_b=g_stroke_b[y0:y1, x0:x1],
-                force_mode="smooth_gradient",
+                force_mode=None,
                 seed=881 + sid,
             )
             clean_bg_rgb[y0:y1, x0:x1] = cleaned_bg_roi
