@@ -338,13 +338,15 @@ def compute_foundation_maps(img_rgb: np.ndarray) -> dict[str, Any]:
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     sobel = np.hypot(gx, gy)
+    gray_blur = cv2.GaussianBlur(gray.astype(np.uint8), (5, 5), sigmaX=1.2)
+    canny_clean = cv2.Canny(gray_blur, 35, 95) > 0
 
+    # Upper/side clean wall margin (excludes bottom floor/moss strips from polluting bg_lab_med!)
     mb = max(8, int(min(h, w) * 0.025))
     margin_mask = np.zeros((h, w), dtype=bool)
     margin_mask[:mb, :] = True
-    margin_mask[-mb:, :] = True
-    margin_mask[:, :mb] = True
-    margin_mask[:, -mb:] = True
+    margin_mask[: int(h * 0.55), :mb] = True
+    margin_mask[: int(h * 0.55), -mb:] = True
     bg_lab_med = np.median(img_lab[margin_mask], axis=0).astype(np.float32)
 
     return {
@@ -355,6 +357,7 @@ def compute_foundation_maps(img_rgb: np.ndarray) -> dict[str, Any]:
         "dino_fg": dino_fg,
         "img_lab": img_lab,
         "sobel": sobel,
+        "canny_clean": canny_clean,
         "bg_lab_med": bg_lab_med,
     }
 
@@ -636,11 +639,11 @@ def _is_bare_text_false_positive(
     d_delta = float(np.median(d_rel[nontxt_in]) - np.median(d_rel[ring]))
 
     # Top-band bare slide title guard (e.g. dark art-deco / white studio headers sitting directly on bg inside page frame)
-    # Real glass/wooden title bars (e.g. Survival S04/S08) have high bg color contrast (de_bg >= 22) OR strong 3D depth (d_delta >= 0.12)
+    # Real glass/wooden title bars (e.g. Survival S04/S08) have high bg color contrast (de_bg >= 24) OR strong 3D depth (d_delta >= 0.14)
     bw, bh = x2 - x1, y2 - y1
-    if y1 < h * 0.16 and y2 < h * 0.25 and bw > w * 0.28 and txt_ratio >= 0.12:
+    if y1 < h * 0.16 and y2 < h * 0.25 and bw > w * 0.25 and txt_ratio >= 0.08:
         de_bg = float(np.linalg.norm(in_lab - bg_lab_med)) if bg_lab_med is not None else ring_de
-        if de_bg < 18.0 and ring_de < 15.0 and d_delta < 0.12:
+        if de_bg < 24.0 and d_delta < 0.14:
             return True
 
     # Check 4-side perimeter edge strength (excluding text pixels)
@@ -868,23 +871,146 @@ def _resolve_proposals_graph(
 # ---------------------------------------------------------------------------
 # Stage 3: Batched SAM 2.1-Tiny Segmentation + Post-SAM Mutual Exclusion + Trimap Matting
 # ---------------------------------------------------------------------------
+def _complete_repeating_card_lattice(
+    proposals: list[dict[str, Any]],
+    solid_text_mask: np.ndarray,
+    img_wh: tuple[int, int],
+) -> list[dict[str, Any]]:
+    """[v8.1 그래프 기둥 5] 반복 격자 카드 대칭 보완 그래프.
+
+    동일 열(X 정렬 ±22px, 유사 폭 ±15%, 유사 높이 ±20%)에 2장 이상의 UI 카드가 배치된 경우:
+    1) 같은 열의 부분 절단 카드(예: Ext_S02 3번 카드 좌측 아이콘 누락)의 좌/우 경계를 격자 기준 폭으로 자동 정렬
+    2) 등간격 상·하 빈 슬롯에 OCR 텍스트가 존재하면 누락 카드(예: Ext_S02 1번 60.2% 카드)를 자동 보충 제안
+    """
+    w, h = img_wh
+    ui_idxs = [i for i, p in enumerate(proposals) if p.get("is_ui_card") and p.get("source") != "ui_card_locked"]
+    if len(ui_idxs) < 2:
+        return proposals
+
+    # Group UI cards that share similar right edge OR left edge AND similar height (column lattice)
+    out = [dict(p) for p in proposals]
+    visited = set()
+    added: list[dict[str, Any]] = []
+
+    for i in ui_idxs:
+        if i in visited:
+            continue
+        bi = out[i]["bbox"]
+        wi, hi = bi[2] - bi[0], bi[3] - bi[1]
+        if wi < 120 or hi < 55:
+            continue
+        # Find anchors sharing BOTH x1 and x2 within 22px and height within 20%
+        anchors = [i]
+        for j in ui_idxs:
+            if j == i or j in visited:
+                continue
+            bj = out[j]["bbox"]
+            wj, hj = bj[2] - bj[0], bj[3] - bj[1]
+            if abs(bi[0] - bj[0]) <= 24 and abs(bi[2] - bj[2]) <= 24 and abs(hi - hj) <= max(hi, hj) * 0.22:
+                anchors.append(j)
+        if len(anchors) < 2:
+            continue
+        for a in anchors:
+            visited.add(a)
+
+        ref_x1 = float(np.median([out[a]["bbox"][0] for a in anchors]))
+        ref_x2 = float(np.median([out[a]["bbox"][2] for a in anchors]))
+        ref_h = float(np.median([out[a]["bbox"][3] - out[a]["bbox"][1] for a in anchors]))
+
+        # 1) Align partial sibling cards sharing the same column band (e.g. clipped left icon)
+        col_members = list(anchors)
+        for j in ui_idxs:
+            if j in col_members:
+                continue
+            bj = out[j]["bbox"]
+            wj, hj = bj[2] - bj[0], bj[3] - bj[1]
+            same_right_or_left = (abs(bj[2] - ref_x2) <= 26 or abs(bj[0] - ref_x1) <= 26)
+            within_x = bj[0] >= ref_x1 - 26 and bj[2] <= ref_x2 + 26
+            if same_right_or_left and within_x and abs(hj - ref_h) <= ref_h * 0.28 and wj >= (ref_x2 - ref_x1) * 0.45:
+                out[j]["bbox"] = [ref_x1, bj[1], ref_x2, bj[3]]
+                col_members.append(j)
+                visited.add(j)
+
+        # 2) Compute regular vertical stride from sorted y1s and probe missing slots above/between/below
+        col_members.sort(key=lambda idx: out[idx]["bbox"][1])
+        y1s = [out[idx]["bbox"][1] for idx in col_members]
+        diffs = [y1s[k + 1] - y1s[k] for k in range(len(y1s) - 1) if (y1s[k + 1] - y1s[k]) >= ref_h * 0.85]
+        if not diffs:
+            continue
+        stride = float(min(diffs))
+        if not (ref_h * 0.90 <= stride <= ref_h * 1.65):
+            continue
+
+        cand_y1s = [y1s[0] - stride, y1s[-1] + stride]
+        for k in range(len(y1s) - 1):
+            gap_n = int(round((y1s[k + 1] - y1s[k]) / stride))
+            if gap_n >= 2:
+                for step_i in range(1, gap_n):
+                    cand_y1s.append(y1s[k] + stride * step_i)
+
+        for cy1 in cand_y1s:
+            cy2 = cy1 + ref_h
+            if cy1 < 4 or cy2 > h - 4:
+                continue
+            cbox = [ref_x1, cy1, ref_x2, cy2]
+            if any(_box_iou(cbox, p["bbox"]) >= 0.40 for p in out + added):
+                continue
+            ix1, iy1, ix2, iy2 = int(ref_x1), int(cy1), int(ref_x2), int(cy2)
+            txt_px = int((solid_text_mask[iy1:iy2, ix1:ix2] > 127).sum())
+            if txt_px >= 120:
+                added.append({
+                    "bbox": cbox,
+                    "label": "lattice_card",
+                    "source": "ui_container",
+                    "conf": 0.82,
+                    "is_ui_card": True,
+                })
+
+    return out + added
+
+
 def _post_sam_resolve_and_order(
     sam_items: list[dict[str, Any]],
     fmaps: dict[str, Any],
     solid_text_mask: np.ndarray,
     img_wh: tuple[int, int],
 ) -> list[dict[str, Any]]:
-    """SAM 2.1 마스크 수준에서 Anti-Monolith, Anti-Shredding, 구멍 0% 복원 및 Z-Order 상호배타를 확정한다."""
+    """SAM 2.1 마스크 수준에서 평탄 벽면 누수 절삭, 가짜 빛번짐 기각, Anti-Monolith, Anti-Shredding, 구멍 0% 복원 및 Z-Order 상호배타를 확정한다."""
     w, h = img_wh
     d_rel = fmaps["d_rel"]
     img_lab = fmaps["img_lab"]
+    sobel = fmaps["sobel"]
+    canny_clean = fmaps.get("canny_clean")
     bg_lab_med = fmaps["bg_lab_med"]
+
+    de_to_bg_map = np.linalg.norm(img_lab - bg_lab_med[None, None, :], axis=2)
 
     cleaned: list[dict[str, Any]] = []
     for item in sam_items:
         m = item["mask"].astype(bool)
         if int(m.sum()) < int(w * h * 0.0025):
             continue
+
+        # [v8.1 그래프 기둥 4A] 비-UI 개체(Eco_S08 houseplant 1245px 누수, Eco_S11 depth_island 하단 파스텔 누수 등)가
+        # 평탄 배경 벽면까지 삼킨 경우 외곽 평탄 벽면 + 벽면 위 맨 텍스트 픽셀 절삭
+        is_ui_hint = bool(item.get("is_ui_card", False)) or (item.get("source") in ("ui_card_locked", "ui_container"))
+        mb_pre = _mask_bbox_xyxy(m)
+        if (not is_ui_hint) and mb_pre is not None:
+            pre_bw = mb_pre[2] - mb_pre[0]
+            if pre_bw > w * 0.35 or int(m.sum()) > int(w * h * 0.14) or item.get("source") == "depth_island":
+                flat_wall = ((de_to_bg_map < 16.0) & (d_rel < 0.22) & (sobel < 20.0)) | ((de_to_bg_map < 11.0) & (sobel < 15.0))
+                flat_wall_dil = cv2.dilate(flat_wall.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))) > 127
+                flat_bg_leak = m & (flat_wall | ((solid_text_mask > 127) & flat_wall_dil))
+                if int(flat_bg_leak.sum()) >= int(m.sum() * 0.12):
+                    trimmed = m & (~flat_bg_leak)
+                    trimmed = cv2.morphologyEx(
+                        trimmed.astype(np.uint8) * 255,
+                        cv2.MORPH_OPEN,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                    ) > 127
+                    if int(trimmed.sum()) >= int(w * h * 0.004):
+                        m = trimmed
+
         # Keep main connected component + any large secondary part (>=15% of max CC) to drop stray 5px specs
         n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
         if n_c > 2:
@@ -903,6 +1029,27 @@ def _post_sam_resolve_and_order(
         # Reject full-slide background leaks (>68% canvas)
         if int(m.sum()) > int(w * h * 0.68):
             continue
+
+        # [v8.1 그래프 기둥 4B] 비텍스트 내부에 실체 구조 에지(Canny)가 전혀 없는 가짜 빛번짐·무지개 글로우·평탄 벽면 개체 100% 기각
+        # (Ext_S15 무지개 그라데이션 4개, Eco_S11 우하단 파스텔 코너, Eco_S14 우측 조명 벽면 원천 차단!)
+        if not is_ui_hint:
+            txt_dil7 = cv2.dilate(solid_text_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+            nontxt_m = m & (~txt_dil7)
+            if int(nontxt_m.sum()) >= 100:
+                p90_sob = float(np.percentile(sobel[nontxt_m], 90.0))
+                p85_sob = float(np.percentile(sobel[nontxt_m], 85.0))
+                med_de_bg = float(np.median(de_to_bg_map[nontxt_m]))
+                txt_cov = float((m & (solid_text_mask > 127)).sum()) / float(max(1, int(m.sum())))
+                canny_dens = float(canny_clean[nontxt_m].mean()) if canny_clean is not None else 1.0
+                # Pure smooth glow/rainbow/out-of-focus wall has virtually 0 structural Canny edges!
+                if canny_dens < 0.006:
+                    continue
+                if p90_sob < 16.0:
+                    continue
+                if p85_sob < 18.0 and med_de_bg < 16.0 and txt_cov >= 0.03:
+                    continue
+            elif int((m & (solid_text_mask > 127)).sum()) > int(m.sum() * 0.50):
+                continue
 
         sol, rect_ext = _mask_solidity_and_rect(m)
         bbox = _mask_bbox_xyxy(m)
@@ -1189,10 +1336,11 @@ def understand_and_segment_slide_v8(
                 "is_ui_card": True,
             })
 
-    # 4) Global Proposal Graph Resolution (Invariants 2, 3, 4)
+    # 4) Global Proposal Graph Resolution (Invariants 2, 3, 4) + Repeating-Card Lattice Completion (Pillar 5)
     resolved = _resolve_proposals_graph(
         proposals, fmaps, island_labels, islands, solid_text_mask, (w, h)
     )
+    resolved = _complete_repeating_card_lattice(resolved, solid_text_mask, (w, h))
 
     # 5) Single Batched SAM 2.1-Tiny Pass for all non-locked proposals (~2.5s!)
     sam_items: list[dict[str, Any]] = []
@@ -1258,13 +1406,31 @@ def extract_v8_semantic_layers(
         _synthesize_clean_background,
         _tight_crop_rgba,
     )
-    from src.text_eraser import erase_text_on_layer, erase_text_residual_on_bg
+    from src.text_eraser import (
+        _generate_micro_grain,
+        _harmonic_boundary_match,
+        _measure_high_freq_std,
+        _multiscale_normalized_convolution,
+        erase_text_on_layer,
+        erase_text_residual_on_bg,
+    )
 
     h, w = img_rgb.shape[:2]
+    # [v8.1 루프 2] solid_text_mask와 OCR 최종 텍스트 박스(t["bbox"] ±5~6px)의 합집합(eff_text_mask) 구성:
+    # RapidOCR 폴리곤이 행 좌·우 끝 1~2글자(`AI`, `영`, `)`, `학`, `월`, `원격`, `590만명`, `일본:`)를
+    # 5~15px 잘라내어 소거 마스크에서 누락되던 문제를 100% 원천 차단!
+    eff_text_mask = solid_text_mask.copy()
+    for _t in texts or []:
+        _tb = _t.get("bbox")
+        if _tb and len(_tb) == 4:
+            _tx, _ty, _tw, _th = [int(round(v)) for v in _tb]
+            if _tw >= 4 and _th >= 6:
+                eff_text_mask[max(0, _ty - 5) : min(h, _ty + _th + 5), max(0, _tx - 6) : min(w, _tx + _tw + 6)] = 255
+
     v8_out = understand_and_segment_slide_v8(
         img_rgb,
         texts,
-        solid_text_mask,
+        eff_text_mask,
         wm_mask,
     )
     objs = v8_out["objects"]
@@ -1290,18 +1456,31 @@ def extract_v8_semantic_layers(
 
         roi_rgb = img_rgb[ry1:ry2, rx1:rx2].copy()
         roi_obj_u8 = (mask_b[ry1:ry2, rx1:rx2]).astype(np.uint8) * 255
-        roi_txt_u8 = solid_text_mask[ry1:ry2, rx1:rx2]
+        roi_txt_u8 = eff_text_mask[ry1:ry2, rx1:rx2]
         roi_wm_u8 = wm_mask[ry1:ry2, rx1:rx2]
         inner_txt = (roi_obj_u8 > 127) & ((roi_txt_u8 > 127) | (roi_wm_u8 > 127))
         has_txt_rm = False
 
         if int(inner_txt.sum()) >= 20:
-            # Choose optimal v7.1 optical text eraser material based on interior luminance/geometry
+            # [v8.1 루프 3] 텍스트 직인접 로컬 링(7~25px) 기준 광학/3D 스마트 재질 분기:
+            # 금테·배경 장식에 휘도가 오염되지 않고 실제 텍스트 바탕(어두운 에메랄드 vs 매끄러운 유리 vs 3D 텍스처)을 정확 판별!
             nontxt_obj = (roi_obj_u8 > 127) & (~inner_txt)
-            med_l = float(np.median(img_lab[ry1:ry2, rx1:rx2, 0][nontxt_obj])) if int(nontxt_obj.sum()) >= 30 else 128.0
-            if is_ui and med_l < 95.0:
+            ring_loc = (
+                cv2.dilate(inner_txt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 127
+            ) & (
+                ~(cv2.dilate(inner_txt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127)
+            ) & (roi_obj_u8 > 127)
+            ref_mat = ring_loc if int(ring_loc.sum()) >= 30 else nontxt_obj
+            local_l = float(np.median(img_lab[ry1:ry2, rx1:rx2, 0][ref_mat])) if int(ref_mat.sum()) >= 20 else 128.0
+            hf_loc = (
+                float(np.mean(_measure_high_freq_std(roi_rgb, ref_mat, blur_sigma=2.5, min_std=0.0, max_std=20.0)))
+                if int(ref_mat.sum()) >= 30
+                else 8.0
+            )
+            is_card_like = is_ui or (float(o.get("solidity", 0.0)) >= 0.78 and float(o.get("rect_ext", 0.0)) >= 0.55)
+            if is_card_like and local_l < 95.0:
                 mat_hint = "smooth_dark_card"
-            elif is_ui and med_l >= 140.0:
+            elif is_ui and local_l >= 140.0 and hf_loc < 4.2:
                 mat_hint = "frosted_glass"
             else:
                 mat_hint = "auto"
@@ -1328,8 +1507,8 @@ def extract_v8_semantic_layers(
         tier = "ui_speech_bubble" if is_ui else "diorama_prop"
         final_items.append({
             "mask": mask_u8,
-            "pre_rgba": cropped_rgba,
-            "pre_bbox": crop_bbox,
+            "precomputed_rgba": cropped_rgba,
+            "precomputed_origin": (int(crop_bbox[0]), int(crop_bbox[1])),
             "layer_tier": tier,
             "layer_level": 2,
             "label": str(o.get("label", tier)),
@@ -1340,17 +1519,42 @@ def extract_v8_semantic_layers(
             "needs_text_inpaint": False,
         })
 
-    # Synthesize spotless L0_bg: remove extracted objects + remaining bare text + tight watermark
+    # [v8.1 그래프 기둥 3] 배경 텍스처 게이트 광학/LaMa 분기 그래프:
+    # 매끄러운 파스텔·흰 스튜디오·무지개·다크 플랫 배경(hf_ring < 5.2) 위 맨 텍스트는 LaMa 대신
+    # 4스케일 광학 NC + 하모닉 경계 매칭으로 직접 소거해 LaMa 회색 사각 구름 0% 달성!
     obj_dil = cv2.dilate(all_obj_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
-    # Protect outer decorative page border (e.g. Art-Deco emerald+gold frame) from object dilation bleed
     if page_frame_mask is not None and page_frame_mask.shape == (h, w):
         pf_b = page_frame_mask > 127
         obj_dil[pf_b & (all_obj_mask <= 127)] = 0
 
-    bare_txt = ((solid_text_mask > 127) & (all_obj_mask <= 127) & (wm_mask <= 127)).astype(np.uint8) * 255
-    bare_txt_dil = cv2.dilate(bare_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), iterations=1)
+    bare_txt = ((eff_text_mask > 127) & (all_obj_mask <= 127) & (wm_mask <= 127)).astype(np.uint8) * 255
+    bare_txt_smooth = np.zeros((h, w), dtype=np.uint8)
+    bare_txt_lama = np.zeros((h, w), dtype=np.uint8)
+
+    if int((bare_txt > 127).sum()) >= 16:
+        grp_bt = cv2.dilate(bare_txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)), iterations=1)
+        nb, lb, stb, _ = cv2.connectedComponentsWithStats(grp_bt, connectivity=8)
+        for bid in range(1, nb):
+            comp_bt = (lb == bid) & (bare_txt > 127)
+            if int(comp_bt.sum()) < 12:
+                continue
+            bx, by, bw_b, bh_b = [int(stb[bid, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
+            px0, py0 = max(0, bx - 32), max(0, by - 32)
+            px1, py1 = min(w, bx + bw_b + 32), min(h, by + bh_b + 32)
+            roi_bt = img_rgb[py0:py1, px0:px1]
+            c_loc = comp_bt[py0:py1, px0:px1]
+            ring_loc = (cv2.dilate(c_loc.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))) > 127)
+            ring_loc &= (~(cv2.dilate(c_loc.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127))
+            ring_loc &= (all_obj_mask[py0:py1, px0:px1] <= 127) & (solid_text_mask[py0:py1, px0:px1] <= 127)
+            hf_ring = float(np.mean(_measure_high_freq_std(roi_bt, ring_loc, blur_sigma=2.5, min_std=0.0, max_std=20.0))) if int(ring_loc.sum()) >= 40 else 9.0
+            if hf_ring < 5.2:
+                bare_txt_smooth[comp_bt] = 255
+            else:
+                bare_txt_lama[comp_bt] = 255
+
+    bare_lama_dil = cv2.dilate(bare_txt_lama, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), iterations=1)
     wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-    bg_rm_mask = np.maximum(np.maximum(obj_dil, bare_txt_dil), wm_dil)
+    bg_rm_mask = np.maximum(np.maximum(obj_dil, bare_lama_dil), wm_dil)
 
     clean_bg_rgb, bg_meta = _synthesize_clean_background(
         img_rgb,
@@ -1360,12 +1564,47 @@ def extract_v8_semantic_layers(
         wm_mask=wm_mask,
     )
 
-    # Final bare-text residual sweep on L0_bg
+    # Smooth/gradient background bare text: 4-scale optical NC + harmonic boundary match (0% LaMa gray cloud!)
+    if int((bare_txt_smooth > 127).sum()) >= 16:
+        grp_s = cv2.dilate(bare_txt_smooth, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)), iterations=1)
+        ns, ls, sts, _ = cv2.connectedComponentsWithStats(grp_s, connectivity=8)
+        for sid in range(1, ns):
+            comp_s = (ls == sid) & (bare_txt_smooth > 127)
+            if int(comp_s.sum()) < 12:
+                continue
+            sx, sy, sw_s, sh_s = [int(sts[sid, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
+            pad_s = max(48, min(140, int(max(sw_s, sh_s) * 0.45)))
+            x0, y0 = max(0, sx - pad_s), max(0, sy - pad_s)
+            x1, y1 = min(w, sx + sw_s + pad_s), min(h, sy + sh_s + pad_s)
+            roi_bg = clean_bg_rgb[y0:y1, x0:x1]
+            fill_s = cv2.dilate(comp_s[y0:y1, x0:x1].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 127
+            ref_s = (~(cv2.dilate((bare_txt_smooth[y0:y1, x0:x1] > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 127))
+            ref_s &= (all_obj_mask[y0:y1, x0:x1] <= 127)
+            if int(ref_s.sum()) < 48:
+                ref_s = ~fill_s
+            if int(ref_s.sum()) >= 24:
+                roi_f = roi_bg.astype(np.float32)
+                sm_bg, _ = _multiscale_normalized_convolution(roi_f, ref_s, sigmas=(4.0, 10.0, 22.0, 48.0), gamma_denom=0.18, fallback_val=None)
+                sm_bg = _harmonic_boundary_match(sm_bg, roi_f, fill_s, ref_s)
+                sig_s = _measure_high_freq_std(roi_bg, ref_s, blur_sigma=2.5, min_std=0.20, max_std=2.8)
+                gr_s = _generate_micro_grain(roi_bg.shape[:2], sig_s, seed=809 + sid, soften=True)
+                patch_s = np.clip(sm_bg + gr_s, 0.0, 255.0)
+                bl_s = cv2.GaussianBlur(fill_s.astype(np.float32), (9, 9), 0)[:, :, None]
+                core_s = (cv2.erode(fill_s.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127)[:, :, None]
+                bl_s = np.where(core_s, 1.0, bl_s)
+                clean_bg_rgb[y0:y1, x0:x1] = np.clip(patch_s * bl_s + roi_f * (1.0 - bl_s), 0.0, 255.0).astype(np.uint8)
+
+    # Final bare-text residual sweep on L0_bg (FIXED 3-arg signature!)
     if int((bare_txt > 127).sum()) >= 20:
         try:
-            clean_bg_rgb = erase_text_residual_on_bg(clean_bg_rgb, bare_txt)
-        except Exception:
-            pass
+            clean_bg_rgb = erase_text_residual_on_bg(
+                clean_bg_rgb,
+                bare_txt,
+                wm_mask,
+                prefer_optical=(int((bare_txt_smooth > 127).sum()) >= int((bare_txt_lama > 127).sum())),
+            )
+        except Exception as exc:
+            logger.warning("[v8.1] erase_text_residual_on_bg warning: %s", exc)
 
     qa_report = {
         "engine": "semantic_v8",

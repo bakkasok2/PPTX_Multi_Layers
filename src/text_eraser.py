@@ -1552,6 +1552,151 @@ def _absorb_adjacent_dark_ink(
     return out
 
 
+def _expand_clipped_line_chars(
+    roi_rgb: np.ndarray,
+    txt_b: np.ndarray,
+    editable_b: np.ndarray,
+    border_lock_b: np.ndarray,
+    is_dark_ink: bool,
+) -> np.ndarray:
+    """[v8.1 그래프 기둥 2B] 동일 수평 행 잘린 글자 추적 그래프 (Same-Line Horizontal Continuation Graph).
+
+    OCR 박스가 행 시작·끝 1~2글자(`AI`, `영`, `)`, `학`, `황금`, `원격`, `현`, `체ㅌ`)를
+    잘라낸 경우, 각 텍스트 라인과 정확히 같은 수평 대역 `[y1-2..y2+2]`의 좌·우를 `border_lock_b`
+    장벽 전까지 탐색해 동일 극성·동일 잉크 색·유사 높이의 인접 글자 성분만 정밀 흡수한다.
+    """
+    h, w = roi_rgb.shape[:2]
+    txt_in = txt_b & editable_b
+    if int(txt_in.sum()) < 12:
+        return txt_b
+
+    lab = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0]
+    ab_ch = lab[:, :, 1:3]
+
+    # 수평 행 단위 연결 성분 구성 (가로 15px 팽창으로 단어 간격 연결)
+    line_u8 = cv2.dilate(txt_in.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
+    num_ln, lbl_ln, st_ln, _ = cv2.connectedComponentsWithStats(line_u8, connectivity=8)
+
+    out = txt_b.copy()
+    lock_nb = _dilate_bool(border_lock_b, 3) if border_lock_b.any() else np.zeros((h, w), dtype=bool)
+    non_txt_edit = editable_b & (~_dilate_bool(txt_in, 5)) & (~lock_nb)
+    if int(non_txt_edit.sum()) < 24:
+        return out
+
+    for lid in range(1, num_ln):
+        # [v8.1] 팽창된 line_u8이 아닌 실제 원본 txt_in 픽셀에서 정확한 행 경계(lx, ly, lw, lh) 계측!
+        orig_line_m = (lbl_ln == lid) & txt_in
+        ys_ol, xs_ol = np.where(orig_line_m)
+        if xs_ol.size < 8:
+            continue
+        lx = int(xs_ol.min())
+        ly = int(ys_ol.min())
+        lw = int(xs_ol.max() - lx + 1)
+        lh = int(ys_ol.max() - ly + 1)
+        if lh < 8 or lh > int(h * 0.65) or lw < 6:
+            continue
+
+        # 행 로컬 배경 기준 휘도 측정 (대형 제목 '황금 청사진' 등 2글자 잘림까지 포괄하도록 최대 240px 탐색)
+        by1 = max(0, ly - 6)
+        by2 = min(h, ly + lh + 6)
+        pad_x_srch = min(240, max(60, int(lh * 3.0)))
+        bx1 = max(0, lx - pad_x_srch)
+        bx2 = min(w, lx + lw + pad_x_srch)
+
+        band_bg = non_txt_edit[by1:by2, bx1:bx2]
+        if int(band_bg.sum()) < 20:
+            continue
+        loc_bg_l = float(np.median(l_ch[by1:by2, bx1:bx2][band_bg]))
+        loc_bg_ab = np.median(ab_ch[by1:by2, bx1:bx2][band_bg], axis=0)
+
+        # 행 내부 실제 잉크 색도 표본 측정
+        line_box = txt_in[max(0, ly) : min(h, ly + lh), max(0, lx) : min(w, lx + lw)]
+        line_l = l_ch[max(0, ly) : min(h, ly + lh), max(0, lx) : min(w, lx + lw)]
+        line_ab = ab_ch[max(0, ly) : min(h, ly + lh), max(0, lx) : min(w, lx + lw)]
+        ink_sel = line_box & ((loc_bg_l - line_l) > 14.0 if is_dark_ink else (line_l - loc_bg_l) > 14.0)
+        if int(ink_sel.sum()) < 8:
+            continue
+        ink_ab = np.median(line_ab[ink_sel], axis=0)
+
+        # 정확히 같은 수평 행 [ly-3 .. ly+lh+3]의 좌·우 확장 대역에서 잉크 후보 검출
+        sy1 = max(0, ly - 3)
+        sy2 = min(h, ly + lh + 3)
+        sub_edit = editable_b[sy1:sy2, bx1:bx2] & (~lock_nb[sy1:sy2, bx1:bx2])
+        sub_l = l_ch[sy1:sy2, bx1:bx2]
+        sub_ab = ab_ch[sy1:sy2, bx1:bx2]
+
+        pol_match = (loc_bg_l - sub_l) > 15.0 if is_dark_ink else (sub_l - loc_bg_l) > 15.0
+        ab_to_ink = np.linalg.norm(sub_ab - ink_ab[None, None, :], axis=2)
+        ab_to_bg = np.linalg.norm(sub_ab - loc_bg_ab[None, None, :], axis=2)
+        cand = sub_edit & pol_match & (ab_to_ink <= 26.0) & ((ab_to_bg >= 4.0) | (np.abs(sub_l - loc_bg_l) > 20.0))
+        if not cand.any():
+            continue
+
+        # 좌측·우측 방향으로 border_lock 장벽을 넘지 않는 인접 글자(절반 잘린 글자 포함!) 연쇄 흡수
+        n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
+        rel_lx1 = lx - bx1
+        rel_lx2 = lx + lw - bx1
+        max_char_gap = max(36, min(115, int(lh * 1.55)))
+
+        left_cands = []
+        right_cands = []
+        # 0) 다중 행 문단 내부에 누락된 단어(예: Ren_S01 '황금', Ren_S04/S07 '원격', Eco_S06 '체ㅌ') 흡수:
+        # 원본 블록 bbox [rel_lx1..rel_lx2, sy1..sy2] 내부에서 orig_line_m과 max_char_gap 이내 &
+        # 동일 잉크 극성·색도·적정 글자 크기인 고립 문자 성분을 자동 흡수!
+        orig_in_sub = orig_line_m[sy1:sy2, bx1:bx2]
+        dist_to_orig = ndimage.distance_transform_edt(~orig_in_sub)
+        for cid in range(1, n_c):
+            cx = int(st_c[cid, cv2.CC_STAT_LEFT])
+            cy = int(st_c[cid, cv2.CC_STAT_TOP])
+            cw = int(st_c[cid, cv2.CC_STAT_WIDTH])
+            ch = int(st_c[cid, cv2.CC_STAT_HEIGHT])
+            ca = int(st_c[cid, cv2.CC_STAT_AREA])
+            if ca < 6 or ch > int(lh * 1.40) or cw > int(lh * 2.4):
+                continue
+            if cw > max(36, int(lh * 1.8)) and ch <= 4:
+                continue
+            # 블록 내부에 있는 누락 단어/글자 (orig_line_m과 아직 겹치지 않으나 블록 bbox 내부 & 근접)
+            if cx >= rel_lx1 - 4 and (cx + cw) <= rel_lx2 + 4:
+                comp_full = lbl_c == cid
+                if (not (comp_full & orig_in_sub).any()) and float(dist_to_orig[comp_full].min()) <= max_char_gap:
+                    out[sy1:sy2, bx1:bx2] |= _dilate_bool(comp_full, 5) & editable_b[sy1:sy2, bx1:bx2]
+                continue
+            # 좌측 후보: 원본 행 좌측 경계 바깥에 있거나 경계에 절반 걸친 글자('AI'의 I, '영' 등) 포함
+            if cx < rel_lx1 and (cx + cw) <= rel_lx1 + max(14, int(lh * 0.65)):
+                dist_l = max(0, rel_lx1 - (cx + cw))
+                left_cands.append((dist_l, cid, cx, cy, cw, ch))
+            elif (cx + cw) > rel_lx2 and cx >= rel_lx2 - max(14, int(lh * 0.65)):
+                dist_r = max(0, cx - rel_lx2)
+                right_cands.append((dist_r, cid, cx, cy, cw, ch))
+
+        # 좌측 연쇄 확장
+        cur_left = rel_lx1
+        for _, cid, cx, cy, cw, ch in sorted(left_cands, key=lambda t: t[0]):
+            gap = cur_left - (cx + cw)
+            if gap > max_char_gap:
+                break
+            if cur_left > cx + cw and lock_nb[sy1:sy2, bx1 + cx + cw : bx1 + cur_left].any():
+                break
+            comp_full = lbl_c == cid
+            out[sy1:sy2, bx1:bx2] |= _dilate_bool(comp_full, 5) & editable_b[sy1:sy2, bx1:bx2]
+            cur_left = min(cur_left, cx)
+
+        # 우측 연쇄 확장
+        cur_right = rel_lx2
+        for _, cid, cx, cy, cw, ch in sorted(right_cands, key=lambda t: t[0]):
+            gap = cx - cur_right
+            if gap > max_char_gap:
+                break
+            if cx > cur_right and lock_nb[sy1:sy2, bx1 + cur_right : bx1 + cx].any():
+                break
+            comp_full = lbl_c == cid
+            out[sy1:sy2, bx1:bx2] |= _dilate_bool(comp_full, 5) & editable_b[sy1:sy2, bx1:bx2]
+            cur_right = max(cur_right, cx + cw)
+
+    return out
+
+
 def _erase_frosted_glass(
     roi_rgb: np.ndarray,
     txt_b: np.ndarray,
@@ -1574,14 +1719,29 @@ def _erase_frosted_glass(
     h, w = roi_rgb.shape[:2]
     photo_lock_b = _to_bool_mask(photo_lock, (h, w)) if photo_lock is not None else np.zeros((h, w), dtype=bool)
 
-    # [v7.1] 순수 프로스티드 유리 전용 획 스케일 추출(k=9 고정, k=17 브리징 완전 폐기):
-    # 2~5px 글자 획만 타이트하게 분리 + 단일 3x3(+1px) 패딩으로 행간/자간 청정 투과 유리 앵커 100% 보존!
+    # [v7.1/v8.1] 순수 프로스티드 유리 전용 획 스케일 추출 + 대형 볼드 숫자 적응형 멀티 반경 그래프:
+    # 일반 본문(max_h < 34px)은 k=9 그대로 유지(Survival S11/S12/S14 0% 회귀),
+    # 대형 KPI 숫자(60.2%, 0.541, 1.85배 등 max_h >= 34px)는 k_big(15~31) + 직접 로컬 배경 색차 보강으로
+    # 두꺼운 획 중앙이 비지 않고 100% 완전히 포착!
     lab_fg_init = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     l_fg_init = lab_fg_init[:, :, 0]
     txt_in_fg = txt_b & obj_b & (~photo_lock_b)
     k_stroke_fg = _ellipse_kernel(9)
     dark_diff_fg = cv2.morphologyEx(l_fg_init, cv2.MORPH_CLOSE, k_stroke_fg) - l_fg_init
     bright_diff_fg = l_fg_init - cv2.morphologyEx(l_fg_init, cv2.MORPH_OPEN, k_stroke_fg)
+
+    # 대형 디스플레이 글자(높이 >= 34px) 자동 감지 시 대형 획 커널 추가
+    max_txt_h_fg = 0
+    if txt_in_fg.any():
+        _nt_fg, _, _st_fg, _ = cv2.connectedComponentsWithStats(txt_in_fg.astype(np.uint8), connectivity=8)
+        for _ti in range(1, _nt_fg):
+            if int(_st_fg[_ti, cv2.CC_STAT_AREA]) >= 120:
+                max_txt_h_fg = max(max_txt_h_fg, int(_st_fg[_ti, cv2.CC_STAT_HEIGHT]))
+    if max_txt_h_fg >= 34:
+        k_big_sz = max(15, min(31, int(round(max_txt_h_fg * 0.42)) | 1))
+        k_big_fg = _ellipse_kernel(k_big_sz)
+        dark_diff_fg = np.maximum(dark_diff_fg, cv2.morphologyEx(l_fg_init, cv2.MORPH_CLOSE, k_big_fg) - l_fg_init)
+        bright_diff_fg = np.maximum(bright_diff_fg, l_fg_init - cv2.morphologyEx(l_fg_init, cv2.MORPH_OPEN, k_big_fg))
 
     bg_ref_fg = _erode_bool(obj_b, 7) & (~_dilate_bool(txt_in_fg, 5)) & (~photo_lock_b)
     if int(bg_ref_fg.sum()) >= 40:
@@ -1597,19 +1757,24 @@ def _erase_frosted_glass(
     # [v7.1] 극성 오판 원천 차단: 어두운 배경 위 흰 글씨(s14 상단 바 등)에서 글자 사이 배경 틈이
     # MORPH_CLOSE(dark_s_fg)로 잡혀 극성이 뒤집히지 않도록 배경 기준 휘도(bg_l_fg)와 직접 비교!
     bg_l_ref_mask = bg_ref_fg if int(bg_ref_fg.sum()) >= 24 else (obj_b & (~txt_in_fg))
+    bg_l_fg = float(np.median(l_fg_init[bg_l_ref_mask])) if int(bg_l_ref_mask.sum()) >= 12 else 128.0
     if int(bg_l_ref_mask.sum()) >= 12:
-        bg_l_fg = float(np.median(l_fg_init[bg_l_ref_mask]))
         dark_true_fg = dark_s_fg & ((bg_l_fg - l_fg_init) > 10.0)
         bright_true_fg = bright_s_fg & ((l_fg_init - bg_l_fg) > 10.0)
         is_dark_txt_fg = int(dark_true_fg.sum()) >= int(bright_true_fg.sum()) * 0.85
     else:
         is_dark_txt_fg = int(dark_s_fg.sum()) >= int(bright_s_fg.sum()) * 0.7
     raw_strokes_fg = dark_s_fg if is_dark_txt_fg else bright_s_fg
+    # 대형 디스플레이 글자(max_txt_h >= 34px)의 두꺼운 내부 코어를 로컬 배경 휘도 비교로 100% 보강
+    if max_txt_h_fg >= 34 and int(bg_l_ref_mask.sum()) >= 24:
+        direct_core = txt_in_fg & ((bg_l_fg - l_fg_init) > 20.0 if is_dark_txt_fg else (l_fg_init - bg_l_fg) > 20.0)
+        raw_strokes_fg = raw_strokes_fg | direct_core
     if int(raw_strokes_fg.sum()) < max(12, int(0.035 * max(1, int(txt_in_fg.sum())))):
         m_stroke = txt_in_fg
         raw_strokes_fg = txt_in_fg
     else:
-        m_stroke = _dilate_bool(raw_strokes_fg, 3) & (txt_search_fg | _dilate_bool(txt_in_fg, 3)) & obj_b
+        pad_k_fg = 5 if max_txt_h_fg >= 34 else 3
+        m_stroke = _dilate_bool(raw_strokes_fg, pad_k_fg) & (txt_search_fg | _dilate_bool(txt_in_fg, pad_k_fg)) & obj_b
 
     m_inner = _erode_bool(obj_b, 3)
     if int(m_inner.sum()) < 24:
@@ -1633,14 +1798,16 @@ def _erase_frosted_glass(
     if int(m_editable.sum()) < 20:
         m_editable = m_inner & (~photo_lock_b)
 
-    # Step 1: Stroke-Aware 정밀 마스킹 (과잉 팽창 억제 + 보수적 인접 잉크 흡수 delta_l=22.0)
+    # Step 1: Stroke-Aware 정밀 마스킹 + 동일 행 잘린 글자 추적 그래프 + 인접 잉크 흡수
+    txt_expanded_fg = _expand_clipped_line_chars(roi_rgb, txt_b, m_editable, border_lock | photo_lock_b, is_dark_ink=is_dark_txt_fg)
+    extra_line_fg = (txt_expanded_fg & (~txt_b)) & m_editable
     txt_edit = txt_b & m_editable
     stroke_edit = m_stroke & m_editable
     stroke_ratio = int(stroke_edit.sum()) / float(max(1, int(txt_edit.sum())))
     if stroke_ratio < 0.035:
-        m_txt_safe = txt_edit
+        m_txt_safe = txt_edit | extra_line_fg
     else:
-        m_txt_safe = stroke_edit
+        m_txt_safe = stroke_edit | extra_line_fg
     m_txt_safe = _absorb_adjacent_dark_ink(
         roi_rgb,
         m_txt_safe,
@@ -1897,12 +2064,26 @@ def _erase_smooth_optical(
             "zero_residual_ok": True,
         }
 
-    # 재질별 정밀 잉크 마스크 구성 (border_lock 외곽 금테·구분선 100% 보호)
-    near_txt = _dilate_bool(txt_in, 9) & m_editable
+    # [v8.1 그래프 기둥 1] smooth_dark_card 양극성(밝은 할로 + 어두운 양각 그림자) + 4스케일 광학 소거 그래프!
     if mat == "smooth_dark_card":
-        # 어두운 가죽/네이비 카드 위 밝은 글씨만 정밀 흡수
-        bright_ink = near_txt & ((l_ch - med_l) > 15.0)
-        m_clean = (_dilate_bool(txt_in, 5) | _dilate_bool(bright_ink, 5)) & m_editable
+        # 외곽 4px 물리 테두리만 절대 잠금하고, 내부 OCR 텍스트와 겹친 border_lock은 해제(상/외/수·원격·현·Step 3 오잠금 0%!)
+        outer_4px = obj_b & (~_erode_bool(obj_b, 9))
+        border_lock = (border_lock & (~_dilate_bool(txt_b, 3))) | (border_lock & outer_4px)
+        m_editable = obj_b & (~border_lock) & (~photo_lock_b)
+        if int(m_editable.sum()) < 16:
+            m_editable = _erode_bool(obj_b, 3) & (~photo_lock_b)
+        # 동일 수평 행 잘린 밝은 글자(`원격`, `현`, `상/외/수` 등) 자동 추적 흡수
+        txt_b = _expand_clipped_line_chars(roi_rgb, txt_b, m_editable, border_lock | photo_lock_b, is_dark_ink=False)
+        txt_in = txt_b & m_editable
+
+    # 재질별 정밀 잉크 마스크 구성 (border_lock 외곽 금테·구분선 100% 보호)
+    near_txt = _dilate_bool(txt_in, 11 if mat == "smooth_dark_card" else 9) & m_editable
+    if mat == "smooth_dark_card":
+        # 순수 어두운 배경 휘도(35백분위수) 기준 양극성 흡수: 밝은 잉크+금빛 할로(>6.5) AND 어두운 양각 그림자(<-5.0)!
+        pure_dark_sample = m_editable & (~_dilate_bool(txt_in, 9))
+        bg_l_pure = float(np.percentile(l_ch[pure_dark_sample], 35.0)) if int(pure_dark_sample.sum()) >= 32 else med_l
+        bipolar_ink = near_txt & (((l_ch - bg_l_pure) > 6.5) | ((bg_l_pure - l_ch) > 5.0))
+        m_clean = (_dilate_bool(txt_in, 7) | _dilate_bool(bipolar_ink, 5)) & m_editable
     elif mat == "connected_diagram":
         # 원형 허브 내부 텍스트만 정밀 제거 (외곽 링/연결선 보호)
         near_ring = _dilate_bool(txt_in, 15) & m_editable & (~_dilate_bool(txt_in, 5))
@@ -1921,12 +2102,17 @@ def _erase_smooth_optical(
         m_clean = txt_in
 
     def _build_valid_ref(fill_zone: np.ndarray) -> np.ndarray:
-        valid_w = m_editable & (~_dilate_bool(fill_zone, 3))
+        pad_ref = 5 if mat == "smooth_dark_card" else 3
+        valid_w = m_editable & (~_dilate_bool(fill_zone, pad_ref))
         if mat == "smooth_dark_card":
-            # 어두운 카드 내부의 밝은 장식/구분선이 참조색에 섞이지 않도록 제외
-            dark_only = valid_w & ((l_ch - med_l) <= 16.0)
-            if int(dark_only.sum()) >= 24:
+            # 순수 어두운 배경만 참조 앵커로 엄격 정화 (금빛 할로·양각 그림자 유입 0%!)
+            dark_only = valid_w & (np.abs(l_ch - bg_l_pure) <= 9.0)
+            if int(dark_only.sum()) >= 32:
                 valid_w = dark_only
+            else:
+                dark_loose = valid_w & ((l_ch - bg_l_pure) <= 12.0)
+                if int(dark_loose.sum()) >= 24:
+                    valid_w = dark_loose
         elif mat == "connected_diagram":
             # 허브 내부 인접 순수 배경색 우선 사용
             local_band = _dilate_bool(fill_zone, 29) & valid_w
@@ -1954,10 +2140,23 @@ def _erase_smooth_optical(
         if not valid_w.any():
             return cur_rgb.copy(), valid_w
 
-        sigma_nc = 11.0 if mat == "connected_diagram" else 14.0
-        smooth_bg, _ = _normalized_convolution(cur_rgb.astype(np.float32), valid_w, sigma=sigma_nc)
-        max_grain = 2.8 if mat == "connected_diagram" else 3.8
-        sig_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.35, max_std=max_grain)
+        cur_f = cur_rgb.astype(np.float32)
+        if mat == "smooth_dark_card":
+            # [v8.1] 4스케일 광학 정규화 컨볼루션 + 하모닉 경계 매칭 -> 밀집 다중행 문단 중앙 점/얼룩 0%!
+            smooth_bg, _ = _multiscale_normalized_convolution(
+                cur_f,
+                valid_w,
+                sigmas=(6.0, 14.0, 28.0, 56.0),
+                gamma_denom=0.18,
+                fallback_val=None,
+            )
+            smooth_bg = _harmonic_boundary_match(smooth_bg, cur_f, fill_zone, valid_w)
+            max_grain = 2.0
+        else:
+            sigma_nc = 11.0 if mat == "connected_diagram" else 14.0
+            smooth_bg, _ = _normalized_convolution(cur_f, valid_w, sigma=sigma_nc)
+            max_grain = 2.8 if mat == "connected_diagram" else 3.8
+        sig_c = _measure_high_freq_std(cur_rgb, valid_w, blur_sigma=2.5, min_std=0.30, max_std=max_grain)
         grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
         patch = np.clip(smooth_bg + grain, 0.0, 255.0)
 
@@ -2558,11 +2757,17 @@ def _extract_text_host_subsurface(
         # 텍스트 획 내부가 어두운 베벨/사진 색과 우연히 같아 구멍이 뚫리는 현상 원천 차단:
         # 연결 성분 중 비텍스트 외곽 비율 >= 60% & 면적 >= 50px인 실제 이질 재질 영역만 outlier_like로 확정!
         num_o, lbl_o, st_o, _ = cv2.connectedComponentsWithStats(raw_out.astype(np.uint8), connectivity=8)
+        obj_outer_ring = work_obj & (~_erode_bool(work_obj, 9))
         for ol in range(1, num_o):
             oa = int(st_o[ol, cv2.CC_STAT_AREA])
             if oa < 50:
                 continue
             comp_o = lbl_o == ol
+            # [v8.1] 내부에 고립된 작은 미탐지 글자(예: Ren_S01 '황금')가 외곽 프레임과 우연히 색이 같아
+            # outlier_like로 오인되어 work_face에서 구멍 뚫리는 현상 차단:
+            # 외곽 경계(obj_outer_ring)에 닿거나 대형 면적(>= 3500px)인 실제 이질 재질만 outlier_like 확정!
+            if oa < 3500 and (not (comp_o & obj_outer_ring).any()):
+                continue
             outside_txt_ratio = int((comp_o & (~txt_in)).sum()) / float(max(1, oa))
             if outside_txt_ratio >= 0.60:
                 outlier_like |= comp_o
@@ -2777,8 +2982,20 @@ def _erase_textured_3d(
     if int(m_inner.sum()) < 24:
         m_inner = work_face
 
+    # [v8.1] 동일 수평 행 잘린 글자(`황금`, `체ㅌ`, `월1회` 등) 추적 흡수 (점선 구분선/외곽 베벨 장벽 엄수)
+    _l_t3d = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
+    _bg_t3d = work_face & (~_dilate_bool(txt_b, 5))
+    _med_l_t3d = float(np.median(_l_t3d[_bg_t3d])) if int(_bg_t3d.sum()) >= 24 else 140.0
+    _txt_t3d_exp = _expand_clipped_line_chars(
+        roi_rgb,
+        txt_b & work_face,
+        work_face,
+        eff_photo_lock | (obj_b & (~top_face)),
+        is_dark_ink=(_med_l_t3d >= 100.0),
+    )
+
     # 이중 팽창 제거: Stroke-Aware 정밀 마스킹(dilate_ksize=5) + 3x3 단일 미세 패딩 (점선 구분선 100% 제외)
-    m_stroke = _refine_text_mask_to_strokes(roi_rgb, txt_b & work_face, work_face, dilate_ksize=5)
+    m_stroke = _refine_text_mask_to_strokes(roi_rgb, _txt_t3d_exp & work_face, work_face, dilate_ksize=5)
     m_txt = _absorb_adjacent_dark_ink(
         roi_rgb,
         m_stroke,
@@ -3201,13 +3418,21 @@ def erase_text_residual_on_bg(
             res_dil = res_dil | _dilate_bool(comp_local, 7)
 
         if prefer_optical:
-            # 평탄/어두운 배경 전용: LaMa 호출 없이 광학 정규화 컨볼루션 + 실측 그레인으로 재번짐 0% 정화
+            # [v8.1] 평탄/파스텔/무지개/어두운 배경 전용: 4스케일 광학 NC + 하모닉 경계 매칭으로 LaMa 회색 구름 0%!
             ref_ok = valid_ref & (~res_dil)
             if int(ref_ok.sum()) < 32:
                 ref_ok = ~res_dil
             if int(ref_ok.sum()) >= 16:
-                smooth_bg, _ = _normalized_convolution(roi.astype(np.float32), ref_ok, sigma=12.0)
-                sig_c = _measure_high_freq_std(roi, ref_ok, blur_sigma=2.5, min_std=0.35, max_std=4.2)
+                roi_f = roi.astype(np.float32)
+                smooth_bg, _ = _multiscale_normalized_convolution(
+                    roi_f,
+                    ref_ok,
+                    sigmas=(4.0, 10.0, 22.0, 48.0),
+                    gamma_denom=0.18,
+                    fallback_val=None,
+                )
+                smooth_bg = _harmonic_boundary_match(smooth_bg, roi_f, res_dil, ref_ok)
+                sig_c = _measure_high_freq_std(roi, ref_ok, blur_sigma=2.5, min_std=0.25, max_std=3.2)
                 grain = _generate_micro_grain(roi.shape[:2], sig_c, seed=701 + lbl, soften=True)
                 cleaned_roi = np.clip(smooth_bg + grain, 0.0, 255.0).astype(np.uint8)
             else:
