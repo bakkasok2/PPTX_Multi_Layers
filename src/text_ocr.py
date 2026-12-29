@@ -753,36 +753,34 @@ def _run_multipass_ocr(img_bgr: np.ndarray) -> list[dict[str, Any]]:
                 }
             )
 
-    # [v10.0 돌파구 4] Pass 3: 0.5x 다운스케일 패스 (~120ms CPU)
-    # 70~140px 초대형 외곽선/금속 베벨 표지 제목(`황금` 등)은 1x/2x DBNet 수용장을 초과해 누락됨!
-    # 0.5x로 축소하면 DBNet 골든 존(35~70px)으로 들어와 초대형 장식 제목까지 99%+ 포착한다!
-    if min(img_w, img_h) >= 480:
-        img_half = cv2.resize(img_bgr, (max(64, img_w // 2), max(64, img_h // 2)), interpolation=cv2.INTER_AREA)
-        # Light Gaussian smooth suppresses double-outline bevel interference on giant stylized fonts!
-        img_half_sm = cv2.GaussianBlur(img_half, (3, 3), 0.7)
-        res3, _ = engine(img_half_sm, use_cls=False)
+    # [v9.1 Surgical #1] Pass 3 (0.5x downscaled + light Gaussian blur) ONLY for giant stylized/outlined
+    # titles (poly_h >= 38px, e.g. Ren S01 '황금') missed by 1x/2x DBNet receptive field!
+    if img_h >= 600 and img_w >= 800:
+        img_half = cv2.GaussianBlur(
+            cv2.resize(img_bgr, (img_w // 2, img_h // 2), interpolation=cv2.INTER_AREA),
+            (3, 3),
+            0.5,
+        )
+        res3, _ = engine(img_half, use_cls=False)
         if res3:
-            sx = float(img_w) / float(img_half.shape[1])
-            sy = float(img_h) / float(img_half.shape[0])
             for poly, text, score in res3:
                 t = str(text or "").strip()
-                if not t:
+                if not t or float(score) < 0.45:
                     continue
-                pts = np.array(poly, dtype=np.float32)
-                pts[:, 0] *= sx
-                pts[:, 1] *= sy
+                pts = np.array(poly, dtype=np.float32) * 2.0
+                ph3 = float(np.linalg.norm(pts[3] - pts[0]))
+                if ph3 < 38.0:
+                    continue
                 bbox = _poly_to_bbox(pts, img_w, img_h)
-                # Keep Pass-3 detections specifically for medium/large titles (h >= 34px) or high-confidence text
-                if bbox[3] >= 34 or float(score) >= 0.65:
-                    raw_items.append(
-                        {
-                            "poly": pts,
-                            "bbox": bbox,
-                            "text": t,
-                            "score": float(score),
-                            "pass_scale": 0.5,
-                        }
-                    )
+                raw_items.append(
+                    {
+                        "poly": pts,
+                        "bbox": bbox,
+                        "text": t,
+                        "score": float(score) * 0.96,
+                        "pass_scale": 0.5,
+                    }
+                )
 
     def _rank_key(item: dict[str, Any]) -> float:
         pts = item["poly"]
