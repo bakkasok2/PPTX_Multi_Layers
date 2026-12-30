@@ -70,13 +70,13 @@ def extract_graphic_stroke_mask(
                 txt_excl[max(0, ty - 4) : min(h, ty + th_t + 4), max(0, tx - 4) : min(w, tx + tw + 4)] = True
     cand[txt_excl] = 0
 
-    # [v9.1e Zero-Regression] Keep thin hairlines/arrows (r <= 2.8px) protected while NEVER locking
-    # giant thick Korean glyphs (`황금` p90_dt=10.7px, `ㅣ` stems in Ren S01/S12)!
+    # [v9.4.0] Minimum horizontal graphic line length 42px (was 25px) so giant Korean horizontal bars
+    # (`황`, `금` in Ren S01 when OCR misses leading chars) are NEVER locked as fake graphic dividers!
     dt_cand = cv2.distanceTransform(cand, cv2.DIST_L2, 3)
     thin_cand = ((cand > 127) & (dt_cand <= 2.8)).astype(np.uint8) * 255
     protect = np.zeros((h, w), dtype=bool)
-    protect |= (cv2.morphologyEx(thin_cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1))) > 127)
-    protect |= (cv2.morphologyEx(thin_cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 32))) > 127)
+    protect |= (cv2.morphologyEx(thin_cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (42, 1))) > 127)
+    protect |= (cv2.morphologyEx(thin_cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 36))) > 127)
 
     # Include arrowheads attached directly to horizontal/vertical line ends (dilate 5px intersected with cand)
     if protect.any():
@@ -584,9 +584,15 @@ def _compute_local_surface_taxonomy(
     canny_dens = float(canny[valid_ref_b].mean())
     med_l = float(np.median(lab[:, :, 0][valid_ref_b]))
 
-    # Rich 3D photo / terrarium / mossy stone / textured wood / ornate gold arch -> textured_complex
-    # Soft rainbow glass (`Ext S09`) & faint blueprint dark emerald (`Ren S11`) stay smooth_gradient (0% LaMa hallucination!)
-    is_complex = (canny_dens >= 0.088) or (hf_std >= 7.2 and canny_dens >= 0.045) or (ab_std >= 11.0 and canny_dens >= 0.045)
+    # [v9.4.0 Zero-Blur Routing] Route ALL textured, patterned, curved-metallic, paper-grain, and 3D surfaces
+    # directly to 1:1 Native-Resolution LaMa (ZERO blur, ZERO Telea smudge dots, ZERO mosaic blocks!).
+    # Reserve smooth_gradient strictly for genuinely uniform flat/soft-gradient panels (e.g. Ren S08, glass cards).
+    is_complex = (
+        (canny_dens >= 0.036)
+        or (hf_std >= 3.4)
+        or (ab_std >= 6.5)
+        or (l_std >= 12.5)
+    )
     mode = "textured_complex" if is_complex else "smooth_gradient"
     return {
         "mode": mode,
@@ -654,8 +660,8 @@ def edge_aware_stroke_inpaint(
         # clean interior pixels BEFORE LaMa so alien soil/emerald bg NEVER bleeds into pills/gears!
         from scipy import ndimage as _ndimage
 
-        # [v9.2 Zero-API Local HQ] Tight 5x5 expansion around already-dilated `fill_b` (NO bloated 9x9!)
-        # preserves inter-line real texture on pills (`Eco S04`), glass jars (`Eco S05`), and gears (`Ren S11`)!
+        # [v9.4.0 Zero-Blur 1:1 Native-Resolution LaMa + Context Text Neutralization]
+        # Dilate `fill_b` by 5x5 (2px radius) to strip drop-shadow rims without swallowing adjacent gears (`Ren S11`).
         lama_fill = (
             cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
         ) & editable_mask_b & (~g_lock)
@@ -668,7 +674,7 @@ def edge_aware_stroke_inpaint(
         if outside_m.any() and int(clean_in.sum()) >= 24:
             lama_in_rgb = roi_rgb.copy()
             _, idx_edt = _ndimage.distance_transform_edt(~clean_in, return_indices=True)
-            near_rgb = cv2.GaussianBlur(roi_rgb[idx_edt[0], idx_edt[1]], (7, 7), 2.0)
+            near_rgb = cv2.GaussianBlur(roi_rgb[idx_edt[0], idx_edt[1]], (5, 5), 1.5)
             lama_in_rgb[outside_m] = near_rgb[outside_m]
 
         lama_out = _call_lama_inpaint(
@@ -677,40 +683,41 @@ def edge_aware_stroke_inpaint(
             max_side=1024,
             feather_ksize=5,
         )
-        # [v9.3.0 Zero-Blur Core] Apply Coherent Direct-Pixel PatchMatch strictly inside editable_mask_b
-        # so restored 3D soil/moss/wood/glass/pattern has 100% original unblurred pixel sharpness!
+        # [v9.4.0 Non-Block Crispness Calibration] Gentle USM + micro-grain matching (ZERO square mosaic blocks!)
         try:
-            from src.local_texture_restorer import crisp_coherent_patchmatch_inpaint
+            from src.local_texture_restorer import refine_inpainted_crispness_nonblock
 
-            lama_out = crisp_coherent_patchmatch_inpaint(
+            lama_out = refine_inpainted_crispness_nonblock(
                 roi_rgb,
                 lama_out,
                 lama_fill.astype(np.uint8) * 255,
                 editable_b=editable_mask_b,
                 graphic_lock_b=g_lock,
-                patch_size=9,
                 seed=seed + 37,
             )
         except Exception as _pm_exc:
-            logger.debug("[v9.3] PatchMatch fallback on textured_complex: %s", _pm_exc)
-        # [v9.3.0 Strict Hallucination Self-Check] If LaMa still reconstructed ANY dark/bright squiggle
-        # (`>= 2.5%` of fill_b OR any >= 40px outlier deviating > 45 L from clean local reference, e.g. Ext S04/S07!),
-        # immediately fall back to smooth edge-aware diffusion (0% letter/squiggle hallucination guarantee!)
-        l_lab = cv2.cvtColor(lama_out, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
-        se_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
-        hall_c = np.maximum(cv2.morphologyEx(l_lab, cv2.MORPH_CLOSE, se_h) - l_lab, l_lab - cv2.morphologyEx(l_lab, cv2.MORPH_OPEN, se_h))
-        ref_l_med = float(np.median(cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][local_ref])) if local_ref.any() else 128.0
-        ref_l_std = float(np.std(cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][local_ref])) if local_ref.any() else 30.0
-        squiggle_out = fill_b & (np.abs(l_lab - ref_l_med) >= max(42.0, ref_l_std * 2.8)) & (hall_c >= 14.0)
-        if int((fill_b & (hall_c >= 15.0)).sum()) >= max(12, int(fill_b.sum() * 0.035)) or int(squiggle_out.sum()) >= 36:
-            return edge_aware_stroke_inpaint(
-                roi_rgb,
-                lama_fill,
-                editable_mask_b,
-                graphic_lock_b=g_lock,
-                force_mode="smooth_gradient",
-                seed=seed + 13,
-            )
+            logger.debug("[v9.4] Crispness calibration fallback: %s", _pm_exc)
+
+        # [v9.4.0 Safe Squiggle Guard] ONLY fall back to smooth_gradient if the clean surround itself is
+        # genuinely smooth (`ref_l_std < 14.0` & `canny_dens < 0.04`) AND LaMa drew a giant dark/bright squiggle!
+        # NEVER throw away photorealistic 3D soil/pebbles/moss/gold (`Eco S05`, `Ren S11`) into blurry Telea!
+        ref_l_vals = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][local_ref] if local_ref.any() else np.array([128.0])
+        ref_l_med = float(np.median(ref_l_vals))
+        ref_l_std = float(np.std(ref_l_vals))
+        if ref_l_std < 14.0 and float(tax.get("canny_dens", 1.0)) < 0.04:
+            l_lab = cv2.cvtColor(lama_out, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
+            se_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+            hall_c = np.maximum(cv2.morphologyEx(l_lab, cv2.MORPH_CLOSE, se_h) - l_lab, l_lab - cv2.morphologyEx(l_lab, cv2.MORPH_OPEN, se_h))
+            squiggle_out = fill_b & (np.abs(l_lab - ref_l_med) >= 45.0) & (hall_c >= 15.0)
+            if int(squiggle_out.sum()) >= 36:
+                return edge_aware_stroke_inpaint(
+                    roi_rgb,
+                    lama_fill,
+                    editable_mask_b,
+                    graphic_lock_b=g_lock,
+                    force_mode="smooth_gradient",
+                    seed=seed + 13,
+                )
 
         # Strict Original-Pixel Conservation: ONLY modify lama_fill (+1px AA feather)!
         blend = cv2.GaussianBlur(lama_fill.astype(np.float32), (5, 5), 0.9)

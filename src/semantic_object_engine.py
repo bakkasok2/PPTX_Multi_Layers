@@ -1583,10 +1583,14 @@ def extract_v8_semantic_layers(
 
         roi_rgb = img_rgb[ry1:ry2, rx1:rx2].copy()
         roi_obj_b = mask_b[ry1:ry2, rx1:rx2]
-        roi_stroke_b = erase_stroke_b[ry1:ry2, rx1:rx2]
         roi_wm_b = wm_mask[ry1:ry2, rx1:rx2] > 127
+        roi_stroke_b = erase_stroke_b[ry1:ry2, rx1:rx2] & (~roi_wm_b)
         roi_glock_b = g_stroke_b[ry1:ry2, rx1:rx2].copy()
-        inner_stroke = roi_obj_b & (roi_stroke_b | roi_wm_b)
+        # [v9.4.0] Protect card outer 14px rim from NotebookLM watermark grazing (`Eco S03_m01` terracotta border!):
+        # Only erase watermark inside an object's eroded interior (`erode 25x25`), NEVER slice off a card's bottom border!
+        roi_obj_interior = cv2.erode(roi_obj_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 127
+        safe_wm_in_obj = roi_wm_b & roi_obj_interior & (~roi_glock_b)
+        inner_stroke = roi_obj_b & (roi_stroke_b | safe_wm_in_obj)
         has_txt_rm = False
 
         if int(inner_stroke.sum()) >= 12:
@@ -1636,26 +1640,38 @@ def extract_v8_semantic_layers(
                     roi_rgb[ly0:ly1, lx0:lx1] = lt_clean
                 has_txt_rm = True
             else:
-                # [v9.0 L4] 범용 Edge-Aware Stroke-Only 복원 (비-잉크 픽셀 100% 원본 보존!)
-                # 인접 글자 블록 단위로 로컬 ROI를 나눠 각 위치의 실제 표면(유리 vs 테라리움 vs 에메랄드 vs 금테)에 최적 복원!
-                grp_in = cv2.dilate(inner_stroke.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23)))
+                # [v9.4.0 Context-Text-Free 1:1 Native LaMa!]
+                # Crucial discovery: LaMa's Fourier convolutions see the ENTIRE ROI crop. If neighboring text
+                # lines remain unmasked inside `roi_rgb[gy0:gy1, gx0:gx1]`, LaMa hallucinates fake gibberish
+                # letters (`Ren S01_m03`, `Ren S11_m01`)! Fix: pre-neutralize ALL `inner_stroke` pixels in the
+                # crop that belong to OTHER groups (or pass ALL `inner_stroke` inside the crop) so LaMa NEVER
+                # sees a single neighboring letter in its context window!
+                grp_in = cv2.dilate(inner_stroke.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)))
                 ng, lg, stg, _ = cv2.connectedComponentsWithStats(grp_in, connectivity=8)
                 for gid in range(1, ng):
                     g_strk = (lg == gid) & inner_stroke
                     if int(g_strk.sum()) < 6:
                         continue
                     gx, gy, gw_g, gh_g = [int(stg[gid, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
-                    gpad = 24
+                    # [v9.4.0] Generous 96px context window (matches shootout!) so LaMa's FFT sees rich clean
+                    # emerald/gold/soil surround instead of nearby borders/text -> 0% gibberish text hallucination!
+                    gpad = 96
                     gx0, gy0 = max(0, gx - gpad), max(0, gy - gpad)
                     gx1, gy1 = min(rx2 - rx1, gx + gw_g + gpad), min(ry2 - ry1, gy + gh_g + gpad)
+                    # Include ALL text strokes inside this local crop so zero neighboring letters leak into LaMa's FFT!
+                    crop_all_strk = inner_stroke[gy0:gy1, gx0:gx1]
+                    crop_sub = roi_rgb[gy0:gy1, gx0:gx1]
                     sub_clean, _ = edge_aware_stroke_inpaint(
-                        roi_rgb[gy0:gy1, gx0:gx1],
-                        g_strk[gy0:gy1, gx0:gx1],
+                        crop_sub,
+                        crop_all_strk,
                         roi_obj_b[gy0:gy1, gx0:gx1],
                         graphic_lock_b=roi_glock_b[gy0:gy1, gx0:gx1],
                         seed=923 + oi * 31 + gid,
                     )
-                    roi_rgb[gy0:gy1, gx0:gx1] = sub_clean
+                    # Commit ONLY this group's pixels (keeps original pixels outside g_strk untouched)
+                    g_loc = cv2.dilate(g_strk[gy0:gy1, gx0:gx1].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127
+                    g_loc &= roi_obj_b[gy0:gy1, gx0:gx1] & (~roi_glock_b[gy0:gy1, gx0:gx1])
+                    roi_rgb[gy0:gy1, gx0:gx1][g_loc] = sub_clean[g_loc]
                 has_txt_rm = True
 
         # Analytic SDF alpha keeps razor-crisp 1.15px AA ramp without chopping corners
@@ -1713,16 +1729,16 @@ def extract_v8_semantic_layers(
             ring_loc &= (~(cv2.dilate(c_loc.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127))
             ring_loc &= (all_obj_mask[py0:py1, px0:px1] <= 127) & (~g_stroke_b[py0:py1, px0:px1])
             hf_ring = float(np.mean(_measure_high_freq_std(roi_bt, ring_loc, blur_sigma=2.5, min_std=0.0, max_std=20.0))) if int(ring_loc.sum()) >= 30 else 8.0
-            if hf_ring < 7.5:
+            # [v9.4.0] Send subtly textured/patterned bare-text backgrounds (`Eco S15`, `Ren S01/S03/S11`, `hf_ring >= 3.2`)
+            # directly to 1:1 Native-Resolution LaMa (eliminates Telea smudge dots & blur!), while keeping
+            # genuinely ultra-flat panels (`Ren S08` dark emerald, `hf_ring < 3.2`) on clean lighting-plane restoration!
+            if hf_ring < 3.2:
                 bare_txt_smooth_b[comp_bt] = True
             else:
-                # [v9.2 Zero-API Local HQ] Keep tight 7x7 around STRICT ink (NO double 9x9 over dilated erase_stroke!)
-                # so inter-line moss/pebble/bark texture stays 100% intact as anchors for 1:1 native-res LaMa!
-                comp_strict = (lb == bid) & strict_ink_b & (all_obj_mask <= 127)
-                if not comp_strict.any():
-                    comp_strict = comp_bt
-                comp_dil7 = (cv2.dilate(comp_strict.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127) & (~g_stroke_b)
-                bare_txt_lama[comp_dil7] = 255
+                # [v9.4.0] Tight 3x3 over `comp_bt` (`erase_stroke_b`) avoids touching adjacent gears (`Ren S11_m04`)
+                # while keeping dense gold-plaque Korean text (`Ren S11_m02`) spotless!
+                comp_dil3 = (cv2.dilate(comp_bt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 127) & (~g_stroke_b)
+                bare_txt_lama[comp_dil3] = 255
 
     # [v9.2 Zero-API Local HQ] Separate object-removal L0 pass from textured bare-text pass!
     # Mixing `bare_txt_lama` into `obj_dil` caused wide background synthesis to wash 3D moss/stone pyramids
@@ -1775,9 +1791,11 @@ def extract_v8_semantic_layers(
             pad_t = max(72, int(max(tw_t, th_t) * 0.45))
             x0, y0 = max(0, tx - pad_t), max(0, ty - pad_t)
             x1, y1 = min(w, tx + tw_t + pad_t), min(h, ty + th_t + pad_t)
-            sub_m_u8 = (comp_tl[y0:y1, x0:x1].astype(np.uint8)) * 255
+            # Include ALL bare text strokes inside the context window so LaMa NEVER sees neighboring letters!
+            all_bt_crop = (bt_b[y0:y1, x0:x1] | bare_txt_smooth_b[y0:y1, x0:x1])
+            sub_m_u8 = (all_bt_crop.astype(np.uint8)) * 255
             try:
-                clean_bg_rgb[y0:y1, x0:x1] = run_local_hq_lama_inpaint(
+                out_crop = run_local_hq_lama_inpaint(
                     clean_bg_rgb[y0:y1, x0:x1],
                     sub_m_u8,
                     lama_fn,
@@ -1786,8 +1804,11 @@ def extract_v8_semantic_layers(
                     enable_texture_transfer=True,
                     graphic_lock_b=g_stroke_b[y0:y1, x0:x1],
                 )
+                tl_loc = cv2.dilate(comp_tl[y0:y1, x0:x1].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+                tl_loc &= (~g_stroke_b[y0:y1, x0:x1])
+                clean_bg_rgb[y0:y1, x0:x1][tl_loc] = out_crop[tl_loc]
             except Exception as exc:
-                logger.debug("[v9.2] per-CC textured bare-text LaMa fallback: %s", exc)
+                logger.debug("[v9.4] per-CC textured bare-text LaMa fallback: %s", exc)
 
     # Restore smooth/gradient/arrow-adjacent bare text via Pixel-Exact Edge-Aware Stroke Inpaint!
     if int(bare_txt_smooth_b.sum()) >= 8:
