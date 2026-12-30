@@ -32,7 +32,7 @@ from src.utils import PROJECT_ROOT, WORKSPACE_DIR, read_json, write_json
 STATIC_DIR = PROJECT_ROOT / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="PPTX Magic Layer Studio", version="1.0.0")
+app = FastAPI(title="PPTX Magic Layer Studio", version="9.6.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

@@ -15,5 +15,12 @@ beautifulsoup4>=4.12.0
 fonttools>=4.47.0
 brotli>=1.1.0
 ultralytics>=8.1.0
-# simple-lama-inpainting은 Pillow<10 제약 충돌 방지를 위해 별도 설치: pip install --no-deps simple-lama-inpainting
+spandrel>=0.4.0
+easydict>=1.10
+omegaconf>=2.3.0
+yacs>=0.1.8
+loguru>=0.7.0
+typer-config>=1.4.0
+# simple-lama-inpainting 및 iopaint(ZITS)는 Pillow/FastAPI 버전 충돌 방지를 위해 별도 설치:
+#   pip install --no-deps simple-lama-inpainting iopaint
 pywin32>=306; sys_platform == "win32"
