@@ -1728,15 +1728,16 @@ def extract_v8_semantic_layers(
             ring_loc = (cv2.dilate(c_loc.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 127)
             ring_loc &= (~(cv2.dilate(c_loc.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127))
             ring_loc &= (all_obj_mask[py0:py1, px0:px1] <= 127) & (~g_stroke_b[py0:py1, px0:px1])
-            hf_ring = float(np.mean(_measure_high_freq_std(roi_bt, ring_loc, blur_sigma=2.5, min_std=0.0, max_std=20.0))) if int(ring_loc.sum()) >= 30 else 8.0
-            # [v9.4.0] Send subtly textured/patterned bare-text backgrounds (`Eco S15`, `Ren S01/S03/S11`, `hf_ring >= 3.2`)
-            # directly to 1:1 Native-Resolution LaMa (eliminates Telea smudge dots & blur!), while keeping
-            # genuinely ultra-flat panels (`Ren S08` dark emerald, `hf_ring < 3.2`) on clean lighting-plane restoration!
-            if hf_ring < 3.2:
+            # [v9.5.0 Graph Node 1 Unified Routing for Bare Text on L0]
+            # Use the exact same Node 1 surface classifier so white studio (`Ext S03/04/07/09/10`),
+            # cream paper (`Eco S08/10/13/14/15`), and glass bars (`Ext S06/12/13`) NEVER go to LaMa
+            # (0% charcoal blobs!), while rich 3D moss/soil pyramids (`Eco S07/12`) stay on 1:1 Native LaMa!
+            from src.text_erasure_graph import classify_surface_node1
+
+            bt_route = classify_surface_node1(roi_bt, ring_loc) if int(ring_loc.sum()) >= 36 else {"route": "node2a_halo_free"}
+            if bt_route["route"] != "node2b_native_lama":
                 bare_txt_smooth_b[comp_bt] = True
             else:
-                # [v9.4.0] Tight 3x3 over `comp_bt` (`erase_stroke_b`) avoids touching adjacent gears (`Ren S11_m04`)
-                # while keeping dense gold-plaque Korean text (`Ren S11_m02`) spotless!
                 comp_dil3 = (cv2.dilate(comp_bt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 127) & (~g_stroke_b)
                 bare_txt_lama[comp_dil3] = 255
 
@@ -1844,6 +1845,42 @@ def extract_v8_semantic_layers(
         wm_mask=wm_mask,
         max_iters=2,
     )
+
+    # [v9.5.0 Graph Node 4 & Node 5] Post-Erasure RapidOCR Closed-Loop Residual Gate + Thin Arrow Seam Restoration!
+    # Also clean smooth-background watermark blotches (`Eco S11_m01`) via Node 2A if watermark sits on uniform paper!
+    from src.text_erasure_graph import restore_halo_free_smooth_node2a, run_node4_residual_ocr_gate
+
+    if int((wm_mask > 127).sum()) >= 20:
+        wm_b_l0 = (wm_mask > 127) & (all_obj_mask <= 127)
+        if int(wm_b_l0.sum()) >= 20:
+            ys_w, xs_w = np.where(wm_b_l0)
+            wx0, wy0 = max(0, int(xs_w.min()) - 52), max(0, int(ys_w.min()) - 52)
+            wx1, wy1 = min(w, int(xs_w.max()) + 53), min(h, int(ys_w.max()) + 53)
+            # Cover full LaMa watermark dilation halo (19x19) so faint gray watermark smudge (`Eco S11_m01`) vanishes 100%!
+            wm_sub_exp = (cv2.dilate(wm_b_l0[wy0:wy1, wx0:wx1].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 127) & (all_obj_mask[wy0:wy1, wx0:wx1] <= 127)
+            wm_ring = (cv2.dilate(wm_sub_exp.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))) > 127) & (~wm_sub_exp) & (all_obj_mask[wy0:wy1, wx0:wx1] <= 127)
+            if int(wm_ring.sum()) >= 40:
+                wm_l_std = float(np.std(cv2.cvtColor(img_rgb[wy0:wy1, wx0:wx1], cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][wm_ring]))
+                if wm_l_std < 16.0:
+                    wm_clean, _ = restore_halo_free_smooth_node2a(
+                        img_rgb[wy0:wy1, wx0:wx1],
+                        wm_sub_exp,
+                        (all_obj_mask[wy0:wy1, wx0:wx1] <= 127),
+                        graphic_lock_b=g_stroke_b[wy0:wy1, wx0:wx1],
+                        seed=989,
+                    )
+                    clean_bg_rgb[wy0:wy1, wx0:wx1][wm_sub_exp] = wm_clean[wm_sub_exp]
+
+    clean_bg_rgb, final_items, node4_qa = run_node4_residual_ocr_gate(
+        img_rgb,
+        clean_bg_rgb,
+        final_items,
+        orig_texts=texts,
+        graphic_stroke_mask=g_stroke_b,
+        wm_mask=wm_mask,
+    )
+    if isinstance(loop_qa, dict):
+        loop_qa["node4_residual_ocr"] = node4_qa
 
     qa_report = {
         "engine": "semantic_v9",

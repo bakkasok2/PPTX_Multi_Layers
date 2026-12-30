@@ -567,41 +567,13 @@ def _compute_local_surface_taxonomy(
     roi_rgb: np.ndarray,
     valid_ref_b: np.ndarray,
 ) -> dict[str, float | str]:
-    """5-Axis Surface Taxonomy: 평탄/그라데이션(smooth) vs 텍스처/실사/테라리움(textured_complex) 정밀 분류."""
-    from src.text_eraser import _measure_high_freq_std
+    """[v9.5.0 Graph Node 1] 5-Axis Surface Material Router -> Node 2A (Smooth/Paper/Glass) vs Node 2B (Rich 3D Photo)."""
+    from src.text_erasure_graph import classify_surface_node1
 
-    if int(valid_ref_b.sum()) < 32:
-        return {"mode": "smooth_gradient", "hf_std": 2.0, "ab_std": 2.0, "canny_dens": 0.0, "med_l": 128.0}
-
-    lab = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    gray = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY)
-    gray_blur = cv2.GaussianBlur(gray, (3, 3), 0.8)
-    canny = cv2.Canny(gray_blur, 38, 105) > 0
-
-    hf_std = float(np.mean(_measure_high_freq_std(roi_rgb, valid_ref_b, blur_sigma=2.5, min_std=0.0, max_std=25.0)))
-    ab_std = float(0.5 * (np.std(lab[:, :, 1][valid_ref_b]) + np.std(lab[:, :, 2][valid_ref_b])))
-    l_std = float(np.std(lab[:, :, 0][valid_ref_b]))
-    canny_dens = float(canny[valid_ref_b].mean())
-    med_l = float(np.median(lab[:, :, 0][valid_ref_b]))
-
-    # [v9.4.0 Zero-Blur Routing] Route ALL textured, patterned, curved-metallic, paper-grain, and 3D surfaces
-    # directly to 1:1 Native-Resolution LaMa (ZERO blur, ZERO Telea smudge dots, ZERO mosaic blocks!).
-    # Reserve smooth_gradient strictly for genuinely uniform flat/soft-gradient panels (e.g. Ren S08, glass cards).
-    is_complex = (
-        (canny_dens >= 0.036)
-        or (hf_std >= 3.4)
-        or (ab_std >= 6.5)
-        or (l_std >= 12.5)
-    )
-    mode = "textured_complex" if is_complex else "smooth_gradient"
-    return {
-        "mode": mode,
-        "hf_std": round(hf_std, 2),
-        "ab_std": round(ab_std, 2),
-        "l_std": round(l_std, 2),
-        "canny_dens": round(canny_dens, 4),
-        "med_l": round(med_l, 1),
-    }
+    res = classify_surface_node1(roi_rgb, valid_ref_b)
+    mode = "textured_complex" if res["route"] == "node2b_native_lama" else "smooth_gradient"
+    res["mode"] = mode
+    return res
 
 
 def edge_aware_stroke_inpaint(
@@ -698,26 +670,19 @@ def edge_aware_stroke_inpaint(
         except Exception as _pm_exc:
             logger.debug("[v9.4] Crispness calibration fallback: %s", _pm_exc)
 
-        # [v9.4.0 Safe Squiggle Guard] ONLY fall back to smooth_gradient if the clean surround itself is
-        # genuinely smooth (`ref_l_std < 14.0` & `canny_dens < 0.04`) AND LaMa drew a giant dark/bright squiggle!
-        # NEVER throw away photorealistic 3D soil/pebbles/moss/gold (`Eco S05`, `Ren S11`) into blurry Telea!
-        ref_l_vals = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][local_ref] if local_ref.any() else np.array([128.0])
-        ref_l_med = float(np.median(ref_l_vals))
-        ref_l_std = float(np.std(ref_l_vals))
-        if ref_l_std < 14.0 and float(tax.get("canny_dens", 1.0)) < 0.04:
-            l_lab = cv2.cvtColor(lama_out, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
-            se_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-            hall_c = np.maximum(cv2.morphologyEx(l_lab, cv2.MORPH_CLOSE, se_h) - l_lab, l_lab - cv2.morphologyEx(l_lab, cv2.MORPH_OPEN, se_h))
-            squiggle_out = fill_b & (np.abs(l_lab - ref_l_med) >= 45.0) & (hall_c >= 15.0)
-            if int(squiggle_out.sum()) >= 36:
-                return edge_aware_stroke_inpaint(
-                    roi_rgb,
-                    lama_fill,
-                    editable_mask_b,
-                    graphic_lock_b=g_lock,
-                    force_mode="smooth_gradient",
-                    seed=seed + 13,
-                )
+        # [v9.5.0 Graph Node 3] Universal Anti-Hallucination & Color-Gamut Guard:
+        # Automatically catches ANY charcoal smudge or bright fake glyph LaMa drew outside clean ring gamut
+        # and heals ONLY those hallucinated pixels cleanly via Node 2A (preserves 100% of photorealistic 3D soil!)
+        from src.text_erasure_graph import verify_and_heal_node3_hallucination
+
+        lama_out = verify_and_heal_node3_hallucination(
+            roi_rgb,
+            lama_out,
+            lama_fill,
+            editable_mask_b,
+            graphic_lock_b=g_lock,
+            seed=seed + 13,
+        )
 
         # Strict Original-Pixel Conservation: ONLY modify lama_fill (+1px AA feather)!
         blend = cv2.GaussianBlur(lama_fill.astype(np.float32), (5, 5), 0.9)
@@ -726,128 +691,22 @@ def edge_aware_stroke_inpaint(
         blend[g_lock] = 0.0
         b3 = blend[:, :, None]
         out_rgb = np.clip(lama_out.astype(np.float32) * b3 + roi_rgb.astype(np.float32) * (1.0 - b3), 0, 255).astype(np.uint8)
-        tax["mode_used"] = "textured_complex_stroke_lama"
+        tax["mode_used"] = "node2b_native_lama_verified"
         tax["fill_px"] = int(lama_fill.sum())
         return out_rgb, tax
 
-    # --- smooth_gradient mode: Barrier-Aware Edge-Stopping Local Restoration ---
-    # 1) Build Edge-Stop Barrier (high-gradient non-ink shadow/arrow/frame boundaries!)
-    lab = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    gx = cv2.Sobel(lab[:, :, 0], cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(lab[:, :, 0], cv2.CV_32F, 0, 1, ksize=3)
-    sob = np.hypot(gx, gy) * 0.25
-    # High-gradient structural edges outside fill_b (e.g. diagonal shadow in Eco S14, arrow tips, gold rims)
-    barrier = g_lock | ((~fill_dil2) & (sob >= 14.0))
+    # --- [v9.5.0 Graph Node 2A] Halo-Excluded Far-Anchor Smooth Surface Restoration + Micro-Grain ---
+    from src.text_erasure_graph import restore_halo_free_smooth_node2a
 
-    # 2) Clean valid anchors: strictly exclude fill_b AND graphic_lock pixels (so arrow tips NEVER bleed into cream bg!)
-    anchor_w = editable_mask_b & (~fill_b) & (~g_lock)
-    # Also exclude 1px fringe right around graphic_lock from bleeding its color into background fill
-    g_lock_dil = cv2.dilate(g_lock.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
-    anchor_clean = anchor_w & (~g_lock_dil)
-    if int(anchor_clean.sum()) < 32:
-        anchor_clean = anchor_w
-    if int(anchor_clean.sum()) < 16:
-        anchor_clean = ~fill_b
-
-    roi_f = roi_rgb.astype(np.float32)
-
-    # 3) Fast, razor-accurate edge-preserving stroke reconstruction:
-    #    - OpenCV Telea (FMM) excels at preserving sharp diagonal shadow edges (`Eco S14`) & narrow local gradients!
-    #    - Multi-scale tight NC (`sigmas=(2.5, 6, 14, 28)`) excels at ultra-smooth gradients & wide bold KPI numbers!
-    #    - Blend Telea (dominant for thin strokes <= 6px or near shadow edges) with Harmonic-Matched Tight NC!
-    # Prepare a clean input image for Telea where graphic_lock pixels touching fill_b don't pollute FMM
-    telea_in = roi_rgb.copy()
-    if g_lock_dil.any() and (fill_dil2 & g_lock_dil).any():
-        # Temporarily replace graphic_lock pixels near fill with local non-graphic NC so FMM never pulls arrow ink!
-        tmp_nc, _ = _multiscale_normalized_convolution(roi_f, anchor_clean, sigmas=(3.0, 8.0, 18.0), gamma_denom=0.20)
-        mask_rep = g_lock_dil & fill_dil15 & (~fill_b)
-        telea_in[mask_rep] = np.clip(tmp_nc[mask_rep], 0, 255).astype(np.uint8)
-
-    telea_rad = int(np.clip(round(max_stroke_r * 1.15), 3, 9))
-    telea_rgb = cv2.inpaint(
-        cv2.cvtColor(telea_in, cv2.COLOR_RGB2BGR),
-        fill_b.astype(np.uint8) * 255,
-        inpaintRadius=telea_rad,
-        flags=cv2.INPAINT_TELEA,
+    out_rgb, meta_2a = restore_halo_free_smooth_node2a(
+        roi_rgb,
+        fill_b,
+        editable_mask_b,
+        graphic_lock_b=g_lock,
+        seed=seed,
     )
-    telea_f = cv2.cvtColor(telea_rgb, cv2.COLOR_BGR2RGB).astype(np.float32)
-
-    # Tight multi-scale NC + Harmonic Boundary Matching (0% flat slab, exact local gradient match!)
-    nc_sigmas = (2.5, 6.0, 14.0, 28.0) if max_stroke_r <= 10.0 else (4.0, 10.0, 22.0, 44.0)
-    nc_f, _ = _multiscale_normalized_convolution(roi_f, anchor_clean, sigmas=nc_sigmas, gamma_denom=0.18)
-    nc_f = _harmonic_boundary_match(nc_f, roi_f, fill_b, anchor_clean)
-
-    # Check if there is a strong diagonal/shadow edge inside the local patch (e.g. Eco S14)
-    has_edge_step = bool((barrier & fill_dil15 & (~g_lock)).sum() >= 18)
-    # [v9.3.0] Clean Glow-Free Smooth Card Plane (`Ren S08` dark emerald panels & `Eco S12` cream card):
-    # Exclude text halo/glow outliers from clean anchors before fitting a smooth 1st-order lighting plane
-    # so dense multi-line text removal NEVER leaves cloudy mottled green blotches!
-    is_pure_flat_card = (
-        (not has_edge_step)
-        and float(tax.get("l_std", 99.0)) < 11.5
-        and float(tax.get("ab_std", 99.0)) < 6.0
-        and float(tax.get("canny_dens", 1.0)) < 0.030
-    )
-    if is_pure_flat_card:
-        fill_dil4 = cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 127
-        anc_far = anchor_clean & (~fill_dil4)
-        if int(anc_far.sum()) >= 64:
-            # Reject text-glow outlier pixels (keep clean surface inliers within median +- 8 Lab L)
-            anc_l_vals = lab[:, :, 0][anc_far]
-            med_l_anc = float(np.median(anc_l_vals))
-            anc_inlier = anc_far & (np.abs(lab[:, :, 0] - med_l_anc) <= 9.0)
-            if int(anc_inlier.sum()) >= 48:
-                anc_far = anc_inlier
-            from src.text_eraser import _fit_clamped_lighting_plane
-            recon_f = _fit_clamped_lighting_plane(roi_rgb, anc_far, residual_sigmas=(14.0, 28.0, 56.0), gamma_denom=0.30)
-        else:
-            recon_f = 0.20 * telea_f + 0.80 * nc_f
-    elif has_edge_step and max_stroke_r <= 9.0:
-        # Favor Telea FMM heavily to keep crisp diagonal shadow boundary razor-sharp!
-        recon_f = 0.78 * telea_f + 0.22 * nc_f
-    elif max_stroke_r <= 6.0:
-        # Thin normal text strokes: 55% Telea + 45% Harmonic NC -> ultra-smooth + zero gradient step!
-        recon_f = 0.55 * telea_f + 0.45 * nc_f
-    else:
-        # Thick giant bold KPI strokes (e.g. 60.2%, 0.541, 1.85배): 30% Telea + 70% Harmonic NC -> zero pinch artifacts!
-        recon_f = 0.30 * telea_f + 0.70 * nc_f
-
-    # [v9.3.0 Zero-Blur Upgrade for Smooth/Patterned Panels]
-    patch_u8 = np.clip(recon_f, 0.0, 255.0).astype(np.uint8)
-    if is_pure_flat_card:
-        # Pure smooth panel (`Ren S08`): crisp lighting plane + authentic measured micro-grain (ZERO blotches!)
-        sig_c = _measure_high_freq_std(roi_rgb, local_ref, blur_sigma=2.5, min_std=0.20, max_std=2.2)
-        grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
-        patch_f = np.clip(recon_f + grain, 0.0, 255.0)
-    else:
-        try:
-            from src.local_texture_restorer import crisp_coherent_patchmatch_inpaint
-
-            crisp_u8 = crisp_coherent_patchmatch_inpaint(
-                roi_rgb,
-                patch_u8,
-                fill_b.astype(np.uint8) * 255,
-                editable_b=editable_mask_b,
-                graphic_lock_b=g_lock,
-                patch_size=9,
-                seed=seed + 53,
-            )
-            patch_f = crisp_u8.astype(np.float32)
-        except Exception:
-            sig_c = _measure_high_freq_std(roi_rgb, local_ref, blur_sigma=2.5, min_std=0.18, max_std=2.6)
-            grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
-            patch_f = np.clip(recon_f + grain, 0.0, 255.0)
-
-    # Strict Original-Pixel Conservation Blend (ONLY modify fill_b + 1px AA seam!)
-    blend = cv2.GaussianBlur(fill_b.astype(np.float32), (3, 3), 0.45)
-    blend = np.where(fill_b, np.maximum(blend, 0.94), blend * 0.18)
-    blend[~editable_mask_b] = 0.0
-    blend[g_lock] = 0.0
-    b3 = blend[:, :, None]
-
-    out_rgb = np.clip(patch_f * b3 + roi_f * (1.0 - b3), 0.0, 255.0).astype(np.uint8)
-    tax["mode_used"] = "smooth_gradient_edge_aware"
-    tax["fill_px"] = int(fill_b.sum())
+    tax["mode_used"] = meta_2a.get("node", "node2a_halo_free")
+    tax["fill_px"] = int(meta_2a.get("fill_px", int(fill_b.sum())))
     tax["max_stroke_r"] = round(max_stroke_r, 1)
     return out_rgb, tax
 
