@@ -1580,6 +1580,26 @@ def extract_v8_semantic_layers(
                 is_geometric_card=is_geom,
                 birefnet_roi_fn=_run_birefnet_roi,
             )
+            # [v9.7.0 Anti-Text-Hole Alpha Protection]
+            # BiRefNet occasionally tears ragged bites out of bright metallic ribbons/banners where dark
+            # text strokes approach the rim (`Ren S11` top gold ribbon right edge "(産學一致)")!
+            # Restore solid alpha (`>= 0.98`) wherever the original Stage-2 `mask_b` covered a text-bearing
+            # interior (`dilate(erase_stroke_b, 15x15) & mask_b`) so the ribbon never loses a bite!
+            sub_stage2_m = mask_b[ry1:ry2, rx1:rx2]
+            sub_txt_near = (
+                cv2.dilate(erase_stroke_b[ry1:ry2, rx1:rx2].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+                > 127
+            )
+            torn_txt_bite = sub_stage2_m & sub_txt_near & (alpha_f < 0.85)
+            if int(torn_txt_bite.sum()) >= 12:
+                # Smoothly close any torn notch inside Stage-2 mask around text strokes
+                repaired_m = (alpha_f >= 0.50) | torn_txt_bite
+                repaired_m = (
+                    cv2.morphologyEx(repaired_m.astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+                    > 127
+                ) & sub_stage2_m
+                patch_a = cv2.GaussianBlur(repaired_m.astype(np.float32), (3, 3), 0.6)
+                alpha_f = np.where(torn_txt_bite | (repaired_m & sub_txt_near), np.maximum(alpha_f, patch_a), alpha_f)
 
         roi_rgb = img_rgb[ry1:ry2, rx1:rx2].copy()
         roi_obj_b = mask_b[ry1:ry2, rx1:rx2]
@@ -1594,23 +1614,34 @@ def extract_v8_semantic_layers(
         is_br_wm_ornament = (
             int((roi_obj_b & roi_wm_b).sum()) >= 40
             and (ry2 >= h - 40 and rx2 >= w - 60)
-            and (not is_ui)
+            and (("watermark" in str(o.get("label", "")).lower()) or (not is_ui) or (int(roi_obj_b.sum()) <= int(w * h * 0.03)))
             and (int(roi_obj_b.sum()) <= int(w * h * 0.04))
         )
         if is_br_wm_ornament:
+            # [v9.7.0 Full-Context Tight-Mask ZITS Watermark Scrollwork Restoration]
+            # Previously, running ZITS inside the cramped 82px-tall object crop with a wide 9x9 dilated mask
+            # starved ZITS of spiral context and produced a dark blurry patch!
+            # Instead, crop a generous +-56px window directly from raw `img_rgb` with a TIGHT 3x3 watermark
+            # mask (matching the razor-sharp shootout!) and copy only the crisp ornament ROI back!
             from src.zits_restorer import run_zits_structural_inpaint
 
-            wm_orn_m = (
-                cv2.dilate(roi_wm_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+            ctx_pad = 56
+            cx0, cy0 = max(0, rx1 - ctx_pad), max(0, ry1 - ctx_pad)
+            cx1, cy1 = min(w, rx2 + ctx_pad), min(h, ry2 + ctx_pad)
+            ctx_rgb = img_rgb[cy0:cy1, cx0:cx1]
+            ctx_wm = (
+                cv2.dilate((wm_mask[cy0:cy1, cx0:cx1] > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+                > 127
             )
-            roi_rgb, _ = run_zits_structural_inpaint(
-                roi_rgb,
-                wm_orn_m.astype(np.uint8) * 255,
-                editable_b=np.ones_like(roi_obj_b, dtype=bool),
-                graphic_lock_b=np.zeros_like(roi_obj_b, dtype=bool),
+            ctx_clean, _ = run_zits_structural_inpaint(
+                ctx_rgb,
+                ctx_wm.astype(np.uint8) * 255,
+                editable_b=np.ones_like(ctx_wm, dtype=bool),
+                graphic_lock_b=np.zeros_like(ctx_wm, dtype=bool),
                 max_side=512,
                 seed=993 + oi,
             )
+            roi_rgb = ctx_clean[ry1 - cy0 : ry2 - cy0, rx1 - cx0 : rx2 - cx0].copy()
             safe_wm_in_obj = np.zeros_like(roi_wm_b, dtype=bool)
             has_txt_rm = True
         else:

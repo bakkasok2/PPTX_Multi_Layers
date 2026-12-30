@@ -750,9 +750,10 @@ def edge_aware_stroke_inpaint(
     max_stroke_r = float(dist_in.max()) if fill_b.any() else 0.0
 
     if mode == "zits_structural":
-        # [v9.6.0 Graph Node 2C] Local Zero-API ZITS Structural Edge+Wireframe+Inpaint Transformer!
-        # Reconstructs razor-sharp Art-Deco sunburst rays, circular/hexagonal gold bezels,
-        # framed emerald panels, curved metallic surfaces, and scrollwork with ZERO golden fog & ZERO blur!
+        # [v9.7.0 Same-Material Surface Isolation for Narrow Plaques/Ribbons!]
+        # When dark text sits on a narrow bright metallic ribbon/plaque (`Ren S11` "산학일치"/"내수 활성화")
+        # surrounded by dark emerald gears (`|L_ext - L_plaque| > 45`), isolating the connected same-material
+        # ribbon surface prevents ZITS from pouring dark emerald across the bright gold ribbon!
         from src.text_erasure_graph import verify_and_heal_node3_hallucination
         from src.zits_restorer import run_zits_structural_inpaint
 
@@ -762,10 +763,43 @@ def edge_aware_stroke_inpaint(
         if not zits_fill.any():
             zits_fill = fill_b
 
+        zits_edit_b = editable_mask_b
+        # Detect narrow contrasting ribbon/plaque surrounded by opposite-luminance background
+        imm_ring = (
+            cv2.dilate(zits_fill.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) > 127
+        ) & (~zits_fill) & editable_mask_b & (~g_lock)
+        if int(imm_ring.sum()) >= 40:
+            roi_lab_l = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
+            ring_l = roi_lab_l[imm_ring]
+            ring_med_l = float(np.median(ring_l))
+            ring_iqr_l = float(np.percentile(ring_l, 75.0) - np.percentile(ring_l, 25.0))
+            all_l = roi_lab_l[editable_mask_b]
+            opp_dark_frac = float((all_l < ring_med_l - 48.0).mean()) if all_l.size else 0.0
+            opp_bright_frac = float((all_l > ring_med_l + 48.0).mean()) if all_l.size else 0.0
+            # Case A: Bright gold/cream ribbon/plaque (`ring_med_l >= 135`) surrounded by dark emerald (`opp_dark >= 18%`)
+            # Case B: Dark emerald/navy framed panel (`ring_med_l <= 95`) surrounded by bright gold (`opp_bright >= 18%`)
+            if (ring_med_l >= 135.0 and ring_iqr_l <= 42.0 and opp_dark_frac >= 0.18) or (
+                ring_med_l <= 95.0 and ring_iqr_l <= 32.0 and opp_bright_frac >= 0.18
+            ):
+                tol_l = 42.0 if ring_med_l >= 135.0 else 34.0
+                same_l = ((np.abs(roi_lab_l - ring_med_l) <= tol_l) | zits_fill) & editable_mask_b
+                # Keep only components connected to `zits_fill` so distant regions don't confuse ZITS
+                n_sm, lbl_sm = cv2.connectedComponents(same_l.astype(np.uint8), connectivity=8)
+                hit_ids = set(np.unique(lbl_sm[zits_fill])) - {0}
+                if hit_ids:
+                    conn_sm = np.isin(lbl_sm, list(hit_ids))
+                    # Close tiny internal stroke holes inside the ribbon so ribbon stays 1 solid surface
+                    conn_sm = (
+                        cv2.morphologyEx(conn_sm.astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+                        > 127
+                    ) & editable_mask_b
+                    if int((conn_sm & (~zits_fill)).sum()) >= 120:
+                        zits_edit_b = conn_sm
+
         zits_out, used_zits = run_zits_structural_inpaint(
             roi_rgb,
             zits_fill.astype(np.uint8) * 255,
-            editable_b=editable_mask_b,
+            editable_b=zits_edit_b,
             graphic_lock_b=g_lock,
             max_side=768,
             seed=seed + 29,
@@ -774,7 +808,7 @@ def edge_aware_stroke_inpaint(
             roi_rgb,
             zits_out,
             zits_fill,
-            editable_mask_b,
+            zits_edit_b,
             graphic_lock_b=g_lock,
             seed=seed + 41,
         )
@@ -824,22 +858,6 @@ def edge_aware_stroke_inpaint(
             )
         except Exception as _pm_exc:
             logger.debug("[v9.4] Crispness calibration fallback: %s", _pm_exc)
-
-        # [v9.6.1 Node 6 Mask-Only Zero-Outside-Diff Neural Sharpness Gate]
-        try:
-            from src.mask_sharp_restorer import sharpen_mask_only_if_blurry
-
-            lama_out, _ = sharpen_mask_only_if_blurry(
-                roi_rgb,
-                lama_out,
-                lama_fill,
-                editable_b=editable_mask_b,
-                graphic_lock_b=g_lock,
-                sharp_ratio_thr=0.72,
-                blend=0.75,
-            )
-        except Exception as _n6_exc:
-            logger.debug("[v9.6.1] Node 6 sharp gate fallback: %s", _n6_exc)
 
         # [v9.5.0 Graph Node 3] Universal Anti-Hallucination & Color-Gamut Guard:
         # Automatically catches ANY charcoal smudge or bright fake glyph LaMa drew outside clean ring gamut
