@@ -1587,11 +1587,37 @@ def extract_v8_semantic_layers(
         roi_stroke_b = erase_stroke_b[ry1:ry2, rx1:rx2] & (~roi_wm_b)
         roi_glock_b = g_stroke_b[ry1:ry2, rx1:rx2].copy()
         # [v9.4.0] Protect card outer 14px rim from NotebookLM watermark grazing (`Eco S03_m01` terracotta border!):
-        # Only erase watermark inside an object's eroded interior (`erode 25x25`), NEVER slice off a card's bottom border!
+        # Only erase watermark inside an object's eroded interior (`erode 25x25`), EXCEPT when the object
+        # itself IS a bottom-right ornate corner / watermark stamp (`Ren S11_m03`), in which case run 1:1
+        # native ZITS structural reconstruction directly over the full `roi_wm_b` so scrollwork continues crisp!
         roi_obj_interior = cv2.erode(roi_obj_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 127
-        safe_wm_in_obj = roi_wm_b & roi_obj_interior & (~roi_glock_b)
+        is_br_wm_ornament = (
+            int((roi_obj_b & roi_wm_b).sum()) >= 40
+            and (ry2 >= h - 40 and rx2 >= w - 60)
+            and (not is_ui)
+            and (int(roi_obj_b.sum()) <= int(w * h * 0.04))
+        )
+        if is_br_wm_ornament:
+            from src.zits_restorer import run_zits_structural_inpaint
+
+            wm_orn_m = (
+                cv2.dilate(roi_wm_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+            )
+            roi_rgb, _ = run_zits_structural_inpaint(
+                roi_rgb,
+                wm_orn_m.astype(np.uint8) * 255,
+                editable_b=np.ones_like(roi_obj_b, dtype=bool),
+                graphic_lock_b=np.zeros_like(roi_obj_b, dtype=bool),
+                max_side=512,
+                seed=993 + oi,
+            )
+            safe_wm_in_obj = np.zeros_like(roi_wm_b, dtype=bool)
+            has_txt_rm = True
+        else:
+            safe_wm_in_obj = roi_wm_b & roi_obj_interior & (~roi_glock_b)
         inner_stroke = roi_obj_b & (roi_stroke_b | safe_wm_in_obj)
-        has_txt_rm = False
+        if not is_br_wm_ornament:
+            has_txt_rm = False
 
         if int(inner_stroke.sum()) >= 12:
             # [v9.0 L4] 규칙 4 표/격자 일체 개체(Eco S13 등): 내부 줄눈 잠금 + 셀별 독립 Stroke-Only 복원!
@@ -1824,12 +1850,14 @@ def extract_v8_semantic_layers(
             x0, y0 = max(0, sx - pad_s), max(0, sy - pad_s)
             x1, y1 = min(w, sx + sw_s + pad_s), min(h, sy + sh_s + pad_s)
             edit_bg = np.ones((y1 - y0, x1 - x0), dtype=bool)
+            # [v9.6.0] Allow Node 1 to route structured framed bare-text panels (`Ren S05` Step 1/2/3)
+            # directly to ZITS (`force_mode=None`) while smooth studio/paper still runs fast Node 2A!
             cleaned_bg_roi, _ = edge_aware_stroke_inpaint(
                 clean_bg_rgb[y0:y1, x0:x1],
                 comp_s[y0:y1, x0:x1],
                 edit_bg,
                 graphic_lock_b=g_stroke_b[y0:y1, x0:x1],
-                force_mode="smooth_gradient",
+                force_mode=None,
                 seed=881 + sid,
             )
             clean_bg_rgb[y0:y1, x0:x1] = cleaned_bg_roi
@@ -1860,16 +1888,38 @@ def extract_v8_semantic_layers(
             wm_sub_exp = (cv2.dilate(wm_b_l0[wy0:wy1, wx0:wx1].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 127) & (all_obj_mask[wy0:wy1, wx0:wx1] <= 127)
             wm_ring = (cv2.dilate(wm_sub_exp.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))) > 127) & (~wm_sub_exp) & (all_obj_mask[wy0:wy1, wx0:wx1] <= 127)
             if int(wm_ring.sum()) >= 40:
-                wm_l_std = float(np.std(cv2.cvtColor(img_rgb[wy0:wy1, wx0:wx1], cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][wm_ring]))
-                if wm_l_std < 16.0:
+                wm_roi_orig = img_rgb[wy0:wy1, wx0:wx1]
+                wm_l_std = float(np.std(cv2.cvtColor(wm_roi_orig, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][wm_ring]))
+                wm_gray = cv2.cvtColor(wm_roi_orig, cv2.COLOR_RGB2GRAY)
+                wm_canny = float((cv2.Canny(cv2.GaussianBlur(wm_gray, (3, 3), 0.8), 40, 110) > 0)[wm_ring].mean())
+                if wm_l_std < 16.0 and wm_canny < 0.045:
                     wm_clean, _ = restore_halo_free_smooth_node2a(
-                        img_rgb[wy0:wy1, wx0:wx1],
+                        wm_roi_orig,
                         wm_sub_exp,
                         (all_obj_mask[wy0:wy1, wx0:wx1] <= 127),
                         graphic_lock_b=g_stroke_b[wy0:wy1, wx0:wx1],
                         seed=989,
                     )
                     clean_bg_rgb[wy0:wy1, wx0:wx1][wm_sub_exp] = wm_clean[wm_sub_exp]
+                else:
+                    # [v9.6.0 Node 2C ZITS Watermark Structural Reconstruction]
+                    # Ornate/structured corners (`Ren S11_m03` Art-Deco gold scrollwork!) run 1:1 native ZITS
+                    # directly on the raw unblurred corner crop so curved gold vines continue razor-sharp!
+                    from src.zits_restorer import run_zits_structural_inpaint
+
+                    wm_tight_z = (
+                        cv2.dilate(wm_b_l0[wy0:wy1, wx0:wx1].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+                    ) & (all_obj_mask[wy0:wy1, wx0:wx1] <= 127)
+                    wm_z_clean, _ = run_zits_structural_inpaint(
+                        wm_roi_orig,
+                        wm_tight_z.astype(np.uint8) * 255,
+                        editable_b=(all_obj_mask[wy0:wy1, wx0:wx1] <= 127),
+                        graphic_lock_b=np.zeros_like(wm_tight_z, dtype=bool),
+                        max_side=512,
+                        seed=991,
+                    )
+                    # Replace full LaMa watermark zone (`wm_sub_exp`) with crisp ZITS + untouched original surround!
+                    clean_bg_rgb[wy0:wy1, wx0:wx1][wm_sub_exp] = wm_z_clean[wm_sub_exp]
 
     clean_bg_rgb, final_items, node4_qa = run_node4_residual_ocr_gate(
         img_rgb,

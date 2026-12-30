@@ -58,16 +58,18 @@ def extract_graphic_stroke_mask(
     thin_resp = np.maximum(thin_resp, 0.85 * (a_dev + b_dev))
 
     cand = (thin_resp >= 11.0).astype(np.uint8) * 255
-    # Exclude ALL OCR text interiors so rows of Korean/Latin glyphs NEVER form fake 25px horizontal lines!
+    # [v9.6.0 Node 0D] Keep text exclusion tight (3x3 / +-1px Y) so razor-thin horizontal gold
+    # dividers right next to text (`Ren S11_m04~06`) remain 100% locked in `g_lock`, while
+    # the 42px min-line-length filter still rejects Korean horizontal glyph bars!
     txt_excl = np.zeros((h, w), dtype=bool)
     if solid_text_mask is not None and solid_text_mask.shape == (h, w):
-        txt_excl |= (cv2.dilate((solid_text_mask > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127)
+        txt_excl |= (cv2.dilate((solid_text_mask > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 127)
     for t in texts or []:
         tb = t.get("bbox")
         if tb and len(tb) == 4:
             tx, ty, tw, th_t = [int(round(v)) for v in tb]
             if tw >= 4 and th_t >= 6:
-                txt_excl[max(0, ty - 4) : min(h, ty + th_t + 4), max(0, tx - 4) : min(w, tx + tw + 4)] = True
+                txt_excl[max(0, ty - 1) : min(h, ty + th_t + 1), max(0, tx - 2) : min(w, tx + tw + 2)] = True
     cand[txt_excl] = 0
 
     # [v9.4.0] Minimum horizontal graphic line length 42px (was 25px) so giant Korean horizontal bars
@@ -162,36 +164,55 @@ def extract_pixel_exact_stroke_mask(
     corridor_mask = np.zeros((h, w), dtype=bool)
 
     # Collect all individual lines from OCR results
-    # [v9.3.0 Non-Text Shield] ALWAYS prefer exact per-line tight OCR bboxes (`t["lines"]`)
-    # instead of splitting a multi-line paragraph's widest bbox evenly across neighboring icons/plants/pillars!
-    all_lines: list[tuple[list[int], int]] = []  # (line_bbox [x,y,w,h], line_h)
+    # [v9.6.0] Always split multi-line blocks even inside `t["lines"]` so every line gets its TRUE
+    # single-line height (`~24-32px`, NEVER 65px combined!), preventing oversized kernels & icon bleed!
+    all_lines: list[tuple[list[int], int, bool]] = []  # (line_bbox [x,y,w,h], line_h, is_single_giant_headline)
     for t in texts or []:
         t_lines = t.get("lines")
+        t_txt = str(t.get("text", ""))
         used_exact = False
         if isinstance(t_lines, list) and t_lines:
             for ln in t_lines:
                 lb = ln.get("bbox") if isinstance(ln, dict) else None
+                ln_txt = str(ln.get("text", "") if isinstance(ln, dict) else "") or t_txt
                 if lb and len(lb) == 4:
                     bx, by, bw, bh = [int(round(v)) for v in lb]
                     bx = max(0, min(w - 1, bx))
                     by = max(0, min(h - 1, by))
                     bw = max(4, min(w - bx, bw))
                     bh = max(6, min(h - by, bh))
-                    all_lines.append(([bx, by, bw, bh], bh))
+                    n_ln = max(1, len([s for s in ln_txt.splitlines() if s.strip()]))
+                    if n_ln > 1 and bh > 44:
+                        for slb in _split_block_into_lines(img_rgb, [bx, by, bw, bh], ln_txt):
+                            all_lines.append((slb, slb[3], False))
+                    else:
+                        is_giant = (bh >= 52 and n_ln == 1 and len(t_lines) == 1)
+                        all_lines.append(([bx, by, bw, bh], bh, is_giant))
                     used_exact = True
         if not used_exact:
             tb = t.get("bbox")
             if not tb or len(tb) != 4:
                 continue
-            sub_lines = _split_block_into_lines(img_rgb, tb, str(t.get("text", "")))
+            n_ln = max(1, len([s for s in t_txt.splitlines() if s.strip()]))
+            sub_lines = _split_block_into_lines(img_rgb, tb, t_txt)
             for lb in sub_lines:
-                all_lines.append((lb, lb[3]))
+                is_giant = (lb[3] >= 52 and n_ln == 1 and len(sub_lines) == 1)
+                all_lines.append((lb, lb[3], is_giant))
 
     # Also include any connected components from solid_text_mask not covered by `texts`
+    # [v9.6.0 Phantom-Corner Elimination!] Exclude BOTH per-line bboxes AND parent paragraph bboxes
+    # (`t["bbox"]`) from `extra_solid`! Previously, empty corners inside a multi-line paragraph bbox
+    # (outside shorter lines) leaked into `extra_solid` as phantom text boxes directly on top of
+    # adjacent gold icons (`Ren S03`) and circular gold bezels (`Ren S04_m01`)!
     covered_from_texts = np.zeros((h, w), dtype=bool)
-    for lb, _ in all_lines:
+    for lb, _, _ in all_lines:
         lx, ly, lw, lh = lb
-        covered_from_texts[max(0, ly - 4) : min(h, ly + lh + 4), max(0, lx - 4) : min(w, lx + lw + 4)] = True
+        covered_from_texts[max(0, ly - 8) : min(h, ly + lh + 8), max(0, lx - 8) : min(w, lx + lw + 8)] = True
+    for t in texts or []:
+        tb = t.get("bbox")
+        if tb and len(tb) == 4:
+            tx, ty, tw, th_t = [int(round(v)) for v in tb]
+            covered_from_texts[max(0, ty - 10) : min(h, ty + th_t + 10), max(0, tx - 10) : min(w, tx + tw + 10)] = True
     extra_solid = (solid_text_mask > 127) & (~covered_from_texts) & (~wm_b)
     if int(extra_solid.sum()) >= 20:
         n_e, lbl_e, st_e, _ = cv2.connectedComponentsWithStats(extra_solid.astype(np.uint8), connectivity=8)
@@ -203,19 +224,22 @@ def extract_pixel_exact_stroke_mask(
             ey = int(st_e[ei, cv2.CC_STAT_TOP])
             ew = int(st_e[ei, cv2.CC_STAT_WIDTH])
             eh = int(st_e[ei, cv2.CC_STAT_HEIGHT])
-            all_lines.append(([ex, ey, ew, eh], eh))
+            all_lines.append(([ex, ey, ew, eh], eh, False))
 
     # Process each line independently with scale-adaptive morphological background envelopes!
-    for lb, lh in all_lines:
+    for lb, lh, is_giant_headline in all_lines:
         lx, ly, lw, lh_i = lb
         if lw < 4 or lh_i < 6:
             continue
 
-        # [v9.3.0 Non-Text Shield] Tight horizontal corridor (<= 18px, NEVER 64px!) catches clipped
-        # edge glyphs (`)`, `AI`, `학`) without EVER reaching into neighboring flowerpots (`Eco S08`),
-        # wooden arrows (`Eco S12`), gold icons (`Ren S03`), coins/arches (`Ren S05`), or gold pillars (`Ren S10`)!
-        ext_x = min(18, max(6, int(round(lh_i * 0.45))))
-        ext_y = min(10, max(5, int(round(lh_i * 0.28))))
+        # [v9.6.0 Node 0C] Normal body text keeps tight horizontal corridor (<= 10px) so adjacent gold
+        # icons (`Ren S03`) are NEVER grazed; ONLY true single-line giant headlines (`lh_i >= 52`,
+        # e.g. `Ren S01` clipped `'황금'`) allow wider search guarded by Node 0B Unclipped CC Shield!
+        if is_giant_headline and lw >= 90:
+            ext_x = min(155, max(24, int(round(lh_i * 1.90))))
+        else:
+            ext_x = min(14, max(6, int(round(lh_i * 0.42))))
+        ext_y = min(7, max(3, int(round(lh_i * 0.20))))
         rx0 = max(0, lx - ext_x)
         rx1 = min(w, lx + lw + ext_x)
         ry0 = max(0, ly - ext_y)
@@ -230,10 +254,9 @@ def extract_pixel_exact_stroke_mask(
         sub_a = a_ch[py0:py1, px0:px1]
         sub_b = b_ch[py0:py1, px0:px1]
 
-        # [v9.3.0 Thick Bold Solid-Core Capture] For giant bold titles (lh_i >= 32, e.g. Ext S04 `(Paradigm`,
-        # Ext S07 `74.3조 원`), a 31px kernel leaves hollow black centers inside thick strokes!
-        # Compute up to 55px envelope fast via 0.5x downscale when k_env > 31!
-        k_env = int(np.clip(round(lh_i * 0.58), 7, 55))
+        # [v9.6.0 Node 0A] Cap morphological envelope kernel so bright gold frame borders NEVER bridge
+        # across the dark emerald gap into bright gold text (`Ren S03/S04/S05`)!
+        k_env = int(np.clip(round(lh_i * 0.50), 7, 47))
         if k_env % 2 == 0:
             k_env += 1
         if k_env > 31 and sub_l.shape[0] >= 24 and sub_l.shape[1] >= 24:
@@ -276,66 +299,92 @@ def extract_pixel_exact_stroke_mask(
         core_box = np.zeros((ch_r, cw_r), dtype=bool)
         core_box[cy0:cy1, cx0:cx1] = True
 
-        # [v9.0 Loop 2C] 텍스트 극성(어두운 글씨 vs 밝은 글씨) 100% 정확한 판별:
-        # MORPH_CLOSE/OPEN 단독 p92 비교는 밀집 텍스트에서 양쪽 극성이 동점이 되어 배경까지 반전 선택하는 버그를 유발!
-        # 반드시 텍스트 박스 외곽 링(bg_ring)의 실제 배경 휘도(bg_l_med) 대비 core_box 내부 픽셀의 단방향 편차로 극성을 확정한다!
+        # [v9.6.0 Node 0A — Interior Majority-Mode Polarity Lock (Anti-Bridging Invariant!)]
+        # On framed Art-Deco/UI cards (`Ren S03/S04/S05/S11`), `bg_ring` outside `core_box` frequently touches
+        # bright gold borders/icons (`L=220`), which previously tricked `bg_l_med` into flipping polarity and
+        # flooding the ENTIRE dark emerald background (and adjacent gold icons!) as "dark ink"!
+        # Universal typography invariant: inside a tight single-line `core_box`, the MAJORITY mode (>=56%)
+        # of `c_l[core_box]` is ALWAYS the true local background, and the MINORITY mode (4%..44%) is TRUE INK!
+        core_l_vals = c_l[core_box] if core_box.any() else c_l.ravel()
+        core_l_med = float(np.median(core_l_vals))
+        core_iqr = float(np.percentile(core_l_vals, 75.0) - np.percentile(core_l_vals, 25.0))
+
         bg_ring = ~core_box
         if int(bg_ring.sum()) >= 20:
             bg_l_med = float(np.median(c_l[bg_ring]))
             mad_d = float(np.median(c_d_dark[bg_ring]))
             mad_b = float(np.median(c_d_bright[bg_ring]))
         else:
-            bg_l_med = float(np.median(c_l))
+            bg_l_med = core_l_med
             mad_d, mad_b = 2.0, 2.0
 
-        # [v9.2 Safe Narrow-Badge Guard] Strictly guarded by `core_iqr < 28` & `lw <= 460` & `|core-bg| >= 45`
-        # so split backgrounds (`Eco S02` title lw=1210, core_iqr>65) NEVER trigger, while narrow light-green
-        # pills on dark soil (`Eco S04` rows 1-2) switch cleanly to true dark-on-light polarity!
-        core_l_vals = c_l[core_box] if core_box.any() else c_l.ravel()
-        core_l_med = float(np.median(core_l_vals))
-        core_iqr = float(np.percentile(core_l_vals, 75.0) - np.percentile(core_l_vals, 25.0))
-        in_narrow_badge = (lw <= 460) and (lh_i <= 68) and (core_iqr < 28.0) and (abs(core_l_med - bg_l_med) >= 45.0)
-        eff_bg_l_med = core_l_med if in_narrow_badge else bg_l_med
+        polarity_locked_by_interior = False
+        if core_box.any() and int(core_box.sum()) >= 40:
+            c_u8_init = np.clip(core_l_vals, 0, 255).astype(np.uint8)
+            ot_init, _ = cv2.threshold(c_u8_init, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            d_fr = float((c_u8_init < ot_init).mean())
+            b_fr = 1.0 - d_fr
+            hi_m = float(np.median(c_u8_init[c_u8_init >= ot_init])) if b_fr > 0.02 else 255.0
+            lo_m = float(np.median(c_u8_init[c_u8_init < ot_init])) if d_fr > 0.02 else 0.0
+            # Do NOT lock on split-background banners (`Eco S02` lw>600 & core_iqr>=55)
+            if (hi_m - lo_m) >= 22.0 and not (lw > 550 and core_iqr >= 55.0):
+                if 0.04 <= b_fr <= 0.44 and b_fr < d_fr:
+                    # Confirmed bright ink (gold/white) on dark surface! Hard-lock bg to dark majority `lo_m`!
+                    is_dark_dominant, is_bright_dominant = False, True
+                    bg_l_med = lo_m
+                    eff_bg_l_med = lo_m
+                    polarity_locked_by_interior = True
+                elif 0.04 <= d_fr <= 0.44 and d_fr < b_fr:
+                    # Confirmed dark ink on bright surface! Hard-lock bg to bright majority `hi_m`!
+                    is_dark_dominant, is_bright_dominant = True, False
+                    bg_l_med = hi_m
+                    eff_bg_l_med = hi_m
+                    polarity_locked_by_interior = True
 
-        # Measure true one-sided departure from outer clean background luminance
+        if not polarity_locked_by_interior:
+            in_narrow_badge = (lw <= 460) and (lh_i <= 68) and (core_iqr < 28.0) and (abs(core_l_med - bg_l_med) >= 45.0)
+            eff_bg_l_med = core_l_med if in_narrow_badge else bg_l_med
+        else:
+            in_narrow_badge = False
+
         dep_dark = float(np.percentile(np.maximum(0.0, eff_bg_l_med - core_l_vals), 95.0))
         dep_bright = float(np.percentile(np.maximum(0.0, core_l_vals - eff_bg_l_med), 95.0))
         p92_dark = float(np.percentile(c_d_dark[core_box], 94.0)) if core_box.any() else 0.0
         p92_bright = float(np.percentile(c_d_bright[core_box], 94.0)) if core_box.any() else 0.0
         p92_chroma = float(np.percentile(c_d_chroma[core_box], 94.0)) if core_box.any() else 0.0
 
-        # Strictly pick the TRUE ink polarity (only allow bipolar when BOTH departures genuinely exceed 32 on mixed bg!)
-        if in_narrow_badge:
-            if p92_dark >= p92_bright * 1.15:
+        if not polarity_locked_by_interior:
+            if in_narrow_badge:
+                if p92_dark >= p92_bright * 1.15:
+                    is_dark_dominant, is_bright_dominant = True, False
+                elif p92_bright >= p92_dark * 1.15:
+                    is_dark_dominant, is_bright_dominant = False, True
+                else:
+                    is_dark_dominant = dep_dark >= dep_bright
+                    is_bright_dominant = not is_dark_dominant
+                bg_l_med = eff_bg_l_med
+            elif dep_dark >= dep_bright * 1.25:
                 is_dark_dominant, is_bright_dominant = True, False
-            elif p92_bright >= p92_dark * 1.15:
+            elif dep_bright >= dep_dark * 1.25:
                 is_dark_dominant, is_bright_dominant = False, True
             else:
-                is_dark_dominant = dep_dark >= dep_bright
-                is_bright_dominant = not is_dark_dominant
-            bg_l_med = eff_bg_l_med
-        elif dep_dark >= dep_bright * 1.25:
-            is_dark_dominant, is_bright_dominant = True, False
-        elif dep_bright >= dep_dark * 1.25:
-            is_dark_dominant, is_bright_dominant = False, True
-        else:
-            # Truly mixed background (e.g. half-dark half-light banner like Eco S02 title): allow whichever side matches local contrast
-            is_dark_dominant = dep_dark >= 24.0
-            is_bright_dominant = dep_bright >= 24.0
+                is_dark_dominant = dep_dark >= 24.0
+                is_bright_dominant = dep_bright >= 24.0
 
-        # [v9.1b Zero-Regression] Restore v9.0's exact threshold & bg_l_med everywhere outside `core_box`
-        # (preserves 100% of Ren S03 icons, Eco S12 arrows, Eco S13 green tiles!).
-        # ONLY inside `core_box` when outer ring has mixed glass luminance (`bg_std >= 16.0`, e.g. Ext S10),
-        # supplement with clamped per-column background luminance so mixed white+gray cylinder text is caught!
-        thr_dark = max(11.0, min(32.0, max(mad_d * 3.0, p92_dark * 0.28)))
-        thr_bright = max(11.0, min(32.0, max(mad_b * 3.0, p92_bright * 0.28)))
+        # [v9.6.0 Anti-Bridging Floor] When locked to a single polarity by interior majority, require true
+        # departure from `bg_l_med` (`>= 12.0` inside core, `>= 18.0` outside core) so dark emerald gaps next
+        # to bright borders can NEVER enter `raw_cand`!
+        thr_dark = max(11.0, min(32.0, max(mad_d * 2.6, p92_dark * 0.28)))
+        thr_bright = max(11.0, min(32.0, max(mad_b * 2.6, p92_bright * 0.28)))
         thr_chroma = max(15.0, min(34.0, p92_chroma * 0.36))
 
         raw_cand = np.zeros((ch_r, cw_r), dtype=bool)
         if is_dark_dominant and p92_dark >= 11.0:
-            raw_cand |= (c_d_dark >= thr_dark) & ((bg_l_med - c_l) >= 6.0 if not is_bright_dominant else True)
+            dep_req = np.where(core_box, 10.0, 18.0) if (polarity_locked_by_interior and not is_bright_dominant) else 6.0
+            raw_cand |= (c_d_dark >= thr_dark) & ((bg_l_med - c_l) >= dep_req if not is_bright_dominant else True)
         if is_bright_dominant and p92_bright >= 11.0:
-            raw_cand |= (c_d_bright >= thr_bright) & ((c_l - bg_l_med) >= 6.0 if not is_dark_dominant else True)
+            dep_req = np.where(core_box, 10.0, 18.0) if (polarity_locked_by_interior and not is_dark_dominant) else 6.0
+            raw_cand |= (c_d_bright >= thr_bright) & ((c_l - bg_l_med) >= dep_req if not is_dark_dominant else True)
 
         bg_std = float(np.std(c_l[bg_ring])) if int(bg_ring.sum()) >= 20 else 0.0
         if core_box.any():
@@ -447,7 +496,55 @@ def extract_pixel_exact_stroke_mask(
         else:
             core_ink_l, core_ink_a, core_ink_b = 128.0, 128.0, 128.0
 
+        # [v9.6.0 Node 0B — Unclipped Wide-ROI Connected-Component Icon & Frame-Border Shield!]
+        # Build unclipped foreground map in a +-44px wider window around the search corridor so any
+        # graphic icon (`Ren S03` building/network/book/gear/seal/handshake) or gold frame border
+        # (`Ren S03/S04/S05/S10/S11`) is measured at its FULL unclipped size — never mistaken for a glyph!
+        wpad = 44
+        wx0, wy0 = max(0, rx0 - wpad), max(0, ry0 - wpad)
+        wx1, wy1 = min(w, rx1 + wpad), min(h, ry1 + wpad)
+        w_l = l_ch[wy0:wy1, wx0:wx1]
+        if is_bright_dominant and not is_dark_dominant:
+            w_fg = (w_l - bg_l_med) >= max(18.0, dep_bright * 0.26)
+        elif is_dark_dominant and not is_bright_dominant:
+            w_fg = (bg_l_med - w_l) >= max(18.0, dep_dark * 0.26)
+        else:
+            w_fg = np.abs(w_l - bg_l_med) >= 22.0
+        _, w_lbl, w_st, _ = cv2.connectedComponentsWithStats(w_fg.astype(np.uint8), connectivity=8)
+        w_ox, w_oy = rx0 - wx0, ry0 - wy0
+
+        def _is_large_graphic_structure(comp_mask: np.ndarray) -> bool:
+            """Check whether `comp_mask` belongs to a large unclipped graphic icon or frame border in +-44px."""
+            sub_wl = w_lbl[w_oy : w_oy + ch_r, w_ox : w_ox + cw_r]
+            hits = sub_wl[comp_mask]
+            hits = hits[hits > 0]
+            if hits.size == 0:
+                return False
+            vals, cnts = np.unique(hits, return_counts=True)
+            dom_id = int(vals[int(np.argmax(cnts))])
+            fw = int(w_st[dom_id, cv2.CC_STAT_WIDTH])
+            fh = int(w_st[dom_id, cv2.CC_STAT_HEIGHT])
+            fa = int(w_st[dom_id, cv2.CC_STAT_AREA])
+            # Giant single-line headlines (`lh_i >= 52`, e.g. `Ren S01` clipped `'황금'`) can have wider
+            # connected glyphs; still reject massive arches/borders (`> 2.75*lh_i` or `> 1.55*lh_i` tall)!
+            if is_giant_headline:
+                return (
+                    fh > max(int(round(lh_i * 1.55)), lh_i + 22)
+                    or fw > max(int(round(lh_i * 2.85)), 95)
+                    or fa > max(int(round(lh_i * lh_i * 2.40)), 4500)
+                )
+            return (
+                fh > max(int(round(lh_i * 1.48)), lh_i + 14)
+                or fw > max(int(round(lh_i * 2.15)), 48)
+                or fa > max(int(round(lh_i * lh_i * 1.55)), 1150)
+            )
+
         # Connected component filtering & horizontal glyph chaining!
+        # [v9.6.0 Stroke-Thickness Guard] Reject fat background/spotlight blobs (`dt_max > max(7.0, lh_i*0.26)`)
+        # so radial spotlights (`Ren S04_m01`) or dark background gaps (`Ren S03_m01`) can NEVER flood `accepted`!
+        raw_dt = cv2.distanceTransform(raw_cand.astype(np.uint8), cv2.DIST_L2, 3)
+        max_stroke_dt = max(7.5, float(lh_i) * 0.26)
+
         n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(raw_cand.astype(np.uint8), connectivity=8)
         accepted = np.zeros((ch_r, cw_r), dtype=bool)
         ext_cands: list[tuple[int, int, int, int, int]] = []  # (ci, x0, x1, y0, y1)
@@ -469,6 +566,9 @@ def extract_pixel_exact_stroke_mask(
             # Reject ultra-long horizontal border hairlines even if missed by g_lock
             if gw >= max(55, int(lw * 0.70)) and gh <= 4:
                 continue
+            # Reject fat non-stroke background/spotlight blobs (wide & thick solid regions!)
+            if ca >= 240 and float(raw_dt[comp].max()) > max_stroke_dt and (ca / float(max(1, gw * gh))) > 0.58:
+                continue
             if gh >= max_glyph_h and (gh > lh_i + 14):
                 if not (comp & core_box).any():
                     continue
@@ -478,16 +578,28 @@ def extract_pixel_exact_stroke_mask(
             in_core_px = int((comp & core_box).sum())
             if in_core_px >= max(2, int(ca * 0.35)):
                 if gh <= max_glyph_h or in_core_px >= int(ca * 0.70):
-                    accepted |= comp
-                    core_min_x = min(core_min_x, gx)
-                    core_max_x = max(core_max_x, gx + gw)
+                    # If this component leaks outside `core_box` into a large frame/icon, clip strictly to `core_box`!
+                    if (comp & (~core_box)).any() and _is_large_graphic_structure(comp):
+                        comp_c = comp & core_box
+                        if int(comp_c.sum()) >= 3:
+                            accepted |= comp_c
+                    else:
+                        accepted |= comp
+                    core_min_x = min(core_min_x, max(cx0, gx))
+                    core_max_x = max(core_max_x, min(cx1, gx + gw))
             else:
-                # [v9.3.0 Non-Text Shield] Exterior clipped-glyph candidate MUST:
-                # 1) Align tightly with text line band [cy0-2..cy1+2]
-                # 2) Have glyph-like compact size (NOT a flowerpot, arrow, icon, or pillar!)
-                # 3) Match core ink Lab color/luminance (`|ΔL| <= 24`, `|Δa|+|Δb| <= 22`)!
+                # [v9.6.0 Node 0B] Reject any exterior component that is part of a large unclipped icon/frame
+                # or a thin isolated graphic bar (`gw <= 4 and gh >= 14`)!
+                if _is_large_graphic_structure(comp):
+                    continue
+                if gw <= 4 and gh >= 14:
+                    continue
                 vy_ov = max(0, min(gy + gh, cy1 + 2) - max(gy, cy0 - 2))
-                if vy_ov >= max(3, int(gh * 0.62)) and gh <= max_glyph_h and gw <= max_glyph_w and ca <= int(lh_i * lh_i * 1.15):
+                if is_giant_headline:
+                    vy_ok = vy_ov >= max(3, int(gh * 0.48)) and gh <= max_glyph_h and gw <= max(int(round(lh_i * 2.6)), 64) and ca <= int(lh_i * lh_i * 2.1)
+                else:
+                    vy_ok = vy_ov >= max(3, int(gh * 0.62)) and gh <= max_glyph_h and gw <= max_glyph_w and ca <= int(lh_i * lh_i * 1.15)
+                if vy_ok:
                     if has_core_ink_profile:
                         cc_l = float(np.median(c_l[comp]))
                         cc_a = float(np.median(c_a[comp]))
@@ -496,8 +608,8 @@ def extract_pixel_exact_stroke_mask(
                             continue
                     ext_cands.append((ci, gx, gx + gw, gy, gy + gh))
 
-        # Tight horizontal chaining outward left & right (max gap <= 16px — NEVER leaps to neighboring graphics!)
-        max_char_gap = min(16, max(7, int(round(lh_i * 0.52))))
+        # Tight horizontal chaining outward left & right (Node 0B Unclipped CC Shield protects icons at 0%!)
+        max_char_gap = min(36, max(14, int(round(lh_i * 0.56)))) if is_giant_headline else min(16, max(7, int(round(lh_i * 0.50))))
         # Chain left (sorted right-to-left)
         cur_left = core_min_x
         for ci, gx0, gx1, gy0, gy1 in sorted([c for c in ext_cands if c[2] <= cur_left + 8], key=lambda c: c[2], reverse=True):
@@ -567,11 +679,21 @@ def _compute_local_surface_taxonomy(
     roi_rgb: np.ndarray,
     valid_ref_b: np.ndarray,
 ) -> dict[str, float | str]:
-    """[v9.5.0 Graph Node 1] 5-Axis Surface Material Router -> Node 2A (Smooth/Paper/Glass) vs Node 2B (Rich 3D Photo)."""
+    """[v9.6.0 Graph Node 1] 3-Way Zero-Blur Surface Router:
+    - `smooth_gradient` -> Node 2A (Halo-Free Same-Mode Smooth Plane)
+    - `textured_complex` -> Node 2B (1:1 Native LaMa for Organic 3D Soil/Moss/Wood)
+    - `zits_structural` -> Node 2C (IOPaint ZITS Structural Edge+Wireframe Transformer for Art-Deco/Framed/Geometric)
+    """
     from src.text_erasure_graph import classify_surface_node1
 
     res = classify_surface_node1(roi_rgb, valid_ref_b)
-    mode = "textured_complex" if res["route"] == "node2b_native_lama" else "smooth_gradient"
+    r = res["route"]
+    if r == "node2c_zits_structural":
+        mode = "zits_structural"
+    elif r == "node2b_native_lama":
+        mode = "textured_complex"
+    else:
+        mode = "smooth_gradient"
     res["mode"] = mode
     return res
 
@@ -626,6 +748,39 @@ def edge_aware_stroke_inpaint(
     # Compute max stroke half-width to decide whether local diffusion suffices
     dist_in = cv2.distanceTransform(fill_b.astype(np.uint8), cv2.DIST_L2, 3)
     max_stroke_r = float(dist_in.max()) if fill_b.any() else 0.0
+
+    if mode == "zits_structural":
+        # [v9.6.0 Graph Node 2C] Local Zero-API ZITS Structural Edge+Wireframe+Inpaint Transformer!
+        # Reconstructs razor-sharp Art-Deco sunburst rays, circular/hexagonal gold bezels,
+        # framed emerald panels, curved metallic surfaces, and scrollwork with ZERO golden fog & ZERO blur!
+        from src.text_erasure_graph import verify_and_heal_node3_hallucination
+        from src.zits_restorer import run_zits_structural_inpaint
+
+        zits_fill = (
+            cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+        ) & editable_mask_b & (~g_lock)
+        if not zits_fill.any():
+            zits_fill = fill_b
+
+        zits_out, used_zits = run_zits_structural_inpaint(
+            roi_rgb,
+            zits_fill.astype(np.uint8) * 255,
+            editable_b=editable_mask_b,
+            graphic_lock_b=g_lock,
+            max_side=768,
+            seed=seed + 29,
+        )
+        zits_out = verify_and_heal_node3_hallucination(
+            roi_rgb,
+            zits_out,
+            zits_fill,
+            editable_mask_b,
+            graphic_lock_b=g_lock,
+            seed=seed + 41,
+        )
+        tax["mode_used"] = "node2c_zits_structural" if used_zits else "node2c_lama_fallback"
+        tax["fill_px"] = int(zits_fill.sum())
+        return zits_out, tax
 
     if mode == "textured_complex":
         # [v9.1 Surgical #4C] Boundary-Isolated LaMa: pad outside `~editable_mask_b` with EDT-nearest

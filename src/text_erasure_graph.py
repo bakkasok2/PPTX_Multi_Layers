@@ -37,7 +37,11 @@ def classify_surface_node1(
     roi_rgb: np.ndarray,
     valid_ref_b: np.ndarray,
 ) -> dict[str, Any]:
-    """Node 1: 평탄/종이/유리/에메랄드(Node 2A) vs 진짜 고질감 3D 사진 표면(Node 2B) 정밀 라우터."""
+    """Node 1 (v9.6.0): 3-Way Causal Surface Router:
+    - `node2a_halo_free`: 순수 평탄/종이/스튜디오/유리 카드 (`Ext S03/04/07/09/10`, `Eco S08/10/13/14/15`)
+    - `node2b_native_lama`: 진짜 유기적 3D 사진 질감(흙·자갈·이끼·나무결: `Eco S05/S07/S12`)
+    - `node2c_zits_structural`: 기하 구조·아르데코 방사선·금색 프레임·곡면 금속·당초문양 (`Ren S01/03/04/05/10/11`)
+    """
     from src.text_eraser import _measure_high_freq_std
 
     if int(valid_ref_b.sum()) < 32:
@@ -48,26 +52,43 @@ def classify_surface_node1(
     gray_blur = cv2.GaussianBlur(gray, (3, 3), 0.8)
     canny = cv2.Canny(gray_blur, 40, 110) > 0
 
+    l_vals = lab[:, :, 0][valid_ref_b]
     hf_std = float(np.mean(_measure_high_freq_std(roi_rgb, valid_ref_b, blur_sigma=2.5, min_std=0.0, max_std=25.0)))
     ab_std = float(0.5 * (np.std(lab[:, :, 1][valid_ref_b]) + np.std(lab[:, :, 2][valid_ref_b])))
-    l_std = float(np.std(lab[:, :, 0][valid_ref_b]))
+    l_std = float(np.std(l_vals))
+    l_span = float(np.percentile(l_vals, 95.0) - np.percentile(l_vals, 5.0))
     canny_dens = float(canny[valid_ref_b].mean())
-    med_l = float(np.median(lab[:, :, 0][valid_ref_b]))
+    med_l = float(np.median(l_vals))
 
-    # Strictly route ONLY genuinely rich 3D textured photo surfaces (soil/pebbles/moss/wood/ornate 3D) to LaMa!
-    # Smooth white studio (`Ext S03/04/07/09/10`), cream paper (`Eco S08/10/11/13/14/15`), glass bars (`Ext S06/12/13`),
-    # and Art-Deco gold/emerald banners (`Ren S01/08/11`) stay on Node 2A -> ZERO LaMa charcoal smudges & ZERO alien letters!
-    is_rich_3d_texture = (
-        (hf_std >= 6.2 and canny_dens >= 0.055)
-        or (canny_dens >= 0.115 and hf_std >= 4.8)
-        or (ab_std >= 14.0 and canny_dens >= 0.070)
+    # 1) Organic 3D photorealistic textures (soil/pebbles/moss/wood — Deck 2 Eco S05/S07/S12): keep 1:1 Native LaMa!
+    #    Distinguished by very high micro-grain `hf_std >= 7.2` with dense organic micro-edges.
+    is_organic_3d = (hf_std >= 7.2 and canny_dens >= 0.065) or (ab_std >= 15.0 and hf_std >= 6.2 and canny_dens >= 0.075)
+
+    # 2) Structured geometric / Art-Deco / framed dark-or-metallic surfaces (`Ren S01/03/04/05/10/11`):
+    #    Route to ZITS (Wireframe + Edge Structural Transformer) so crisp gold bezels, sunburst rays,
+    #    curved metallic arches, and dark emerald panels are restored with ZERO blur & ZERO golden fog!
+    #    Never triggers on uniform white studio (`med_l>180, l_span<35`) or smooth cream paper (`Eco S08/10/13/14/15`)!
+    is_structured_geometric = (
+        (canny_dens >= 0.042 and l_span >= 48.0 and med_l <= 185.0)
+        or (l_std >= 22.0 and canny_dens >= 0.030 and med_l <= 185.0)
+        or (med_l <= 115.0 and l_span >= 55.0 and canny_dens >= 0.025)
     )
-    route = "node2b_native_lama" if is_rich_3d_texture else "node2a_halo_free"
+
+    if is_organic_3d:
+        route = "node2b_native_lama"
+    elif is_structured_geometric:
+        route = "node2c_zits_structural"
+    elif (hf_std >= 6.2 and canny_dens >= 0.055) or (canny_dens >= 0.115 and hf_std >= 4.8):
+        route = "node2b_native_lama"
+    else:
+        route = "node2a_halo_free"
+
     return {
         "route": route,
         "hf_std": round(hf_std, 2),
         "ab_std": round(ab_std, 2),
         "l_std": round(l_std, 2),
+        "l_span": round(l_span, 1),
         "canny_dens": round(canny_dens, 4),
         "med_l": round(med_l, 1),
     }
@@ -183,17 +204,24 @@ def restore_halo_free_smooth_node2a(
                 gamma_denom=0.25,
             )
     else:
-        # Surface with real step/gradient (e.g. diagonal shadow Eco S14, curved gold highlight, glass edge):
-        # Pre-neutralize halo_fill ring before Telea so Telea NEVER pulls halo gray into the hole!
-        nc_f, _ = _multiscale_normalized_convolution(roi_f, clean_far, sigmas=(4.0, 10.0, 22.0, 44.0), gamma_denom=0.20)
-        nc_f = _harmonic_boundary_match(nc_f, roi_f, halo_fill, clean_far)
+        # [v9.6.0 Same-Mode Border-Leak Shield] Even when Node 2A runs on a framed/high-contrast surface,
+        # NEVER average contrasting bright gold borders (`L=210`) into dark emerald panels (`L=45`) via
+        # sigma=44px Gaussian NC! Filter anchors to the same luminance mode as the immediate clean ring!
+        imm_ring = (
+            cv2.dilate(halo_fill.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))) > 127
+        ) & clean_far
+        mode_l = float(np.median(lab[:, :, 0][imm_ring])) if int(imm_ring.sum()) >= 24 else l_med
+        same_mode_far = clean_far & (np.abs(lab[:, :, 0] - mode_l) <= 28.0)
+        anc_step = same_mode_far if int(same_mode_far.sum()) >= 48 else clean_far
+
+        nc_f, _ = _multiscale_normalized_convolution(roi_f, anc_step, sigmas=(4.0, 9.0, 18.0), gamma_denom=0.22)
+        nc_f = _harmonic_boundary_match(nc_f, roi_f, halo_fill, anc_step)
         telea_in = roi_rgb.copy()
-        # Replace dirty halo ring (excl_ring & ~halo_fill) with clean NC before Telea FMM!
-        dirty_ring = (excl_ring | gl_dil) & (~halo_fill) & editable_b
+        dirty_ring = (excl_ring | gl_dil) & (~halo_fill) & editable_b & (np.abs(lab[:, :, 0] - mode_l) <= 32.0)
         if dirty_ring.any():
             telea_in[dirty_ring] = np.clip(nc_f[dirty_ring], 0, 255).astype(np.uint8)
         dist_in = cv2.distanceTransform(halo_fill.astype(np.uint8), cv2.DIST_L2, 3)
-        rad = int(np.clip(round(float(dist_in.max()) * 1.1), 4, 11))
+        rad = int(np.clip(round(float(dist_in.max()) * 1.05), 3, 9))
         telea_rgb = cv2.inpaint(
             cv2.cvtColor(telea_in, cv2.COLOR_RGB2BGR),
             halo_fill.astype(np.uint8) * 255,
@@ -201,7 +229,7 @@ def restore_halo_free_smooth_node2a(
             flags=cv2.INPAINT_TELEA,
         )
         telea_f = cv2.cvtColor(telea_rgb, cv2.COLOR_BGR2RGB).astype(np.float32)
-        recon_f = 0.45 * telea_f + 0.55 * nc_f
+        recon_f = 0.55 * telea_f + 0.45 * nc_f
 
     # 4) Measure & inject authentic clean surface micro-grain (eliminates artificial plastic blur!)
     sig_c = _measure_high_freq_std(roi_rgb, ref_zone, blur_sigma=2.2, min_std=0.25, max_std=3.2)
@@ -377,9 +405,9 @@ def run_node4_residual_ocr_gate(
             tx, ty, tw, th = [int(round(v)) for v in lb]
             if tw < 10 or th < 10:
                 continue
-            # Slight horizontal pad (+-10px) for missed leading/trailing chars like `황`/`저`
-            x1, y1 = max(0, tx - 8), max(0, ty - 4)
-            x2, y2 = min(w, tx + tw + 8), min(h, ty + th + 4)
+            # [v9.6.0] Tight horizontal bounds (+-2px) so Node 4B never grazes adjacent icons (`Ren S03`)!
+            x1, y1 = max(0, tx - 2), max(0, ty - 2)
+            x2, y2 = min(w, tx + tw + 2), min(h, ty + th + 2)
             px0, py0 = max(0, x1 - 18), max(0, y1 - 14)
             px1, py1 = min(w, x2 + 18), min(h, y2 + 14)
             sub_l = comp_lab[py0:py1, px0:px1, 0]
@@ -430,9 +458,11 @@ def run_node4_residual_ocr_gate(
             if int(hit.sum()) >= 6:
                 sub_rgb = rgba[y0 - oy : y1 - oy, x0 - ox : x1 - ox, :3]
                 ys_h, xs_h = np.where(hit)
-                hx0, hy0 = max(0, int(xs_h.min()) - 36), max(0, int(ys_h.min()) - 36)
-                hx1, hy1 = min(sub_rgb.shape[1], int(xs_h.max()) + 37), min(sub_rgb.shape[0], int(ys_h.max()) + 37)
-                cleaned_h, _ = restore_halo_free_smooth_node2a(
+                hx0, hy0 = max(0, int(xs_h.min()) - 48), max(0, int(ys_h.min()) - 48)
+                hx1, hy1 = min(sub_rgb.shape[1], int(xs_h.max()) + 49), min(sub_rgb.shape[0], int(ys_h.max()) + 49)
+                from src.closed_loop_healer import edge_aware_stroke_inpaint
+
+                cleaned_h, _ = edge_aware_stroke_inpaint(
                     sub_rgb[hy0:hy1, hx0:hx1],
                     hit[hy0:hy1, hx0:hx1],
                     sub_a[hy0:hy1, hx0:hx1],
