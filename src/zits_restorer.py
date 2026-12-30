@@ -140,7 +140,7 @@ def run_zits_structural_inpaint(
         out = _call_lama_inpaint(in_rgb, fill_b.astype(np.uint8) * 255, max_side=max_side, feather_ksize=5)
         return out, False
 
-    # 3) Node 6 Local Sharpness / Micro-Grain Calibration (zero blur, zero mosaic!)
+    # 3) Node 6 Local Sharpness / Micro-Grain Calibration + Mask-Only Neural Sharpness Gate (zero outside diff!)
     try:
         from src.local_texture_restorer import refine_inpainted_crispness_nonblock
 
@@ -151,6 +151,20 @@ def run_zits_structural_inpaint(
             editable_b=edit_b,
             graphic_lock_b=g_lock,
             seed=seed,
+        )
+    except Exception:
+        pass
+    try:
+        from src.mask_sharp_restorer import sharpen_mask_only_if_blurry
+
+        zits_rgb, _ = sharpen_mask_only_if_blurry(
+            roi_rgb,
+            zits_rgb,
+            fill_b,
+            editable_b=edit_b,
+            graphic_lock_b=g_lock,
+            sharp_ratio_thr=0.72,
+            blend=0.75,
         )
     except Exception:
         pass

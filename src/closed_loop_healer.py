@@ -825,6 +825,22 @@ def edge_aware_stroke_inpaint(
         except Exception as _pm_exc:
             logger.debug("[v9.4] Crispness calibration fallback: %s", _pm_exc)
 
+        # [v9.6.1 Node 6 Mask-Only Zero-Outside-Diff Neural Sharpness Gate]
+        try:
+            from src.mask_sharp_restorer import sharpen_mask_only_if_blurry
+
+            lama_out, _ = sharpen_mask_only_if_blurry(
+                roi_rgb,
+                lama_out,
+                lama_fill,
+                editable_b=editable_mask_b,
+                graphic_lock_b=g_lock,
+                sharp_ratio_thr=0.72,
+                blend=0.75,
+            )
+        except Exception as _n6_exc:
+            logger.debug("[v9.6.1] Node 6 sharp gate fallback: %s", _n6_exc)
+
         # [v9.5.0 Graph Node 3] Universal Anti-Hallucination & Color-Gamut Guard:
         # Automatically catches ANY charcoal smudge or bright fake glyph LaMa drew outside clean ring gamut
         # and heals ONLY those hallucinated pixels cleanly via Node 2A (preserves 100% of photorealistic 3D soil!)

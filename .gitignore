@@ -13,6 +13,7 @@ models/*.tmp
 
 # Runtime workspaces & temporary outputs
 workspace/
+tools/
 *.pptx
 !tests/**/*.pptx
 
