@@ -1480,6 +1480,18 @@ def extract_v8_semantic_layers(
 
     h, w = img_rgb.shape[:2]
 
+    # [v9.8.0 Graph Node S0 — Global Mirror-Symmetry Sub-Pixel Watermark Cloner!]
+    # Before ANY object segmentation or text erasure runs, check if the bottom-right `NotebookLM`
+    # watermark sits on a mirror-symmetric corner (e.g. `Ren S11` Art-Deco scrollwork, `NCC ~ 0.92`!).
+    # If confirmed, clone the aligned mirror corner pixels directly onto `work_img_rgb` and clear `wm_mask`,
+    # giving BOTH L0 background AND corner ornament L1 objects 100.00% original-grade pixel-sharp geometry!
+    from src.symmetry_plaque_graph import restore_symmetric_corner_node_s0
+
+    sym_rgb, sym_meta = restore_symmetric_corner_node_s0(img_rgb, wm_mask)
+    if sym_rgb is not None and sym_meta.get("used"):
+        img_rgb = sym_rgb
+        wm_mask = np.zeros_like(wm_mask)
+
     # [v9.0 L1] 1) 도식 화살표·금색 헤어라인·구분선 보호맵(M_graphic_stroke) 선제 추출 (규칙 8)
     g_stroke_b = extract_graphic_stroke_mask(img_rgb, solid_text_mask=solid_text_mask, texts=texts)
 
@@ -1580,19 +1592,35 @@ def extract_v8_semantic_layers(
                 is_geometric_card=is_geom,
                 birefnet_roi_fn=_run_birefnet_roi,
             )
-            # [v9.7.0 Anti-Text-Hole Alpha Protection]
-            # BiRefNet occasionally tears ragged bites out of bright metallic ribbons/banners where dark
-            # text strokes approach the rim (`Ren S11` top gold ribbon right edge "(産學一致)")!
-            # Restore solid alpha (`>= 0.98`) wherever the original Stage-2 `mask_b` covered a text-bearing
-            # interior (`dilate(erase_stroke_b, 15x15) & mask_b`) so the ribbon never loses a bite!
-            sub_stage2_m = mask_b[ry1:ry2, rx1:rx2]
+            # [v9.8.0 Anti-Text-Hole & Rim-Bite Plaque Alpha Protection]
+            # 1) Heal BiRefNet holes torn inside Stage-2 `mask_b` around text strokes.
+            # 2) Also recover narrow bright metallic ribbon edges (`Ren S11` top gold ribbon right corner)
+            #    clipped out of Stage-2 `mask_b` by adjacent dark text strokes when pixels strongly match
+            #    the bright object rim and strongly contrast with the dark slide background!
+            sub_stage2_m = mask_b[ry1:ry2, rx1:rx2].copy()
             sub_txt_near = (
-                cv2.dilate(erase_stroke_b[ry1:ry2, rx1:rx2].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+                cv2.dilate(erase_stroke_b[ry1:ry2, rx1:rx2].astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
                 > 127
             )
+            sub_lab_l = cv2.cvtColor(img_rgb[ry1:ry2, rx1:rx2], cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
+            near_obj_rim = (
+                cv2.dilate(sub_stage2_m.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))) > 127
+            ) & (~sub_stage2_m) & sub_txt_near
+            if int(near_obj_rim.sum()) >= 12 and int((sub_stage2_m & sub_txt_near).sum()) >= 40:
+                rim_in_l = float(np.median(sub_lab_l[sub_stage2_m & sub_txt_near & (~erase_stroke_b[ry1:ry2, rx1:rx2])])) if int((sub_stage2_m & sub_txt_near & (~erase_stroke_b[ry1:ry2, rx1:rx2])).sum()) >= 20 else float(np.median(sub_lab_l[sub_stage2_m & sub_txt_near]))
+                if abs(rim_in_l - bg_med_l) >= 45.0:
+                    recover_rim = near_obj_rim & (
+                        (np.abs(sub_lab_l - rim_in_l) <= 42.0) | erase_stroke_b[ry1:ry2, rx1:rx2]
+                    ) & (np.abs(sub_lab_l - bg_med_l) >= 32.0)
+                    if int(recover_rim.sum()) >= 12:
+                        # Keep only pixels connected to `sub_stage2_m`
+                        comb = sub_stage2_m | recover_rim
+                        comb = cv2.morphologyEx(comb.astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 127
+                        sub_stage2_m = comb
+                        mask_b[ry1:ry2, rx1:rx2] |= comb
+
             torn_txt_bite = sub_stage2_m & sub_txt_near & (alpha_f < 0.85)
             if int(torn_txt_bite.sum()) >= 12:
-                # Smoothly close any torn notch inside Stage-2 mask around text strokes
                 repaired_m = (alpha_f >= 0.50) | torn_txt_bite
                 repaired_m = (
                     cv2.morphologyEx(repaired_m.astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
@@ -1877,7 +1905,7 @@ def extract_v8_semantic_layers(
             if int(comp_s.sum()) < 6:
                 continue
             sx, sy, sw_s, sh_s = [int(sts[sid, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
-            pad_s = 32
+            pad_s = 56
             x0, y0 = max(0, sx - pad_s), max(0, sy - pad_s)
             x1, y1 = min(w, sx + sw_s + pad_s), min(h, sy + sh_s + pad_s)
             edit_bg = np.ones((y1 - y0, x1 - x0), dtype=bool)

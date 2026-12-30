@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v9.7.0)
+# PPTX Multi Layers (Magic Layer Studio v9.8.0)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 [![GitHub Release](https://img.shields.io/github/v/release/bakkasok2/PPTX_Multi_Layers?color=blue&label=Release)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)

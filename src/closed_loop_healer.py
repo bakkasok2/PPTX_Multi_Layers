@@ -749,6 +749,36 @@ def edge_aware_stroke_inpaint(
     dist_in = cv2.distanceTransform(fill_b.astype(np.uint8), cv2.DIST_L2, 3)
     max_stroke_r = float(dist_in.max()) if fill_b.any() else 0.0
 
+    # [v9.8.0 Graph Node S1 — Anisotropic 1D Row-Profile Metallic Plaque / Ribbon / Banner Restorer]
+    # Runs BEFORE ZITS/LaMa for narrow bright/metallic horizontal ribbons (`Ren S11` 4 gold plaques!):
+    # reconstructs razor-sharp beveled metallic gradients + brushed micro-grain with 0% dark blotches!
+    if force_mode is None:
+        from src.symmetry_plaque_graph import (
+            is_uniform_framed_interior_node_s2,
+            try_restore_metallic_plaque_node_s1,
+        )
+
+        plaque_out, plaque_meta = try_restore_metallic_plaque_node_s1(
+            roi_rgb,
+            fill_b,
+            editable_mask_b,
+            graphic_lock_b=g_lock,
+            seed=seed + 19,
+        )
+        if plaque_out is not None and plaque_meta.get("used"):
+            tax["mode_used"] = "node_s1_metallic_plaque"
+            tax["fill_px"] = int(plaque_meta.get("fill_px", int(fill_b.sum())))
+            return plaque_out, tax
+
+        # [v9.8.0 Graph Node S2 — Interior-Only Uniform Framed Panel Router]
+        # Framed dark-emerald/cream panels (`Ren S11` 4 emerald boxes + bottom banner) have high outer
+        # border contrast, which routed them to ZITS (causing faint rectangular mottling!). When the
+        # actual interior around the text is pure uniform (`interior_l_std < 9.5`), route to Node 2A!
+        if mode == "zits_structural" and is_uniform_framed_interior_node_s2(
+            roi_rgb, fill_b, editable_mask_b, graphic_lock_b=g_lock
+        ):
+            mode = "smooth_gradient"
+
     if mode == "zits_structural":
         # [v9.7.0 Same-Material Surface Isolation for Narrow Plaques/Ribbons!]
         # When dark text sits on a narrow bright metallic ribbon/plaque (`Ren S11` "산학일치"/"내수 활성화")

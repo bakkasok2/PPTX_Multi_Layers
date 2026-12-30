@@ -147,7 +147,12 @@ def restore_halo_free_smooth_node2a(
         clean_far = ~halo_fill
 
     # Check sharp vertical axis split FIRST (e.g. Eco S02 black/cream vertical split!)
-    split_res = _try_sharp_axis_split_continuation(roi_rgb, halo_fill, clean_far)
+    # Guard: NEVER fire vertical axis split on narrow horizontal bright metallic plaques (`Ren S11` right ribbon!),
+    # where top/bottom gold bevels & dark surroundings can look like a false vertical jump.
+    lab_chk = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    b_med_chk = float(np.median(lab_chk[:, :, 2][clean_far])) if clean_far.any() else 128.0
+    is_gold_metallic_patch = (b_med_chk >= 140.0) and (h <= 240)
+    split_res = None if is_gold_metallic_patch else _try_sharp_axis_split_continuation(roi_rgb, halo_fill, clean_far)
     if split_res is not None:
         out_s = roi_rgb.copy()
         out_s[halo_fill] = split_res[halo_fill]
