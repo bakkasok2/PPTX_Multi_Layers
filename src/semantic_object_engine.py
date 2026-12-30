@@ -1253,6 +1253,9 @@ def refine_alpha_trimap_whole_intact(
             fused[trimap_band] = 0.60 * br_prob[trimap_band] + 0.40 * base_alpha[trimap_band]
             fused[sure_fg] = 1.0
             fused[sure_bg] = 0.0
+            from src.local_texture_restorer import refine_transparent_cutout_local
+
+            fused = refine_transparent_cutout_local(img_rgb[y1:y2, x1:x2], fused, is_geometric_card=False)
             return np.clip(fused, 0.0, 1.0), (x1, y1, x2, y2)
     except Exception as exc:
         logger.debug("[v8.0] Trimap BiRefNet refine fallback to SAM2.1 AA: %s", exc)
@@ -1489,8 +1492,10 @@ def extract_v8_semantic_layers(
         graphic_stroke_mask=g_stroke_b,
     )
     erase_stroke_u8 = stroke_pack["erase_stroke_mask"]
+    strict_ink_u8 = stroke_pack["strict_ink_mask"]
     corridor_u8 = stroke_pack["search_corridor_mask"]
     erase_stroke_b = erase_stroke_u8 > 127
+    strict_ink_b = strict_ink_u8 > 127
 
     # 개체 탐색(Stage 2)용 텍스트 마스크는 기존 solid_text_mask와 정밀 획의 합집합 사용
     detect_txt_u8 = np.maximum(solid_text_mask, erase_stroke_u8)
@@ -1690,23 +1695,59 @@ def extract_v8_semantic_layers(
             if hf_ring < 7.5:
                 bare_txt_smooth_b[comp_bt] = True
             else:
-                # For textured bare text routed to background LaMa, dilate 9x9 to swallow AA halo (0% letter hallucination!)
-                comp_dil9 = (cv2.dilate(comp_bt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127) & (~g_stroke_b)
-                bare_txt_lama[comp_dil9] = 255
+                # [v9.2 Zero-API Local HQ] Keep tight 7x7 around STRICT ink (NO double 9x9 over dilated erase_stroke!)
+                # so inter-line moss/pebble/bark texture stays 100% intact as anchors for 1:1 native-res LaMa!
+                comp_strict = (lb == bid) & strict_ink_b & (all_obj_mask <= 127)
+                if not comp_strict.any():
+                    comp_strict = comp_bt
+                comp_dil7 = (cv2.dilate(comp_strict.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127) & (~g_stroke_b)
+                bare_txt_lama[comp_dil7] = 255
 
-    # Only tiny stroke-tight mask for textured bare text + watermark in background LaMa pass
+    # [v9.2 Zero-API Local HQ] Separate object-removal L0 pass from textured bare-text pass!
+    # Mixing `bare_txt_lama` into `obj_dil` caused wide background synthesis to wash 3D moss/stone pyramids
+    # (`Eco S07`) with distant wall bokeh color! Keep `bg_rm_mask` strictly for object holes + watermark.
     wm_dil = cv2.dilate(wm_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
-    # Never let watermark dilation eat adjacent thin gold frame lines (Ren S12 m03!)
     wm_dil[g_stroke_b & (wm_mask <= 127)] = 0
-    bg_rm_mask = np.maximum(np.maximum(obj_dil, bare_txt_lama), wm_dil)
+    bg_rm_mask = np.maximum(obj_dil, wm_dil)
 
     clean_bg_rgb, bg_meta = _synthesize_clean_background(
         img_rgb,
         bg_rm_mask,
         has_base_surface=False,
-        solid_text_mask=erase_stroke_u8,
+        solid_text_mask=None,
         wm_mask=wm_mask,
     )
+
+    # Restore textured bare text on L0 (e.g. Eco S07 moss/pebble pyramid) per-CC at 1:1 native resolution
+    # with Exemplar High-Pass Texture Transfer + weshopai original-pixel protection!
+    if int((bare_txt_lama > 127).sum()) >= 8:
+        from src.local_texture_restorer import run_local_hq_lama_inpaint
+        from src.magic_layer import _get_lama
+
+        lama_fn = _get_lama()
+        bt_b = (bare_txt_lama > 127) & (obj_dil <= 127)
+        grp_tl = cv2.dilate(bt_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
+        nt_cc, lt_cc, st_cc, _ = cv2.connectedComponentsWithStats(grp_tl, connectivity=8)
+        for tid in range(1, nt_cc):
+            comp_tl = (lt_cc == tid) & bt_b
+            if int(comp_tl.sum()) < 8:
+                continue
+            tx, ty, tw_t, th_t = [int(st_cc[tid, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
+            pad_t = max(72, int(max(tw_t, th_t) * 0.45))
+            x0, y0 = max(0, tx - pad_t), max(0, ty - pad_t)
+            x1, y1 = min(w, tx + tw_t + pad_t), min(h, ty + th_t + pad_t)
+            sub_m_u8 = (comp_tl[y0:y1, x0:x1].astype(np.uint8)) * 255
+            try:
+                clean_bg_rgb[y0:y1, x0:x1] = run_local_hq_lama_inpaint(
+                    clean_bg_rgb[y0:y1, x0:x1],
+                    sub_m_u8,
+                    lama_fn,
+                    max_side=1024,
+                    feather_ksize=5,
+                    enable_texture_transfer=True,
+                )
+            except Exception as exc:
+                logger.debug("[v9.2] per-CC textured bare-text LaMa fallback: %s", exc)
 
     # Restore smooth/gradient/arrow-adjacent bare text via Pixel-Exact Edge-Aware Stroke Inpaint!
     if int(bare_txt_smooth_b.sum()) >= 8:

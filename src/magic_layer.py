@@ -316,32 +316,27 @@ def _run_lama_inpaint(img_rgb: np.ndarray, mask_u8: np.ndarray, max_side: int = 
         return img_rgb.copy()
 
     try:
-        lama = _get_lama()
-        scale = min(1.0, max_side / float(max(h, w)))
-        if scale < 0.99:
-            nh = max(64, int(round(h * scale)))
-            nw = max(64, int(round(w * scale)))
-            in_img = cv2.resize(img_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
-            in_mask = (cv2.resize(mask_bin, (nw, nh), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
-        else:
-            in_img = img_rgb
-            in_mask = mask_bin
+        from src.local_texture_restorer import run_local_hq_lama_inpaint
 
-        res_pil = lama(Image.fromarray(in_img), Image.fromarray(in_mask))
-        res_np = np.array(res_pil.convert("RGB"))[: in_img.shape[0], : in_img.shape[1]]
-        if scale < 0.99:
-            res_np = cv2.resize(res_np, (w, h), interpolation=cv2.INTER_CUBIC)
+        lama = _get_lama()
+        return run_local_hq_lama_inpaint(
+            img_rgb,
+            mask_bin,
+            lama,
+            max_side=max_side,
+            feather_ksize=feather_ksize,
+            enable_texture_transfer=True,
+        )
     except Exception as exc:
         logger.warning("LaMa 인페인팅 실패, OpenCV Telea 폴백: %s", exc)
         bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
         res_np = cv2.cvtColor(cv2.inpaint(bgr, mask_bin, 5, cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB)
-
-    fk = feather_ksize if feather_ksize % 2 == 1 else feather_ksize + 1
-    blend = cv2.GaussianBlur((mask_bin > 127).astype(np.float32), (fk, fk), 0)
-    inner = cv2.erode(mask_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    blend = np.where(inner > 127, 1.0, blend)[:, :, None]
-    out = np.clip(res_np.astype(np.float32) * blend + img_rgb.astype(np.float32) * (1.0 - blend), 0, 255)
-    return out.astype(np.uint8)
+        fk = feather_ksize if feather_ksize % 2 == 1 else feather_ksize + 1
+        blend = cv2.GaussianBlur((mask_bin > 127).astype(np.float32), (fk, fk), 0)
+        inner = cv2.erode(mask_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        blend = np.where(inner > 127, 1.0, blend)[:, :, None]
+        out = np.clip(res_np.astype(np.float32) * blend + img_rgb.astype(np.float32) * (1.0 - blend), 0, 255)
+        return out.astype(np.uint8)
 
 
 def _fill_large_holes_only(mask_bool: np.ndarray, min_hole_area: int = 500) -> np.ndarray:

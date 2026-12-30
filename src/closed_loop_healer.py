@@ -261,16 +261,33 @@ def extract_pixel_exact_stroke_mask(
             bg_l_med = float(np.median(c_l))
             mad_d, mad_b = 2.0, 2.0
 
-        # Measure true one-sided departure from outer clean background luminance
+        # [v9.2 Safe Narrow-Badge Guard] Strictly guarded by `core_iqr < 28` & `lw <= 460` & `|core-bg| >= 45`
+        # so split backgrounds (`Eco S02` title lw=1210, core_iqr>65) NEVER trigger, while narrow light-green
+        # pills on dark soil (`Eco S04` rows 1-2) switch cleanly to true dark-on-light polarity!
         core_l_vals = c_l[core_box] if core_box.any() else c_l.ravel()
-        dep_dark = float(np.percentile(np.maximum(0.0, bg_l_med - core_l_vals), 95.0))
-        dep_bright = float(np.percentile(np.maximum(0.0, core_l_vals - bg_l_med), 95.0))
+        core_l_med = float(np.median(core_l_vals))
+        core_iqr = float(np.percentile(core_l_vals, 75.0) - np.percentile(core_l_vals, 25.0))
+        in_narrow_badge = (lw <= 460) and (lh_i <= 68) and (core_iqr < 28.0) and (abs(core_l_med - bg_l_med) >= 45.0)
+        eff_bg_l_med = core_l_med if in_narrow_badge else bg_l_med
+
+        # Measure true one-sided departure from outer clean background luminance
+        dep_dark = float(np.percentile(np.maximum(0.0, eff_bg_l_med - core_l_vals), 95.0))
+        dep_bright = float(np.percentile(np.maximum(0.0, core_l_vals - eff_bg_l_med), 95.0))
         p92_dark = float(np.percentile(c_d_dark[core_box], 94.0)) if core_box.any() else 0.0
         p92_bright = float(np.percentile(c_d_bright[core_box], 94.0)) if core_box.any() else 0.0
         p92_chroma = float(np.percentile(c_d_chroma[core_box], 94.0)) if core_box.any() else 0.0
 
         # Strictly pick the TRUE ink polarity (only allow bipolar when BOTH departures genuinely exceed 32 on mixed bg!)
-        if dep_dark >= dep_bright * 1.25:
+        if in_narrow_badge:
+            if p92_dark >= p92_bright * 1.15:
+                is_dark_dominant, is_bright_dominant = True, False
+            elif p92_bright >= p92_dark * 1.15:
+                is_dark_dominant, is_bright_dominant = False, True
+            else:
+                is_dark_dominant = dep_dark >= dep_bright
+                is_bright_dominant = not is_dark_dominant
+            bg_l_med = eff_bg_l_med
+        elif dep_dark >= dep_bright * 1.25:
             is_dark_dominant, is_bright_dominant = True, False
         elif dep_bright >= dep_dark * 1.25:
             is_dark_dominant, is_bright_dominant = False, True
@@ -533,8 +550,10 @@ def edge_aware_stroke_inpaint(
         # clean interior pixels BEFORE LaMa so alien soil/emerald bg NEVER bleeds into pills/gears!
         from scipy import ndimage as _ndimage
 
+        # [v9.2 Zero-API Local HQ] Tight 5x5 expansion around already-dilated `fill_b` (NO bloated 9x9!)
+        # preserves inter-line real texture on pills (`Eco S04`), glass jars (`Eco S05`), and gears (`Ren S11`)!
         lama_fill = (
-            cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+            cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
         ) & editable_mask_b & (~g_lock)
         if not lama_fill.any():
             lama_fill = fill_b
