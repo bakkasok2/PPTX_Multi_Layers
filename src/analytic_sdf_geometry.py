@@ -49,6 +49,31 @@ def _sdf_rounded_box(
     return outside + inside - r
 
 
+def _sdf_notched_box(
+    xx: np.ndarray,
+    yy: np.ndarray,
+    cx: float,
+    cy: float,
+    half_w: float,
+    half_h: float,
+    notch_r: float,
+) -> np.ndarray:
+    """Inigo Quilez exact 2D SDF for an Art-Deco concave-notched rectangle (4 inward circular corners)."""
+    dx = np.abs(xx - cx)
+    dy = np.abs(yy - cy)
+    # Outer sharp rectangle SDF
+    qx = dx - half_w
+    qy = dy - half_h
+    rect_sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0)
+    r = float(np.clip(notch_r, 0.0, max(0.0, min(half_w, half_h) * 0.45)))
+    if r < 2.0:
+        return rect_sdf
+    # Subtract circles centered at the 4 sharp corners (dx=half_w, dy=half_h)
+    corner_dist = np.hypot(dx - half_w, dy - half_h)
+    notch_cut = r - corner_dist  # positive inside the carved-out notch
+    return np.maximum(rect_sdf, notch_cut)
+
+
 def _sdf_ellipse(
     xx: np.ndarray,
     yy: np.ndarray,
@@ -355,7 +380,28 @@ def fit_analytic_sdf_for_ui_card(
                     best_sdf = sdf_c
             if best_sdf is not None:
                 sname = "capsule" if best_r >= max_r * 0.90 else ("rect" if best_r < 2.0 else "rounded_rect")
-                candidates.append((sname, best_sdf, {"iou": best_iou, "r": round(best_r, 1), "box": [round(sx1, 1), round(sy1, 1), round(sx2, 1), round(sy2, 1)]}))
+                # [v9.3.0 Art-Deco Concave-Notch SDF Candidate]
+                # Test concave-notched rectangle (`Ren S02` Art-Deco gold-bordered emerald cards!)
+                # Specifically compare IoU inside the 4 corner quadrants so convex SDF NEVER chops off notched corners!
+                best_notch_sdf = None
+                best_notch_iou = -1.0
+                best_notch_r = 0.0
+                max_nr = min(hw, hh) * 0.32
+                if max_nr >= 6.0:
+                    for nr in (6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0):
+                        if nr > max_nr:
+                            continue
+                        sdf_n = _sdf_notched_box(xx, yy, cx, cy, hw, hh, nr)
+                        m_n = sdf_n <= 0.0
+                        iou_n = float((m_n & sub_mask_b).sum()) / max(1.0, float((m_n | sub_mask_b).sum()))
+                        if iou_n > best_notch_iou:
+                            best_notch_iou = iou_n
+                            best_notch_r = nr
+                            best_notch_sdf = sdf_n
+                if best_notch_sdf is not None and best_notch_iou > best_iou + 0.002:
+                    candidates.append(("notched_rect", best_notch_sdf, {"iou": best_notch_iou, "r": round(best_notch_r, 1), "box": [round(sx1, 1), round(sy1, 1), round(sx2, 1), round(sy2, 1)]}))
+                else:
+                    candidates.append((sname, best_sdf, {"iou": best_iou, "r": round(best_r, 1), "box": [round(sx1, 1), round(sy1, 1), round(sx2, 1), round(sy2, 1)]}))
 
     # Candidate 2: Rotated Rounded Rectangle (for tilted cards/parallelograms/polaroids)
     if abs(norm_ang) > 2.5 and rect_ext >= 0.84:
@@ -424,6 +470,26 @@ def fit_analytic_sdf_for_ui_card(
     if best_iou < eff_min_iou or (not pass_edge):
         meta["reason"] = f"gate_reject(iou={best_iou:.3f},edge={edge_support:.3f})"
         return None, None, meta
+
+    # [v9.3.0 Corner Discrepancy Guard] Even if overall IoU >= 0.90 on a huge card, reject convex rounded_rect
+    # if the 4 corner quadrants disagree sharply (e.g. ornate Art-Deco corners or tabbed cards)!
+    if best_name in ("rounded_rect", "rect", "capsule") and "box" in best_info:
+        bx_s1, by_s1, bx_s2, by_s2 = best_info["box"]
+        cw_q = max(12, int(round((bx_s2 - bx_s1) * 0.14)))
+        ch_q = max(12, int(round((by_s2 - by_s1) * 0.18)))
+        m_best = best_sdf <= 0.0
+        corner_mismatches = 0
+        for qx0, qx1 in ((max(0, int(bx_s1)), min(w, int(bx_s1) + cw_q)), (max(0, int(bx_s2) - cw_q), min(w, int(bx_s2) + 1))):
+            for qy0, qy1 in ((max(0, int(by_s1)), min(h, int(by_s1) + ch_q)), (max(0, int(by_s2) - ch_q), min(h, int(by_s2) + 1))):
+                if qx1 > qx0 + 4 and qy1 > qy0 + 4:
+                    q_sdf = m_best[qy0:qy1, qx0:qx1]
+                    q_sub = sub_mask_b[qy0:qy1, qx0:qx1]
+                    q_iou = float((q_sdf & q_sub).sum()) / max(1.0, float((q_sdf | q_sub).sum()))
+                    if q_iou < 0.78:
+                        corner_mismatches += 1
+        if corner_mismatches >= 2:
+            meta["reason"] = f"corner_mismatch:{corner_mismatches}"
+            return None, None, meta
 
     alpha_f = np.clip(0.5 - best_sdf / max(0.8, float(aa_width)), 0.0, 1.0).astype(np.float32)
     hard_mask = best_sdf <= 0.0

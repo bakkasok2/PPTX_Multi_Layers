@@ -1595,6 +1595,7 @@ def extract_v8_semantic_layers(
                 div_full = o.get("grid_divider_mask")
                 if div_full is not None and div_full.shape == (h, w):
                     roi_glock_b |= (div_full[ry1:ry2, rx1:rx2] > 127)
+                cell_covered = np.zeros_like(roi_obj_b, dtype=bool)
                 for ci_idx, cb in enumerate(o["table_cells"]):
                     cx0 = max(0, int(cb[0]) - rx1)
                     cy0 = max(0, int(cb[1]) - ry1)
@@ -1602,6 +1603,7 @@ def extract_v8_semantic_layers(
                     cy1 = min(ry2 - ry1, int(cb[3]) - ry1)
                     if cx1 <= cx0 + 8 or cy1 <= cy0 + 8:
                         continue
+                    cell_covered[cy0:cy1, cx0:cx1] = True
                     cell_edit = roi_obj_b[cy0:cy1, cx0:cx1]
                     cell_strk = inner_stroke[cy0:cy1, cx0:cx1]
                     if int(cell_strk.sum()) >= 8:
@@ -1613,6 +1615,25 @@ def extract_v8_semantic_layers(
                             seed=911 + oi * 17 + ci_idx,
                         )
                         roi_rgb[cy0:cy1, cx0:cx1] = c_clean
+                # [v9.3.0] Clean any table-footer / edge-straddling strokes outside `table_cells`
+                # (fixes `Eco S04_m02` bottom-clipped dashes `|| = ' ㄴ ㅈ` on unified table!)
+                leftover_tbl = inner_stroke & (~cell_covered)
+                if int(leftover_tbl.sum()) >= 6:
+                    ys_lt, xs_lt = np.where(leftover_tbl)
+                    lx0 = max(0, int(xs_lt.min()) - 20)
+                    ly0 = max(0, int(ys_lt.min()) - 20)
+                    lx1 = min(rx2 - rx1, int(xs_lt.max()) + 21)
+                    ly1 = min(ry2 - ry1, int(ys_lt.max()) + 21)
+                    # Do NOT lock leftover strokes themselves when they touch a horizontal table bottom border
+                    lt_glock = roi_glock_b[ly0:ly1, lx0:lx1] & (~leftover_tbl[ly0:ly1, lx0:lx1])
+                    lt_clean, _ = edge_aware_stroke_inpaint(
+                        roi_rgb[ly0:ly1, lx0:lx1],
+                        leftover_tbl[ly0:ly1, lx0:lx1],
+                        roi_obj_b[ly0:ly1, lx0:lx1],
+                        graphic_lock_b=lt_glock,
+                        seed=919 + oi * 17,
+                    )
+                    roi_rgb[ly0:ly1, lx0:lx1] = lt_clean
                 has_txt_rm = True
             else:
                 # [v9.0 L4] 범용 Edge-Aware Stroke-Only 복원 (비-잉크 픽셀 100% 원본 보존!)
@@ -1710,8 +1731,26 @@ def extract_v8_semantic_layers(
     wm_dil[g_stroke_b & (wm_mask <= 127)] = 0
     bg_rm_mask = np.maximum(obj_dil, wm_dil)
 
+    # [v9.3.0 Boundary-Straddling Text Anti-Hallucination Pre-Clean]
+    # When bold text (`Ext S04` "(Paradigm", `Ext S07` "74.3조 원") straddles `obj_dil`,
+    # raw black letters sitting at the boundary of `obj_dil` caused `_synthesize_clean_background` (LaMa)
+    # to hallucinate black squiggles INSIDE `obj_dil`! Pre-erase smooth bare text strokes near `obj_dil`
+    # on `img_for_bg` BEFORE background synthesis so LaMa NEVER sees half-cut black letters!
+    img_for_bg = img_rgb
+    any_bare_txt = bare_txt_smooth_b | (bare_txt_lama > 127)
+    if int(any_bare_txt.sum()) >= 8:
+        near_obj_band = cv2.dilate(obj_dil, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35))) > 127
+        straddle_txt = any_bare_txt & near_obj_band & (obj_dil <= 127)
+        if int(straddle_txt.sum()) >= 8:
+            img_for_bg = img_rgb.copy()
+            str_dil = cv2.dilate(straddle_txt.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            img_for_bg = cv2.cvtColor(
+                cv2.inpaint(cv2.cvtColor(img_for_bg, cv2.COLOR_RGB2BGR), str_dil, 6, cv2.INPAINT_TELEA),
+                cv2.COLOR_BGR2RGB,
+            )
+
     clean_bg_rgb, bg_meta = _synthesize_clean_background(
-        img_rgb,
+        img_for_bg,
         bg_rm_mask,
         has_base_surface=False,
         solid_text_mask=None,
@@ -1745,6 +1784,7 @@ def extract_v8_semantic_layers(
                     max_side=1024,
                     feather_ksize=5,
                     enable_texture_transfer=True,
+                    graphic_lock_b=g_stroke_b[y0:y1, x0:x1],
                 )
             except Exception as exc:
                 logger.debug("[v9.2] per-CC textured bare-text LaMa fallback: %s", exc)

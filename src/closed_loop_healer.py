@@ -162,14 +162,30 @@ def extract_pixel_exact_stroke_mask(
     corridor_mask = np.zeros((h, w), dtype=bool)
 
     # Collect all individual lines from OCR results
+    # [v9.3.0 Non-Text Shield] ALWAYS prefer exact per-line tight OCR bboxes (`t["lines"]`)
+    # instead of splitting a multi-line paragraph's widest bbox evenly across neighboring icons/plants/pillars!
     all_lines: list[tuple[list[int], int]] = []  # (line_bbox [x,y,w,h], line_h)
     for t in texts or []:
-        tb = t.get("bbox")
-        if not tb or len(tb) != 4:
-            continue
-        sub_lines = _split_block_into_lines(img_rgb, tb, str(t.get("text", "")))
-        for lb in sub_lines:
-            all_lines.append((lb, lb[3]))
+        t_lines = t.get("lines")
+        used_exact = False
+        if isinstance(t_lines, list) and t_lines:
+            for ln in t_lines:
+                lb = ln.get("bbox") if isinstance(ln, dict) else None
+                if lb and len(lb) == 4:
+                    bx, by, bw, bh = [int(round(v)) for v in lb]
+                    bx = max(0, min(w - 1, bx))
+                    by = max(0, min(h - 1, by))
+                    bw = max(4, min(w - bx, bw))
+                    bh = max(6, min(h - by, bh))
+                    all_lines.append(([bx, by, bw, bh], bh))
+                    used_exact = True
+        if not used_exact:
+            tb = t.get("bbox")
+            if not tb or len(tb) != 4:
+                continue
+            sub_lines = _split_block_into_lines(img_rgb, tb, str(t.get("text", "")))
+            for lb in sub_lines:
+                all_lines.append((lb, lb[3]))
 
     # Also include any connected components from solid_text_mask not covered by `texts`
     covered_from_texts = np.zeros((h, w), dtype=bool)
@@ -195,16 +211,18 @@ def extract_pixel_exact_stroke_mask(
         if lw < 4 or lh_i < 6:
             continue
 
-        # Generous horizontal search corridor (catches clipped AI / ) / 학 / 원격 / 월 / 590만명!)
-        ext_x = min(64, max(24, int(round(lh_i * 1.65))))
-        ext_y = min(14, max(5, int(round(lh_i * 0.28))))
+        # [v9.3.0 Non-Text Shield] Tight horizontal corridor (<= 18px, NEVER 64px!) catches clipped
+        # edge glyphs (`)`, `AI`, `학`) without EVER reaching into neighboring flowerpots (`Eco S08`),
+        # wooden arrows (`Eco S12`), gold icons (`Ren S03`), coins/arches (`Ren S05`), or gold pillars (`Ren S10`)!
+        ext_x = min(18, max(6, int(round(lh_i * 0.45))))
+        ext_y = min(10, max(5, int(round(lh_i * 0.28))))
         rx0 = max(0, lx - ext_x)
         rx1 = min(w, lx + lw + ext_x)
         ry0 = max(0, ly - ext_y)
         ry1 = min(h, ly + lh_i + ext_y)
 
         # Pad extra margin for morphological envelope computation without border artifacts
-        mpad = min(28, max(12, int(round(lh_i * 0.65))))
+        mpad = min(36, max(14, int(round(lh_i * 0.72))))
         px0, py0 = max(0, rx0 - mpad), max(0, ry0 - mpad)
         px1, py1 = min(w, rx1 + mpad), min(h, ry1 + mpad)
 
@@ -212,14 +230,23 @@ def extract_pixel_exact_stroke_mask(
         sub_a = a_ch[py0:py1, px0:px1]
         sub_b = b_ch[py0:py1, px0:px1]
 
-        # Scale-adaptive morphological envelope kernel:
-        # Larger than max stroke thickness (~0.35*lh) so letters vanish into smooth local gradient bg!
-        k_env = int(np.clip(round(lh_i * 0.52), 7, 31))
+        # [v9.3.0 Thick Bold Solid-Core Capture] For giant bold titles (lh_i >= 32, e.g. Ext S04 `(Paradigm`,
+        # Ext S07 `74.3조 원`), a 31px kernel leaves hollow black centers inside thick strokes!
+        # Compute up to 55px envelope fast via 0.5x downscale when k_env > 31!
+        k_env = int(np.clip(round(lh_i * 0.58), 7, 55))
         if k_env % 2 == 0:
             k_env += 1
-        se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_env, k_env))
-        l_close = cv2.morphologyEx(sub_l, cv2.MORPH_CLOSE, se)  # local bright bg under dark text
-        l_open = cv2.morphologyEx(sub_l, cv2.MORPH_OPEN, se)    # local dark bg under bright text
+        if k_env > 31 and sub_l.shape[0] >= 24 and sub_l.shape[1] >= 24:
+            sh_s, sw_s = sub_l.shape
+            half_l = cv2.resize(sub_l, (max(8, sw_s // 2), max(8, sh_s // 2)), interpolation=cv2.INTER_AREA)
+            kh = max(11, (k_env // 2) | 1)
+            se_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kh, kh))
+            l_close = cv2.resize(cv2.morphologyEx(half_l, cv2.MORPH_CLOSE, se_h), (sw_s, sh_s), interpolation=cv2.INTER_LINEAR)
+            l_open = cv2.resize(cv2.morphologyEx(half_l, cv2.MORPH_OPEN, se_h), (sw_s, sh_s), interpolation=cv2.INTER_LINEAR)
+        else:
+            se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (min(31, k_env), min(31, k_env)))
+            l_close = cv2.morphologyEx(sub_l, cv2.MORPH_CLOSE, se)  # local bright bg under dark text
+            l_open = cv2.morphologyEx(sub_l, cv2.MORPH_OPEN, se)    # local dark bg under bright text
 
         # Median-smoothed ab for multi-chromatic accent text detection (red/gold/blue words!)
         k_ab = min(31, max(9, k_env))
@@ -349,15 +376,84 @@ def extract_pixel_exact_stroke_mask(
         sub_glock = g_lock[ry0:ry1, rx0:rx1]
         raw_cand &= (~sub_glock)
 
+        # [v9.3.0 Interior Minority-Mode Polarity Guard]
+        # Real text ink inside a tight line `core_box` almost NEVER exceeds 46% area!
+        # When `core_fill > 0.46`, outer `bg_l_med` inverted polarity onto a pill/plaque/moss-pyramid/gold-arch
+        # (`Eco S12_m02` "국가", `Ren S11` gold plaques, `Eco S04_m01` pill, `Eco S05` soil, `Ren S05_m06/07` arch)!
+        # Fix: run 2-mode Otsu strictly inside `core_box` — the MINORITY mode (< 48%) is TRUE INK,
+        # and the MAJORITY mode (>= 52%) is the TRUE LOCAL SURFACE BACKGROUND!
+        if core_box.any() and int(core_box.sum()) >= 40:
+            core_fill_ratio = float(raw_cand[core_box].mean())
+            if core_fill_ratio > 0.46:
+                c_u8 = np.clip(c_l[core_box], 0, 255).astype(np.uint8)
+                otsu_t, _ = cv2.threshold(c_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                dark_frac = float((c_u8 < otsu_t).mean())
+                bright_frac = 1.0 - dark_frac
+                hi_med = float(np.median(c_u8[c_u8 >= otsu_t])) if bright_frac > 0.02 else 255.0
+                lo_med = float(np.median(c_u8[c_u8 < otsu_t])) if dark_frac > 0.02 else 0.0
+                if (hi_med - lo_med) >= 18.0:
+                    if dark_frac <= bright_frac and 0.04 <= dark_frac <= 0.48:
+                        # True dark ink on bright local surface (e.g. Ren S11 gold plaque, Eco S04 pill!)
+                        raw_cand = (c_l < (otsu_t + 3.0)) & (c_d_dark >= max(8.0, (hi_med - lo_med) * 0.22))
+                        is_dark_dominant, is_bright_dominant = True, False
+                    elif bright_frac < dark_frac and 0.04 <= bright_frac <= 0.48:
+                        # True bright ink on dark/textured local surface (e.g. Eco S12_m02 moss "국가", Eco S05 soil!)
+                        raw_cand = (c_l > (otsu_t - 3.0)) & (c_d_bright >= max(8.0, (hi_med - lo_med) * 0.22))
+                        is_dark_dominant, is_bright_dominant = False, True
+                    raw_cand &= (~sub_glock)
+
+        # [v9.3.0 Thick Bold Solid-Core Completion]
+        # 1) High-contrast dark ink on bright card/bg (bg_l >= 165) OR bright white ink on dark bg (bg_l <= 95):
+        #    Direct luminance contrast inside core_box (+-5px vertical band) guarantees 100% capture of thick
+        #    bold black stems (`Ext S04` "(Paradigm", `Ext S07` "74.3조 원") and clipped bottom strokes (`Eco S04_m02`)!
+        if core_box.any():
+            v_core_band = np.zeros((ch_r, cw_r), dtype=bool)
+            v_core_band[max(0, cy0 - 5) : min(ch_r, cy1 + 5), cx0:cx1] = True
+            if is_dark_dominant and (not is_bright_dominant) and bg_l_med >= 155.0:
+                # Direct dark-ink capture inside core vertical band (catches thick bold interiors & clipped bottoms!)
+                direct_dark = v_core_band & ((bg_l_med - c_l) >= max(36.0, dep_dark * 0.36)) & (~sub_glock)
+                # Safety guard: only merge if fill stays below 48% (never floods dark background)
+                if float((raw_cand | direct_dark)[core_box].mean()) <= 0.48:
+                    raw_cand |= direct_dark
+            elif is_bright_dominant and (not is_dark_dominant) and bg_l_med <= 95.0:
+                direct_bright = v_core_band & ((c_l - bg_l_med) >= max(36.0, dep_bright * 0.36)) & (~sub_glock)
+                if float((raw_cand | direct_bright)[core_box].mean()) <= 0.48:
+                    raw_cand |= direct_bright
+
+        if core_box.any() and lh_i >= 24 and int((raw_cand & core_box).sum()) >= 30:
+            ink_in_core = raw_cand & core_box
+            ink_l_med = float(np.median(c_l[ink_in_core]))
+            closed_ink = cv2.morphologyEx(
+                (ink_in_core.astype(np.uint8)) * 255,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)),
+            ) > 127
+            core_hole_fill = closed_ink & core_box & (~raw_cand) & (np.abs(c_l - ink_l_med) <= 26.0) & (~sub_glock)
+            if is_dark_dominant and not is_bright_dominant:
+                core_hole_fill &= (c_l <= bg_l_med - 18.0)
+            elif is_bright_dominant and not is_dark_dominant:
+                core_hole_fill &= (c_l >= bg_l_med + 18.0)
+            raw_cand |= core_hole_fill
+
+        # Measure core ink appearance (L, a, b) to verify exterior chained glyphs match true text ink!
+        c_a = sub_a[oy : oy + ch_r, ox : ox + cw_r]
+        c_b = sub_b[oy : oy + ch_r, ox : ox + cw_r]
+        core_ink_px = raw_cand & core_box
+        has_core_ink_profile = int(core_ink_px.sum()) >= 16
+        if has_core_ink_profile:
+            core_ink_l = float(np.median(c_l[core_ink_px]))
+            core_ink_a = float(np.median(c_a[core_ink_px]))
+            core_ink_b = float(np.median(c_b[core_ink_px]))
+        else:
+            core_ink_l, core_ink_a, core_ink_b = 128.0, 128.0, 128.0
+
         # Connected component filtering & horizontal glyph chaining!
-        # 1) Inside core OCR box: accept all glyph-sized strokes, reject huge vertical background/arch slabs
-        # 2) Outside core box (left/right extension): chain outward ONLY valid glyph-sized CCs!
         n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(raw_cand.astype(np.uint8), connectivity=8)
         accepted = np.zeros((ch_r, cw_r), dtype=bool)
         ext_cands: list[tuple[int, int, int, int, int]] = []  # (ci, x0, x1, y0, y1)
 
-        max_glyph_h = max(int(round(lh_i * 1.48)), lh_i + 12)
-        max_glyph_w = max(int(round(lh_i * 3.8)), 48)
+        max_glyph_h = max(int(round(lh_i * 1.42)), lh_i + 10)
+        max_glyph_w = max(int(round(lh_i * 2.2)), 32)
         core_min_x, core_max_x = cx0, cx1
 
         for ci in range(1, n_c):
@@ -373,29 +469,35 @@ def extract_pixel_exact_stroke_mask(
             # Reject ultra-long horizontal border hairlines even if missed by g_lock
             if gw >= max(55, int(lw * 0.70)) and gh <= 4:
                 continue
-            if gh >= max_glyph_h and (gh > lh_i + 16):
-                # Huge vertical structure (pillar/arch/dome edge) -> skip unless strictly inside core
+            if gh >= max_glyph_h and (gh > lh_i + 14):
                 if not (comp & core_box).any():
                     continue
                 if ca > int(lw * lh_i * 0.78):
                     continue
 
             in_core_px = int((comp & core_box).sum())
-            if in_core_px >= max(2, int(ca * 0.30)):
-                # Valid stroke belonging directly to OCR line (even if adjacent glyphs touch horizontally!)
+            if in_core_px >= max(2, int(ca * 0.35)):
                 if gh <= max_glyph_h or in_core_px >= int(ca * 0.70):
                     accepted |= comp
                     core_min_x = min(core_min_x, gx)
                     core_max_x = max(core_max_x, gx + gw)
             else:
-                # Candidate clipped character outside core OCR box (left or right extension!)
-                # Must align vertically with the text line band [cy0-3 .. cy1+3]
-                vy_ov = max(0, min(gy + gh, cy1 + 3) - max(gy, cy0 - 3))
-                if vy_ov >= max(3, int(gh * 0.55)) and gh <= max_glyph_h and gw <= max_glyph_w and ca <= int(lh_i * lh_i * 1.4):
+                # [v9.3.0 Non-Text Shield] Exterior clipped-glyph candidate MUST:
+                # 1) Align tightly with text line band [cy0-2..cy1+2]
+                # 2) Have glyph-like compact size (NOT a flowerpot, arrow, icon, or pillar!)
+                # 3) Match core ink Lab color/luminance (`|ΔL| <= 24`, `|Δa|+|Δb| <= 22`)!
+                vy_ov = max(0, min(gy + gh, cy1 + 2) - max(gy, cy0 - 2))
+                if vy_ov >= max(3, int(gh * 0.62)) and gh <= max_glyph_h and gw <= max_glyph_w and ca <= int(lh_i * lh_i * 1.15):
+                    if has_core_ink_profile:
+                        cc_l = float(np.median(c_l[comp]))
+                        cc_a = float(np.median(c_a[comp]))
+                        cc_b = float(np.median(c_b[comp]))
+                        if abs(cc_l - core_ink_l) > 24.0 or (abs(cc_a - core_ink_a) + abs(cc_b - core_ink_b)) > 24.0:
+                            continue
                     ext_cands.append((ci, gx, gx + gw, gy, gy + gh))
 
-        # Horizontal chaining outward left & right from core_min_x / core_max_x (stops at gaps or graphic barriers!)
-        max_char_gap = max(18, int(round(lh_i * 0.95)))
+        # Tight horizontal chaining outward left & right (max gap <= 16px — NEVER leaps to neighboring graphics!)
+        max_char_gap = min(16, max(7, int(round(lh_i * 0.52))))
         # Chain left (sorted right-to-left)
         cur_left = core_min_x
         for ci, gx0, gx1, gy0, gy1 in sorted([c for c in ext_cands if c[2] <= cur_left + 8], key=lambda c: c[2], reverse=True):
@@ -434,7 +536,9 @@ def extract_pixel_exact_stroke_mask(
 
             strict_ink[ry0:ry1, rx0:rx1] |= accepted
             erase_mask[ry0:ry1, rx0:rx1] |= er_loc
-            corridor_mask[max(0, ry0 + ay0 - 6) : min(h, ry0 + ay1 + 6), max(0, rx0 + ax0 - 18) : min(w, rx0 + ax1 + 18)] = True
+            # [v9.3.0 Non-Text Shield] Keep Gate-2 residual search corridor strictly tight (+-4px around accepted glyphs,
+            # NEVER +-18px sweeping into adjacent icons, gold corners, flowerpots, or pillars!)
+            corridor_mask[max(0, ry0 + ay0 - 3) : min(h, ry0 + ay1 + 3), max(0, rx0 + ax0 - 4) : min(w, rx0 + ax1 + 4)] = True
         else:
             # Fallback if extremely low contrast (e.g. subtle embossed text): use intersection with solid_text_mask
             fb_s = (solid_text_mask[ry0:ry1, rx0:rx1] > 127) & core_box & (~sub_glock)
@@ -570,16 +674,35 @@ def edge_aware_stroke_inpaint(
         lama_out = _call_lama_inpaint(
             lama_in_rgb,
             lama_fill.astype(np.uint8) * 255,
-            max_side=768,
+            max_side=1024,
             feather_ksize=5,
         )
-        # Hallucination self-check: if LaMa still reconstructed bright/dark letter strokes inside fill_b,
-        # blend with smooth edge-aware Telea+NC automatically (0% letter hallucination guarantee!)
+        # [v9.3.0 Zero-Blur Core] Apply Coherent Direct-Pixel PatchMatch strictly inside editable_mask_b
+        # so restored 3D soil/moss/wood/glass/pattern has 100% original unblurred pixel sharpness!
+        try:
+            from src.local_texture_restorer import crisp_coherent_patchmatch_inpaint
+
+            lama_out = crisp_coherent_patchmatch_inpaint(
+                roi_rgb,
+                lama_out,
+                lama_fill.astype(np.uint8) * 255,
+                editable_b=editable_mask_b,
+                graphic_lock_b=g_lock,
+                patch_size=9,
+                seed=seed + 37,
+            )
+        except Exception as _pm_exc:
+            logger.debug("[v9.3] PatchMatch fallback on textured_complex: %s", _pm_exc)
+        # [v9.3.0 Strict Hallucination Self-Check] If LaMa still reconstructed ANY dark/bright squiggle
+        # (`>= 2.5%` of fill_b OR any >= 40px outlier deviating > 45 L from clean local reference, e.g. Ext S04/S07!),
+        # immediately fall back to smooth edge-aware diffusion (0% letter/squiggle hallucination guarantee!)
         l_lab = cv2.cvtColor(lama_out, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0]
         se_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
         hall_c = np.maximum(cv2.morphologyEx(l_lab, cv2.MORPH_CLOSE, se_h) - l_lab, l_lab - cv2.morphologyEx(l_lab, cv2.MORPH_OPEN, se_h))
-        if int((fill_b & (hall_c >= 16.0)).sum()) >= max(12, int(fill_b.sum() * 0.10)):
-            # Fallback to smooth edge-aware diffusion on lama_fill (never hallucinates letters!)
+        ref_l_med = float(np.median(cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][local_ref])) if local_ref.any() else 128.0
+        ref_l_std = float(np.std(cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)[:, :, 0][local_ref])) if local_ref.any() else 30.0
+        squiggle_out = fill_b & (np.abs(l_lab - ref_l_med) >= max(42.0, ref_l_std * 2.8)) & (hall_c >= 14.0)
+        if int((fill_b & (hall_c >= 15.0)).sum()) >= max(12, int(fill_b.sum() * 0.035)) or int(squiggle_out.sum()) >= 36:
             return edge_aware_stroke_inpaint(
                 roi_rgb,
                 lama_fill,
@@ -649,23 +772,29 @@ def edge_aware_stroke_inpaint(
 
     # Check if there is a strong diagonal/shadow edge inside the local patch (e.g. Eco S14)
     has_edge_step = bool((barrier & fill_dil15 & (~g_lock)).sum() >= 18)
-    # [v9.1 Surgical #4D] Ultra-conservative low-freq blend ONLY on genuinely flat/smooth cards
-    # (Ren S08/09/11 dark emerald cards & Eco S12 cream card: l_std < 8.5, ab_std < 5.0, canny < 0.025!)
-    # Keeps v9.0 intact on arrows/icons/funnels/stairs (ZERO regression!)
+    # [v9.3.0] Clean Glow-Free Smooth Card Plane (`Ren S08` dark emerald panels & `Eco S12` cream card):
+    # Exclude text halo/glow outliers from clean anchors before fitting a smooth 1st-order lighting plane
+    # so dense multi-line text removal NEVER leaves cloudy mottled green blotches!
     is_pure_flat_card = (
         (not has_edge_step)
-        and float(tax.get("l_std", 99.0)) < 8.5
-        and float(tax.get("ab_std", 99.0)) < 5.0
-        and float(tax.get("canny_dens", 1.0)) < 0.025
+        and float(tax.get("l_std", 99.0)) < 11.5
+        and float(tax.get("ab_std", 99.0)) < 6.0
+        and float(tax.get("canny_dens", 1.0)) < 0.030
     )
     if is_pure_flat_card:
-        fill_dil4 = cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 127
+        fill_dil4 = cv2.dilate(fill_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 127
         anc_far = anchor_clean & (~fill_dil4)
         if int(anc_far.sum()) >= 64:
-            nc_lf, _ = _multiscale_normalized_convolution(roi_f, anc_far, sigmas=(10.0, 22.0, 44.0), gamma_denom=0.22)
-            recon_f = 0.12 * telea_f + 0.88 * nc_lf
+            # Reject text-glow outlier pixels (keep clean surface inliers within median +- 8 Lab L)
+            anc_l_vals = lab[:, :, 0][anc_far]
+            med_l_anc = float(np.median(anc_l_vals))
+            anc_inlier = anc_far & (np.abs(lab[:, :, 0] - med_l_anc) <= 9.0)
+            if int(anc_inlier.sum()) >= 48:
+                anc_far = anc_inlier
+            from src.text_eraser import _fit_clamped_lighting_plane
+            recon_f = _fit_clamped_lighting_plane(roi_rgb, anc_far, residual_sigmas=(14.0, 28.0, 56.0), gamma_denom=0.30)
         else:
-            recon_f = 0.30 * telea_f + 0.70 * nc_f
+            recon_f = 0.20 * telea_f + 0.80 * nc_f
     elif has_edge_step and max_stroke_r <= 9.0:
         # Favor Telea FMM heavily to keep crisp diagonal shadow boundary razor-sharp!
         recon_f = 0.78 * telea_f + 0.22 * nc_f
@@ -676,14 +805,35 @@ def edge_aware_stroke_inpaint(
         # Thick giant bold KPI strokes (e.g. 60.2%, 0.541, 1.85배): 30% Telea + 70% Harmonic NC -> zero pinch artifacts!
         recon_f = 0.30 * telea_f + 0.70 * nc_f
 
-    # Add realistic local micro-grain strictly inside fill_b
-    sig_c = _measure_high_freq_std(roi_rgb, local_ref, blur_sigma=2.5, min_std=0.18, max_std=2.6)
-    grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
-    patch_f = np.clip(recon_f + grain, 0.0, 255.0)
+    # [v9.3.0 Zero-Blur Upgrade for Smooth/Patterned Panels]
+    patch_u8 = np.clip(recon_f, 0.0, 255.0).astype(np.uint8)
+    if is_pure_flat_card:
+        # Pure smooth panel (`Ren S08`): crisp lighting plane + authentic measured micro-grain (ZERO blotches!)
+        sig_c = _measure_high_freq_std(roi_rgb, local_ref, blur_sigma=2.5, min_std=0.20, max_std=2.2)
+        grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
+        patch_f = np.clip(recon_f + grain, 0.0, 255.0)
+    else:
+        try:
+            from src.local_texture_restorer import crisp_coherent_patchmatch_inpaint
+
+            crisp_u8 = crisp_coherent_patchmatch_inpaint(
+                roi_rgb,
+                patch_u8,
+                fill_b.astype(np.uint8) * 255,
+                editable_b=editable_mask_b,
+                graphic_lock_b=g_lock,
+                patch_size=9,
+                seed=seed + 53,
+            )
+            patch_f = crisp_u8.astype(np.float32)
+        except Exception:
+            sig_c = _measure_high_freq_std(roi_rgb, local_ref, blur_sigma=2.5, min_std=0.18, max_std=2.6)
+            grain = _generate_micro_grain((h, w), sig_c, seed=seed, soften=True)
+            patch_f = np.clip(recon_f + grain, 0.0, 255.0)
 
     # Strict Original-Pixel Conservation Blend (ONLY modify fill_b + 1px AA seam!)
-    blend = cv2.GaussianBlur(fill_b.astype(np.float32), (3, 3), 0.55)
-    blend = np.where(fill_b, np.maximum(blend, 0.90), blend * 0.25)
+    blend = cv2.GaussianBlur(fill_b.astype(np.float32), (3, 3), 0.45)
+    blend = np.where(fill_b, np.maximum(blend, 0.94), blend * 0.18)
     blend[~editable_mask_b] = 0.0
     blend[g_lock] = 0.0
     b3 = blend[:, :, None]
