@@ -1042,6 +1042,8 @@ def run_closed_loop_verification_and_heal(
 
             # Heal owning objects
             for o in items:
+                if o.get("is_intact_plaque"):
+                    continue
                 rgba = o.get("precomputed_rgba")
                 orig_pt = o.get("precomputed_origin")
                 if rgba is None or orig_pt is None:
@@ -1143,6 +1145,8 @@ def run_closed_loop_verification_and_heal(
             res_dil &= (~g_lock)
 
             for o in items:
+                if o.get("is_intact_plaque"):
+                    continue
                 rgba = o.get("precomputed_rgba")
                 orig_pt = o.get("precomputed_origin")
                 if rgba is None or orig_pt is None:

@@ -1521,6 +1521,26 @@ def extract_v8_semantic_layers(
     objs = v8_out["objects"]
     fmaps = v8_out["foundation_maps"]
 
+    # [v9.9.0 Nodes P0/P1/P2] Pre-Segmentation Intact Plaque / Ribbon / Badge Graph Engine!
+    # Extracts complete 3D-bevelled metallic/framed plaques directly from raw `img_rgb` BEFORE BiRefNet
+    # or text-inpainting can chop endcaps or smear top/bottom bevel borders. The double-bevel + specular
+    # physical invariant cleanly ignores flat matte table cells (`Eco S04`) without excluding 2x2 gears!
+    from src.plaque_extractor_graph import detect_and_restore_intact_plaques
+
+    intact_plaques = detect_and_restore_intact_plaques(
+        img_rgb,
+        texts,
+        erase_stroke_u8,
+    )
+    plaque_union_b = np.zeros((h, w), dtype=bool)
+    for pq in intact_plaques:
+        plaque_union_b |= (pq["mask"] > 127)
+    plaque_union_d2 = (
+        cv2.dilate(plaque_union_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 127
+        if intact_plaques
+        else np.zeros((h, w), dtype=bool)
+    )
+
     final_items: list[dict[str, Any]] = []
     all_obj_mask = np.zeros((h, w), dtype=np.uint8)
     sdf_count = 0
@@ -1528,6 +1548,9 @@ def extract_v8_semantic_layers(
     for oi, o in enumerate(objs):
         mask_b = o["mask"].astype(bool)
         if int(mask_b.sum()) < int(w * h * 0.0020):
+            continue
+        # Skip duplicate object if already extracted cleanly as an intact top-tier plaque
+        if intact_plaques and (float((mask_b & plaque_union_b).sum()) / float(max(1, int(mask_b.sum())))) >= 0.72:
             continue
 
         is_ui = bool(o.get("is_ui_card", False))
@@ -1675,6 +1698,10 @@ def extract_v8_semantic_layers(
         else:
             safe_wm_in_obj = roi_wm_b & roi_obj_interior & (~roi_glock_b)
         inner_stroke = roi_obj_b & (roi_stroke_b | safe_wm_in_obj)
+        if intact_plaques:
+            # Exclude pixels covered by top-tier opaque intact plaques so underlying gears/panels
+            # do not get blurred or chewed by text-erasure dilation around plaque borders!
+            inner_stroke &= (~plaque_union_d2[ry1:ry2, rx1:rx2])
         if not is_br_wm_ornament:
             has_txt_rm = False
 
@@ -1784,6 +1811,12 @@ def extract_v8_semantic_layers(
             "source_rgb": img_rgb,
             "needs_text_inpaint": False,
         })
+
+    # [v9.9.0 Node P2] Mount intact plaques as independent top-tier RGBA objects (`_planned_z = 90+`)
+    # and register them in `all_obj_mask` so L0 cleanly removes them underneath (0% ghosting if moved!).
+    for pq in intact_plaques:
+        all_obj_mask = np.maximum(all_obj_mask, pq["mask"])
+        final_items.append(pq)
 
     # [v9.0 L4] L0 배경 합성:
     # 1) 개체 자리(obj_dil) + 워터마크만 _synthesize_clean_background(LaMa)에 전달

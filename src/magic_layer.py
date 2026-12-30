@@ -5422,10 +5422,16 @@ def separate_slide_layers(
 
     # [v7.0 Z-Order 정합] 기본 티어 Z-index 산정 + scene_graph OCCLUDES(src -> dst) 국소 위상 보정
     _plan_counters = {k: 0 for k in tier_base_z}
+    _plaque_z_cnt = 0
     for _it in final_items:
-        _t = _it["layer_tier"]
-        _it["_planned_z"] = tier_base_z.get(_t, 90) + _plan_counters.get(_t, 0) * 2
-        _plan_counters[_t] = _plan_counters.get(_t, 0) + 1
+        if _it.get("is_intact_plaque"):
+            _it["_planned_z"] = 180 + _plaque_z_cnt * 2
+            _plaque_z_cnt += 1
+        else:
+            _t = _it["layer_tier"]
+            _it["_planned_z"] = tier_base_z.get(_t, 90) + _plan_counters.get(_t, 0) * 2
+            _plan_counters[_t] = _plan_counters.get(_t, 0) + 1
+    final_items.sort(key=lambda d: int(d["_planned_z"]))
 
     _sg_edges_z = (scene_graph.get("edges") or []) if isinstance(scene_graph, dict) else []
     _sg_nodes_z = (scene_graph.get("nodes") or []) if isinstance(scene_graph, dict) else []

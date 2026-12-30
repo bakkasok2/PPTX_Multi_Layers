@@ -447,6 +447,8 @@ def run_node4_residual_ocr_gate(
         # Heal detected residual text on BOTH owning objects (L1) AND background (L0) via Node 2A!
         # Do NOT let g_lock block healing inside confirmed residual OCR boxes!
         for o in items:
+            if o.get("is_intact_plaque"):
+                continue
             rgba = o.get("precomputed_rgba")
             orig_pt = o.get("precomputed_origin")
             if rgba is None or orig_pt is None:
