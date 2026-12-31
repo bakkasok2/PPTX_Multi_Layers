@@ -1,0 +1,46 @@
+<!doctype html><html lang="ko"><head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PPTX Multi Layers Studio v10.0 · 브라우저 그래프 레이어 분리</title><link rel="stylesheet" href="fonts.css?v=v10"><link rel="stylesheet" href="style.css?v=v10"></head>
+<body>
+<header><a class="brand" href="#" id="home"><svg viewBox="0 0 40 40" width="37" height="37" fill="#6947f6"><path d="M2 27L20 36L38 27V31L20 40L2 31Z" opacity=".42"/><path d="M2 19L20 28L38 19V24L20 33L2 24Z" opacity=".74"/><path d="M1 13L20 3L39 13L20 23Z"/><path d="M31 0Q31 7 24 7Q31 7 31 14Q31 7 38 7Q31 7 31 0" stroke="white" stroke-width="2" paint-order="stroke"/></svg>PPTX Multi Layers v10.0</a><div class="actions"><span class="privacy" data-ico="lock">GitHub Pages 브라우저 직접 처리</span><a class="ghost" href="https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest" target="_blank" rel="noreferrer" style="text-decoration:none">로컬 고성능판</a><button class="ghost" data-ico="help" id="help">사용 방법</button></div></header>
+<input type="file" id="upload" hidden accept=".pptx" multiple><input type="file" id="ref" hidden accept=".pptx">
+<main id="welcome">
+<section class="intro"><h1>PPTX 슬라이드를 <em>그래프 AI로 자동 분리</em>하세요</h1><p>코랩이나 서버 없이 GitHub 웹사이트에서 바로 실행됩니다. PPTX를 올리면 글자·개체·배경을 연결 그래프와 조인트 바이래터럴 경계 매팅으로 깔끔하게 분리해 편집 가능한 PPTX로 저장합니다.</p></section>
+<div class="start">
+<section id="drop"><div class="dropInner">
+<svg width="112" height="99" viewBox="0 0 112 99" aria-hidden="true">
+<defs><linearGradient id="doc" x2=".7" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#eae6ff"/></linearGradient><linearGradient id="coral" x2=".9" y2="1"><stop stop-color="#ff9765"/><stop offset="1" stop-color="#ed4c28"/></linearGradient></defs>
+<g transform="rotate(10 60 50)"><rect x="32" y="11" rx="9" width="62" height="79" fill="#c8bcff" stroke="#a491ff"/></g><g transform="rotate(-6 53 50)"><path d="M30 5H68L86 23V81Q86 90 76 90H30Q20 90 20 80V15Q20 5 30 5Z" stroke="#b9a8fc" stroke-width="1.5" fill="url(#doc)"/><path d="M68 5V17Q68 23 74 23H86" fill="#c1b3f9"/><circle cx="56" cy="46" r="16" fill="#f78a61"/><path d="M55 28V47H74" fill="#ffbd94" stroke="#fff" stroke-width="2"/><path stroke="#b6a5f8" stroke-width="4" stroke-linecap="round" d="M40 71H71M40 78H60"/></g>
+<rect x="9" y="39" width="40" height="40" rx="8" fill="url(#coral)"/><text x="29" y="69" font-family="Arial" font-weight="bold" font-size="28" text-anchor="middle" fill="white">P</text></svg>
+<h2>여기에 PPTX 파일을 놓으세요</h2><p>또는 기기에서 파일을 선택하세요</p>
+<button class="primary big" id="choose" data-ico="upload">PPTX 파일 선택</button>
+<button type="button" class="ghost" id="trial">표 3장 자동 변환 체험</button> <button class="link" id="attach" data-ico="plus">분리 참고본 추가 <span>(선택)</span></button>
+</div></section>
+<section class="demo"><div class="art" id="art"><div id="planes"></div><div id="tags"></div></div><button class="ghost try" id="sample" data-ico="play">예제로 체험하기</button></section>
+</div>
+<div class="modeChoices"><label><input type="checkbox" checked id="ai100"> 한국어 AI 정밀 인식 <small>첫 실행 약 30MB</small></label><label><input type="checkbox" id="corner" checked> 하단 NotebookLM 로고·글자 제거</label><label><input type="checkbox" id="objectsMode" checked> 자동 개체 분리 <small>카드와 연결선 묶기</small></label><label><input style="width:16px;height:16px;vertical-align:middle;accent-color:#6947f6" id="ocr" type="checkbox" checked> 한글·영문 글자 인식 <small>잔여 글자 재검사</small></label>　<label><input type="checkbox" id="mixed" checked> 기존 글상자가 있는 장도 이미지 속 글자 인식</label></div><div class="foot"><span data-ico="shield">파일은 서버로 전송되지 않으며 창을 닫으면 작업 내용이 사라집니다.</span></div>
+</main>
+<main id="editor" hidden>
+<div class="filebar"><div class="actions"><button class="ghost" id="new" data-ico="folder">새 파일</button><b id="name"></b></div><div class="actions"><button class="ghost" id="review">전체 검수</button><button class="ghost" id="png" data-ico="image">PNG 저장</button><button class="primary" id="save" data-ico="download">PPTX 저장</button></div></div>
+<div class="layout">
+<aside class="thumbs"><h3>슬라이드 <span id="count"></span></h3><div id="slides"></div></aside>
+<section class="work">
+<div class="tools"><div class="actions group" role="group" aria-label="슬라이드 보기">
+<button id="result">분리 결과</button><button id="orig">원본</button><button id="bg">배경만</button><button id="objects">개체만</button><button id="plan">인식 영역</button><button id="textOnly">글상자만</button>
+</div><div class="viewOptions"><span id="viewStat" aria-live="polite"></span><label id="matteLabel">검수 바탕 <select id="matte" aria-label="검수 바탕색"><option value="#ffffff">흰색</option><option value="#737680">회색</option><option value="#202134">어둡게</option><option value="">투명</option></select></label></div><div class="actions zoomControls"><button class="icon" data-ico="undo" id="undo" title="실행 취소"></button><button class="icon" id="out" title="축소">−</button><span id="zoom">100%</span><button class="icon" id="in" title="확대">＋</button></div></div>
+<div class="stage"><div id="wrap"><canvas id="board"></canvas></div></div>
+<div id="info"></div><div id="cutTools" hidden><span id="cutGuide"></span><label id="edgeChoice" hidden><input type="checkbox" id="snap" checked>윤곽 자동 맞춤</label><button id="back">한 점 취소</button><button id="cancel">취소</button><button class="primary" id="apply">적용</button></div>
+<div class="bottom"><button class="primary" id="samOpen" data-ico="wand">AI 개체 선택</button><button class="ghost" id="rerun" data-ico="wand">남은 글자 인식</button><button class="ghost" id="cut" data-ico="cut">영역 인식</button><button class="ghost" id="split" data-ico="image">직접 분리</button><button class="ghost" id="clean" data-ico="paint">글자 지우기</button></div>
+</section>
+<aside class="list"><h3>레이어 <span id="num"></span><button class="icon" data-ico="eye" id="show" title="모두 표시"></button></h3><div id="layers"></div><div id="properties"></div></aside>
+</div>
+</main>
+<dialog id="modal"><form method="dialog"><div class="dtop"><h2 id="dtitle"></h2><button class="icon" value="cancel" aria-label="닫기">✕</button></div><div id="content"></div><div id="opts"></div></form></dialog>
+<dialog id="busy"><div id="status"></div><progress id="bar" max="1"></progress></dialog><div role="status" id="toast" hidden></div>
+<script src="jszip.min.js?v=studio11"></script><script src="fonts.js?v=studio11"></script><script src="office.js?v=studio11"></script><script src="cut.js?v=studio11"></script><script src="segment.js?v=studio11"></script><script src="pair.js?v=studio11"></script><script src="demo.js?v=studio11"></script><script src="ocr.js?v=studio11"></script><script src="recover.js?v=studio11"></script><script src="paragraph.js?v=studio11"></script><script src="precision.js?v=studio11"></script><script src="grid.js?v=studio11"></script><script src="cells.js?v=studio11"></script><script src="rescan.js?v=studio11"></script><script src="cards90.js?v=studio11"></script><script src="masks.js?v=studio11"></script><script src="restore.js?v=14"></script><script src="native.js?v=studio11"></script><script src="plaque-graph.js?v=10"></script><script src="corner.js?v=studio11"></script><script src="flow.js?v=studio11"></script><script src="ink.js?v=studio11"></script><script src="arc.js?v=studio11"></script><script src="vision.js?v=studio11"></script><script src="graph.js?v=studio11"></script><dialog id="objectStudio" aria-labelledby="studioHeading">
+<div class="studioHead"><strong id="studioHeading">AI 개체 선택</strong><button class="ghost" id="objectClose">닫기</button></div>
+<div class="studioTools"><button data-prompt="box">영역 지정</button><button data-prompt="plus">＋ 포함</button><button data-prompt="minus">− 제외</button><button data-prompt="erase" id="brush">지우개</button><button id="objectUndo">되돌리기</button><button id="objectClear">초기화</button><label><input type="checkbox" id="solo"> 개체만 보기</label></div>
+<div class="studioStage"><canvas id="objectImage"></canvas></div>
+<p role="status" id="objectNote"></p>
+<div class="studioTools"><button class="primary" id="objectInfer">윤곽 찾기</button><button class="ghost" id="objectRefine">정밀 보정 · 224 MB</button><button class="primary" id="objectApply">개체 추가</button></div>
+<details><summary>모델 설정 · MobileSAM 45 MB / 정밀 보정 224 MB</summary>
+<p>이미지는 기기에서 처리합니다. 정밀 보정은 BiRefNet-lite를 Hugging Face에서 내려받습니다. 직접 선택한 모델은 이 탭에서만 사용합니다.</p><input id="modelInput" type="file" multiple accept=".onnx"><p>지원 파일 · <a href="https://huggingface.co/Acly/MobileSAM" target="_blank" rel="noreferrer">MobileSAM</a> 인코더와 단일 마스크 디코더, <a href="https://huggingface.co/onnx-community/BiRefNet_lite-ONNX" target="_blank" rel="noreferrer">BiRefNet-lite</a> model.onnx (FP32)</p></details>
+</dialog><script src="studio.js"></script><script src="layout.js?v=12"></script><script src="regions.js?v=13"></script><script src="detail.js?v=14"></script><script src="automatic.js?v=14"></script><script src="app.js?v=studio11"></script></body></html>

@@ -1521,6 +1521,16 @@ def extract_v8_semantic_layers(
     objs = v8_out["objects"]
     fmaps = v8_out["foundation_maps"]
 
+    # [v10.0 Nodes G1 & G2] Anti-Torn-Cloud Boundary-Support Gate + Contacting Prop-Part Unification Graph!
+    from src.edge_object_graph import (
+        filter_low_support_torn_blobs_node_g1,
+        refine_joint_bilateral_edge_matte_node_g3,
+        unify_contacting_prop_parts_node_g2,
+    )
+
+    objs = filter_low_support_torn_blobs_node_g1(img_rgb, objs)
+    objs = unify_contacting_prop_parts_node_g2(objs, (h, w))
+
     # [v9.9.0 Nodes P0/P1/P2] Pre-Segmentation Intact Plaque / Ribbon / Badge Graph Engine!
     # Extracts complete 3D-bevelled metallic/framed plaques directly from raw `img_rgb` BEFORE BiRefNet
     # or text-inpainting can chop endcaps or smear top/bottom bevel borders. The double-bevel + specular
@@ -1651,6 +1661,14 @@ def extract_v8_semantic_layers(
                 ) & sub_stage2_m
                 patch_a = cv2.GaussianBlur(repaired_m.astype(np.float32), (3, 3), 0.6)
                 alpha_f = np.where(torn_txt_bite | (repaired_m & sub_txt_near), np.maximum(alpha_f, patch_a), alpha_f)
+
+            # [v10.0 Node G3] Narrow-Band Joint Bilateral Edge Matting (eliminates ragged/pale halo fringes!)
+            alpha_f = refine_joint_bilateral_edge_matte_node_g3(
+                img_rgb[ry1:ry2, rx1:rx2],
+                alpha_f,
+                band_radius=4,
+                sigma_color=28.0,
+            )
 
         roi_rgb = img_rgb[ry1:ry2, rx1:rx2].copy()
         roi_obj_b = mask_b[ry1:ry2, rx1:rx2]

@@ -1,0 +1,17 @@
+/* 눈누 본고딕과 본명조. 출처와 라이선스는 fonts/OFL.txt에 기재. */
+@font-face {
+  font-family: JiniSans;
+  src: url("./fonts/NotoSansKR-VF.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: JiniSerif;
+  src: url("./fonts/NotoSerifKR-VF.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 200 900;
+  font-display: swap;
+}
+body { font-family: JiniSans, "Noto Sans KR", "Malgun Gothic", sans-serif; }
+button, input, select, textarea { font-family: inherit; }

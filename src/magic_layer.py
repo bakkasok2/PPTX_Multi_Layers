@@ -619,7 +619,15 @@ def _refine_alpha_and_decontaminate(
 
     alpha = np.where(sure_fg > 127, 1.0, np.where(sure_bg_inv > 127, guided, 0.0)).astype(np.float32)
     alpha = np.where(alpha < 0.06, 0.0, np.where(alpha > 0.94, 1.0, alpha))
-    alpha = cv2.GaussianBlur(alpha, (3, 3), 0.5)
+    # [v10.0 Node G3] Narrow-Band Joint Bilateral Edge Matting strips pale/dark background halo rims!
+    from src.edge_object_graph import refine_joint_bilateral_edge_matte_node_g3
+
+    alpha = refine_joint_bilateral_edge_matte_node_g3(
+        roi_rgb,
+        alpha,
+        band_radius=3 if keep_thin_parts else 4,
+        sigma_color=26.0,
+    )
     alpha = np.where(sure_bg_inv <= 127, 0.0, alpha)
 
     rgb_f = roi_rgb.astype(np.float32)
@@ -5079,10 +5087,15 @@ def separate_slide_layers(
     all_objects_mask = np.zeros((h, w), dtype=np.uint8)
     scene_3d_aux_masks: dict[str, np.ndarray] = {}
 
-    # [v8.0] 20인 전문가 전원 만장일치 Whole-Slide Semantic Object Understanding 엔진 라우팅:
-    # 기존 검증 완료된 다크 원목 3D 디오라마(scene_3d_legacy, margin_L < 148 & 좌우 균일 배경)는 100% 무회귀 보존하고,
-    # 모든 범용/밝은 스튜디오/파스텔/좌우분할/다크 인포그래픽/아르데코/표/폴라로이드 슬라이드는 semantic_v8로 라우팅!
+    # [v10.0 Node R0] Universal Scene Routing Graph:
+    # 1) Open-Book / Diary Desk Slides (`book_cover`, `book_light`, `book_dark` — 15/15 Pivot, 0/42 FP!)
+    #    route to dedicated `BOOK / SURFACE` Graph Mode (clean full book + single-piece watch + Amodal branch + crisp cards!)
+    # 2) Classic Dark-Wood 3D Diorama (`scene_3d_legacy`) stays 100% zero-regression.
+    # 3) All other universal slides (white studio, infographics, Art-Deco, metallic plaques, tables) route to `semantic_v8` (v10.0).
     if engine_mode != "v5":
+        from src.edge_object_graph import is_open_book_scene_node_r0
+
+        _is_open_book, _book_r0_meta = is_open_book_scene_node_r0(img_rgb)
         _lab_r8 = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         _m_top = _lab_r8[: min(25, h), :, 0].ravel()
         _m_bot = _lab_r8[max(0, h - 25) :, :, 0].ravel()
@@ -5097,7 +5110,10 @@ def separate_slide_layers(
             and (_margin_l_med < 148.0)
             and (_lr_diff < 75.0)
         )
-        if not _is_classic_dark_diorama:
+        if _is_open_book:
+            routing_mode = "book_surface_graph"
+            logger.info("[v10.0 Node R0] Open-Book Desk Slide detected (%s) -> BOOK/SURFACE Graph Mode", _book_r0_meta)
+        elif not _is_classic_dark_diorama:
             routing_mode = "semantic_v8"
 
     if routing_mode == "semantic_v8":

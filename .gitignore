@@ -24,6 +24,10 @@ fonts/*.woff
 fonts/*.woff2
 fonts/catalog.json
 
+# Keep GitHub Pages browser-native studio assets inside docs/ tracked!
+!docs/
+!docs/**
+
 # OS / IDE files
 .DS_Store
 Thumbs.db
