@@ -1531,6 +1531,13 @@ def extract_v8_semantic_layers(
     objs = filter_low_support_torn_blobs_node_g1(img_rgb, objs)
     objs = unify_contacting_prop_parts_node_g2(objs, (h, w))
 
+    # [v10.1.0 Nodes U0/U1] Whole-Monument Connected Structural Closure Graph!
+    # If SAM2 severed a connected thick structural monument (e.g. Ren S05 funnel + bowl + gears + pillars)
+    # or shattered it into 3+ touching partial fragments, promote the entire connected structure to 1 intact object!
+    from src.monument_closure_graph import unify_severed_monument_objects_node_u1
+
+    objs = unify_severed_monument_objects_node_u1(img_rgb, objs, text_mask_u8=detect_txt_u8)
+
     # [v9.9.0 Nodes P0/P1/P2] Pre-Segmentation Intact Plaque / Ribbon / Badge Graph Engine!
     # Extracts complete 3D-bevelled metallic/framed plaques directly from raw `img_rgb` BEFORE BiRefNet
     # or text-inpainting can chop endcaps or smear top/bottom bevel borders. The double-bevel + specular

@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v10.0.0)
+# PPTX Multi Layers (Magic Layer Studio v10.1.0)
 
 [![GitHub Pages 바로 실행](https://img.shields.io/badge/GitHub%20Pages-웹에서%20바로%20실행-6947f6?logo=github)](https://bakkasok2.github.io/PPTX_Multi_Layers/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
@@ -10,7 +10,9 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 
 ---
 
-## v10.0.0 핵심 아키텍처 — 통합 그래프 엔지니어링 (`Node R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
+## v10.1.0 핵심 아키텍처 — 통합 그래프 엔지니어링 (`Node U0~U1 · R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
+- **Node U0~U1 (연결 구조물 단일 개체 통합 그래프, `docs/monument-graph.js` · `src/monument_closure_graph.py`)**:
+  - 깔때기·트로피·기어·아치·기둥 등 물리적으로 연결된 복합 조형물이 부분 절단(`10%~86%`)되거나 파편화된 경우, 내부 구획과 외곽 이중 베벨까지 폐쇄해 **하나의 온전한 단일 개체로 자동 통합**
 - **GitHub Pages 브라우저 네이티브 스튜디오 (`docs/`, https://bakkasok2.github.io/PPTX_Multi_Layers/)**:
   - 서버·코랩 없이 브라우저에서 ONNX Runtime Web(한국어 AI OCR + MobileSAM + BiRefNet-lite) + 연결 그래프 + 조인트 바이래터럴 경계 매팅 + `plaque-graph.js`(대칭 워터마크 복제·금속 명판 베벨 잠금 복원)을 직접 실행해 편집 가능한 PPTX로 즉시 저장
 - **Node R0 (오픈북·다이어리 제로샷 자동 라우팅, `src/edge_object_graph.py`)**: 원목/리넨 책상 위 오픈북(`book_cover`/`book_light`/`book_dark`)을 100% 정확도(15/15, 타 덱 42장 오탐 0%)로 판별해 전용 `BOOK / SURFACE` 그래프 모드로 자동 라우팅
@@ -25,12 +27,12 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 ## 빠른 실행 1 — Google Colab 원클릭 무료 GPU 배포 (10~20배 빠름)
 로컬 PC에 GPU가 없다면 아래 버튼을 눌러 **`colab_gpu_launch.ipynb`**를 열고 **[런타임] → [런타임 유형 변경] → [T4 GPU]** 선택 후 셀을 실행하세요.
 
-👉 [**Google Colab에서 v10.0.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
+👉 [**Google Colab에서 v10.1.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 
 ---
 
 ## 빠른 실행 2 — Windows 로컬 실행 (100% 무API 오프라인)
-1. [최신 GitHub Release (`v10.0.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.0.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
+1. [최신 GitHub Release (`v10.1.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.1.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
 2. 패키지 설치 (Pillow/OpenCV 버전 충돌 방지를 위해 `simple-lama-inpainting`, `iopaint`는 `--no-deps` 설치):
 ```bash
 pip install -r requirements.txt

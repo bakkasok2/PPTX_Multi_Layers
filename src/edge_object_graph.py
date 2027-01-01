@@ -114,7 +114,7 @@ def filter_low_support_torn_blobs_node_g1(
         m = o.get("mask")
         if m is None:
             continue
-        mb = (m > 127) if m.dtype != bool else m
+        mb = (m > 127) if (m.dtype == np.uint8 and int(m.max()) > 1) else (m > 0.5)
         area = int(mb.sum())
         if area < 64:
             continue
@@ -174,7 +174,7 @@ def unify_contacting_prop_parts_node_g2(
     bboxes = []
     masks_b = []
     for o in objs:
-        mb = (o["mask"] > 127) if o["mask"].dtype != bool else o["mask"]
+        mb = (o["mask"] > 127) if (o["mask"].dtype == np.uint8 and int(o["mask"].max()) > 1) else (o["mask"] > 0.5)
         masks_b.append(mb)
         a = int(mb.sum())
         areas.append(a)

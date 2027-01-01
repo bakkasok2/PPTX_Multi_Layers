@@ -104,7 +104,7 @@ function candidate(mask,W,H,prompt,quality){
   l=min(l,x);r=max(r,x);t=min(t,y);b=max(b,y);count++;if(mask[i]>240)stable++
  }
  const w=r-l+1,h=b-t+1;
- if(count<n*.0014||count>n*.38||w*h>n*.53||count<w*h*.16||min(w,h)<min(W,H)*.034||max(w/h,h/w)>6||stable<count*.59||quality<.55)return;
+ if(count<n*.0014||count>n*.56||w*h>n*.68||count<w*h*.16||min(w,h)<min(W,H)*.034||max(w/h,h/w)>6||stable<count*.59||quality<.55)return;
  if(prompt.box&&count<(prompt.box[2]-prompt.box[0])*(prompt.box[3]-prompt.box[1])*.15)return;
  const data=new Uint8Array(w*h);
  for(let y=0;y<h;y++)data.set(mask.subarray((t+y)*W+l,(t+y)*W+l+w),y*w);
@@ -171,6 +171,16 @@ async function separate(s,status){
     const bag=await find(c,cells,status);
     if(bag.length){status("전체 윤곽과 부분 후보 비교");m=ObjectDetail.group(combine(ObjectDetail.select(bag,c),W,H),c,cells)}
    }catch(e){stop();unavailable=true;s.warnings.push('AI 탐색 실패 · 색상 분석으로 전환 · '+e.message)}
+   // [v10.1 Node U0/U1] Whole-Monument Connected Structural Closure Graph:
+   // When MobileSAM severed a connected monument or left ambiguous cuts, unify the complete connected structure!
+   if(!parts&&(!m?.kind)&&window.MonumentGraph){
+    status('연결 구조물 단일 개체 통합 검사');
+    const um=MonumentGraph.unifySeveredStructures(c,m,cells);
+    if(um?.count){
+     m=um;
+     if(um.unifiedMonument)s.trace.push('연결 구조물 통합 그래프 · '+um.count+'개');
+    }
+   }
    status('배경 복원 및 개체 재합성 검사');
    if(!m?.count)m=JiniMasks.plan(c,cells);
    const protectedCells=m.kind?cells.filter(b=>b.w*b.h<W*H*.016&&cells.length>=6):cells;
