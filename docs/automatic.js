@@ -171,18 +171,36 @@ async function separate(s,status){
     const bag=await find(c,cells,status);
     if(bag.length){status("전체 윤곽과 부분 후보 비교");m=ObjectDetail.group(combine(ObjectDetail.select(bag,c),W,H),c,cells)}
    }catch(e){stop();unavailable=true;s.warnings.push('AI 탐색 실패 · 색상 분석으로 전환 · '+e.message)}
-   // [v10.1 Node U0/U1] Whole-Monument Connected Structural Closure Graph:
-   // When MobileSAM severed a connected monument or left ambiguous cuts, unify the complete connected structure!
+   // [v10.3 Fallback] Restore original JiniMasks (cards90 + simpleObjects) first when MobileSAM yields 0
+   if(!parts&&!m?.count){
+    const jm=JiniMasks.plan(c,cells);
+    if(jm?.mask){
+     let jc=0; for(let i=0;i<jm.mask.length;i++) if(jm.mask[i]>jc) jc=jm.mask[i];
+     if(jc) m={...jm, count:jc};
+    }
+   }
+   // [v10.3 Node B0~B2] Dual-Strategy Text-Anchored Card / Rectangle / Geometric Shape Graph!
+   // Cleanly extracts rectangles, rounded cards, pills & shapes containing text (runs BEFORE monument check!)
+   const textBoxes=s.layers.filter(t=>t.type==='text'&&t.text?.trim()).map(t=>({x:(t.x-l.x)*W/l.w,y:(t.y-l.y)*H/l.h,w:t.w*W/l.w,h:t.h*H/l.h}));
+   if(!parts&&(!m?.kind)&&window.ShapeGraph&&textBoxes.length){
+    status('글자 포함 도형·사각형 윤곽 분석');
+    const sm=ShapeGraph.mergeTextShapes(c,m,textBoxes,cells);
+    if(sm?.count){
+     m=sm;
+     if(sm.textShapeAdded)s.trace.push('도형·사각형 그래프 · '+sm.textShapeAdded+'개');
+    }
+   }
+   // [v10.3 Node U0~U2] Surgical Hollow Monument Unification — ONLY when a single large complex monument
+   // (funnel+trophy, arch, gears) was severed mid-cut or missed! Never swallows separate rectangular cards!
    if(!parts&&(!m?.kind)&&window.MonumentGraph){
     status('연결 구조물 단일 개체 통합 검사');
     const um=MonumentGraph.unifySeveredStructures(c,m,cells);
-    if(um?.count){
+    if(um?.count&&um.unifiedMonument){
      m=um;
-     if(um.unifiedMonument)s.trace.push('연결 구조물 통합 그래프 · '+um.count+'개');
+     s.trace.push('투명 연결 조형물 통합 · '+um.count+'개');
     }
    }
    status('배경 복원 및 개체 재합성 검사');
-   if(!m?.count)m=JiniMasks.plan(c,cells);
    const protectedCells=m.kind?cells.filter(b=>b.w*b.h<W*H*.016&&cells.length>=6):cells;
    parts??=JiniRestore.split(c,m,protectedCells);
    if(!Number.isFinite(parts.error)||parts.error>2)throw Error('재합성 오차 초과');

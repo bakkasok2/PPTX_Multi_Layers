@@ -166,10 +166,11 @@ function extractMonuments(c, cells=[]){
   // Spatial envelope `env` (used to gather enclosed coins/icons & absorb partial SAM pieces)
   const filled=fillHoles(cm, w, h);
   const envRaw=filled.slice();
-  for(let y=box.y; y<=box.b; y++){
+  const bx1=min(w-1, box.r-1), by1=min(h-1, box.b-1);
+  for(let y=box.y; y<=by1; y++){
    const row=y*w;
    let xl=-1, xr=-1;
-   for(let x=box.x; x<=box.r; x++) if(filled[row+x]){ if(xl<0) xl=x; xr=x; }
+   for(let x=box.x; x<=bx1; x++) if(filled[row+x]){ if(xl<0) xl=x; xr=x; }
    if(xl<0) continue;
    const span=xr-xl+1;
    if(span>=18){
@@ -208,20 +209,25 @@ function extractMonuments(c, cells=[]){
   });
 
   let artArea=0, ax0=w, ay0=h, ax1=0, ay1=0;
-  for(let y=box.y; y<=box.b; y++){
+  for(let y=box.y; y<=by1; y++){
    const row=y*w;
-   for(let x=box.x; x<=box.r; x++) if(art[row+x]){
+   for(let x=box.x; x<=bx1; x++) if(art[row+x]){
     artArea++;
     if(x<ax0)ax0=x; if(x>ax1)ax1=x;
     if(y<ay0)ay0=y; if(y>ay1)ay1=y;
    }
   }
-  if(artArea < n*0.025) return;
+  if(artArea < n*0.035) return;
+  const cmRectExt=thickArea / max(1, (bx1-box.x+1)*(by1-box.y+1));
+  const hollowFrac=1 - artArea / max(1, envArea);
+  // Strict Sculptural Monument Guard: NEVER swallow plain solid rectangular cards (`cmRectExt >= 0.72` & `hollowFrac < 0.12`)!
+  // Only genuine complex sculptural monuments (funnels, arches, trophies, gears) qualify!
+  if(cmRectExt >= 0.72 && hollowFrac < 0.12) return;
 
   monuments.push({
    mask: art, env, thick: fgThick, cm,
    x: ax0, y: ay0, r: ax1, b: ay1,
-   thickArea, fillArea: envArea, artArea
+   thickArea, fillArea: envArea, artArea, hollowFrac
   });
  });
 
@@ -238,8 +244,14 @@ function unifySeveredStructures(c, m, cells=[]){
  const {monuments, w, h, sc}=extractMonuments(c, cells);
  if(!monuments.length) return m;
 
- const ids=(m && m.mask && m.mask.length===N)? m.mask : new Uint16Array(N);
- let nextId=(m && m.count)? m.count : 0;
+ const ids=new Uint16Array(N);
+ let nextId=0;
+ if(m && m.mask && m.mask.length===N){
+  for(let i=0;i<N;i++){
+   const v=m.mask[i];
+   if(v){ ids[i]=v; if(v>nextId) nextId=v; }
+  }
+ }
  let changed=false;
  const promotedNames=[];
 
@@ -277,10 +289,9 @@ function unifySeveredStructures(c, m, cells=[]){
    if(tOv >= mon.thickArea*0.05 || envOv/tot >= 0.45) overlappingIds.push(id);
   }
 
-  const isSevered=(covRatio >= 0.10 && covRatio <= 0.86 && overlappingIds.length >= 1);
-  const isShattered=(overlappingIds.length >= 2 && covRatio >= 0.35);
-  const isMissedHero=(overlappingIds.length === 0 && mon.fillArea >= w*h*0.14 && mon.thickArea >= w*h*0.06);
-  if(!isSevered && !isShattered && !isMissedHero) continue;
+  const isSevered=(covRatio >= 0.12 && covRatio <= 0.82 && overlappingIds.length >= 1 && mon.fillArea >= w*h*0.18 && (mon.r-mon.x+1) >= w*0.35 && (mon.b-mon.y+1) >= h*0.40);
+  const isMissedHero=(overlappingIds.length === 0 && nextId === 0 && mon.fillArea >= w*h*0.22 && mon.thickArea >= w*h*0.09 && mon.hollowFrac >= 0.15);
+  if(!isSevered && !isMissedHero) continue;
 
   const absorbSet=new Set();
   for(const id of overlappingIds){

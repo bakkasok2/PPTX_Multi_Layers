@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v10.2.0)
+# PPTX Multi Layers (Magic Layer Studio v10.3.0)
 
 [![GitHub Pages 바로 실행](https://img.shields.io/badge/GitHub%20Pages-웹에서%20바로%20실행-6947f6?logo=github)](https://bakkasok2.github.io/PPTX_Multi_Layers/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
@@ -10,9 +10,11 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 
 ---
 
-## v10.2.0 핵심 아키텍처 — 통합 그래프 엔지니어링 (`Node U0~U2 · R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
+## v10.3.0 핵심 아키텍처 — 통합 그래프 엔지니어링 (`Node B0~B2 · U0~U2 · R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
+- **Node B0~B2 (글자 포함 도형·사각형·둥근카드 색상무관 4면 에지-레이 + 형제 카드 게슈탈트 정렬 그래프, `docs/shape-graph.js`)**:
+  - 다중 스케일 방향 에지(`gx`, `gy`)와 4코너 경계 종료 법칙, 형제 카드 그리드 정렬(`Node B1-C`)로 흰색 유리 카드·크림색 책 위 카드·어두운 금테 카드 및 채워진 원·알약·마름모 도형을 아이콘 구멍·이웃 병합·배경 번짐 없이(0%) 깔끔하게 분리
 - **Node U0~U2 (연결 구조물 단일 개체 통합 + 색상 불변 내부 배경 투명화 그래프, `docs/monument-graph.js` · `src/monument_closure_graph.py`)**:
-  - 깔때기·트로피·기어·아치·기둥 등 연결 조형물을 하나의 단일 개체로 통합하되, **지배 배경과 동일 색상인 내부 속빈 창문(Step 1/2/3 초록 영역, 기어 살 사이, 기둥 사이 틈)은 모두 투명(`alpha = 0`)으로 천공해 순수 금색/전경 조형물만 추출**
+  - 사각형 카드 오탐 방지 가드(`cmRectExt >= 0.72 && hollowFrac < 0.12`)를 적용해 일반 카드 슬라이드는 100% 보존하면서, 깔때기·트로피·기어·아치 등 복잡한 연결 조형물만 내부 배경 창문 투명(`alpha = 0`) 단일 개체로 추출
 - **GitHub Pages 브라우저 네이티브 스튜디오 (`docs/`, https://bakkasok2.github.io/PPTX_Multi_Layers/)**:
   - 서버·코랩 없이 브라우저에서 ONNX Runtime Web(한국어 AI OCR + MobileSAM + BiRefNet-lite) + 연결 그래프 + 조인트 바이래터럴 경계 매팅 + `plaque-graph.js`(대칭 워터마크 복제·금속 명판 베벨 잠금 복원)을 직접 실행해 편집 가능한 PPTX로 즉시 저장
 - **Node R0 (오픈북·다이어리 제로샷 자동 라우팅, `src/edge_object_graph.py`)**: 원목/리넨 책상 위 오픈북(`book_cover`/`book_light`/`book_dark`)을 100% 정확도(15/15, 타 덱 42장 오탐 0%)로 판별해 전용 `BOOK / SURFACE` 그래프 모드로 자동 라우팅
@@ -27,12 +29,12 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 ## 빠른 실행 1 — Google Colab 원클릭 무료 GPU 배포 (10~20배 빠름)
 로컬 PC에 GPU가 없다면 아래 버튼을 눌러 **`colab_gpu_launch.ipynb`**를 열고 **[런타임] → [런타임 유형 변경] → [T4 GPU]** 선택 후 셀을 실행하세요.
 
-👉 [**Google Colab에서 v10.2.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
+👉 [**Google Colab에서 v10.3.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 
 ---
 
 ## 빠른 실행 2 — Windows 로컬 실행 (100% 무API 오프라인)
-1. [최신 GitHub Release (`v10.2.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.2.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
+1. [최신 GitHub Release (`v10.3.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.3.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
 2. 패키지 설치 (Pillow/OpenCV 버전 충돌 방지를 위해 `simple-lama-inpainting`, `iopaint`는 `--no-deps` 설치):
 ```bash
 pip install -r requirements.txt

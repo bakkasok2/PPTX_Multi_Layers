@@ -198,7 +198,7 @@ function edge(src,bg,ids,halo,mask,w,h,cells,replacement){
    const v=weight/(1+d*d/3200);
    all+=v;if(inside[j]&&ids[j]===ids[i])fg+=v
   }
-  const t=min(1,max(0,(fg/all-.22)/.58)),a=round(255*t*t*(3-2*t));
+  const t=min(1,max(0,(fg/all-.18)/.64)),a=round(255*t*t*(3-2*t));
   if(!a)ids[i]=0;
   halo[i]=a;
   for(let q=k;q<k+3;q++)bg[q]=src[q]+a/255*(replacement[q]-src[q])

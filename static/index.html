@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PPTX Magic Layer Studio v10.2.0</title>
+  <title>PPTX Magic Layer Studio v10.3.0</title>
   <style>
     :root {
       --bg-app: #0f1117;
@@ -529,7 +529,7 @@
   <header>
     <div style="display:flex;align-items:center;gap:12px;">
       <div class="brand">
-        <span class="brand-badge">v10.2.0</span>
+        <span class="brand-badge">v10.3.0</span>
         <span>PPTX Magic Layer Studio</span>
       </div>
       <div class="file-pill" id="filePill">업로드된 파일 없음</div>
@@ -588,7 +588,7 @@
         <div class="drop-empty" id="dropZone">
           <h2>PPTX 파일을 드래그하거나 클릭해 업로드하세요</h2>
           <p>
-            v10.2.0 내부 배경 투명 금색 전용 추출(Node U2)·구조물 통합(U0~U1)·오픈북(R0)·명판(P0~P2)<br />
+            v10.3.0 도형·사각형 4면 에지-레이(B0~B2)·투명 조형물 통합(U0~U2)·오픈북(R0)·명판(P0~P2)<br />
             제목=맑은 고딕 Bold · 고딕=맑은 고딕 · 명조/손글씨=눈누 무료 서체 자동 매칭 및 설치
           </p>
         </div>
@@ -967,7 +967,7 @@
       $("btnCancel").disabled = false;
       $("btnCancel").textContent = "중단";
       startElapsedTimer();
-      setStatus(5, "v10.2.0 통합 그래프(Node U0~U2 투명 본체 추출·R0·G1~G3·P0~P2·S0~S2) 매직레이어 분리 시작...");
+      setStatus(5, "v10.3.0 통합 그래프(Node B0~B2 도형·사각형·U0~U2 투명 본체·R0·G1~G3·P0~P2·S0~S2) 매직레이어 분리 시작...");
 
       try {
         const res = await fetch(`/api/jobs/${state.jobId}/process`, {

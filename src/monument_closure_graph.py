@@ -187,7 +187,12 @@ def extract_thick_structural_monuments_node_u0(
                 art[la == aid] = False
 
         art_area = int(art.sum())
-        if art_area < int(w * h * 0.025):
+        if art_area < int(w * h * 0.035):
+            continue
+        hollow_ratio = 1.0 - (art_area / float(max(1, env_area)))
+        cm_rect_ext = thick_area / float(max(1, bw * bh))
+        # Strict Sculptural Monument Guard: NEVER swallow plain solid rectangular cards!
+        if cm_rect_ext >= 0.72 and hollow_ratio < 0.12:
             continue
         ays, axs = np.where(art)
         ax0, ay0, ax1, ay1 = int(axs.min()), int(ays.min()), int(axs.max()) + 1, int(ays.max()) + 1
@@ -200,7 +205,7 @@ def extract_thick_structural_monuments_node_u0(
             "thick_area": thick_area,
             "fill_area": env_area,
             "art_area": art_area,
-            "hollow_ratio": 1.0 - (art_area / float(max(1, env_area))),
+            "hollow_ratio": hollow_ratio,
         })
 
     monuments.sort(key=lambda d: d["art_area"], reverse=True)
