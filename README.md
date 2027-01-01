@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v10.5.0)
+# PPTX Multi Layers (Magic Layer Studio v11.0.0)
 
 [![GitHub Pages 바로 실행](https://img.shields.io/badge/GitHub%20Pages-웹에서%20바로%20실행-6947f6?logo=github)](https://bakkasok2.github.io/PPTX_Multi_Layers/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
@@ -10,10 +10,15 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 
 ---
 
-## v10.5.0 핵심 아키텍처 — 통합 그래프·루프 엔지니어링 (`Node F0~F2 · C1~C3 · B0~B2 · U0~U2 · R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
-- **Node F0~F2 (통일 규격 2·3·4열 사각 프레임 그리드 그래프, `docs/frame-grid-graph.js`)**:
-  - 다중 스케일 수평·수직 레일 프로파일로 텍스트가 없는 2열 금색 그림 액자(좌/우 동일 규격)와 내부 구분선이 있는 3열 세로 긴 프레임(3개 동일 폭·높이 규격)을 색상 무관하게 통일 규격으로 추출하고, 외곽 장식 파편·기둥 밑단 오탐을 일괄 정리
-- **Node C1~C3 (투영 그림자 차단 · 나무결 파편 제거 · 맞닿은 금속 부속품/뚜껑 복원 그래프, `docs/detail.js` · `src/edge_object_graph.py`)**:
+## v11.0.0 핵심 아키텍처 — 순수 신경망 합의 그래프 (`BRIA RMBG-1.4 Q8 · MobileSAM · DocLayout-YOLO`, `Node N0~N2`) + 로컬 무API MCP 서버 & 스킬
+- **안정 기준선(`v10.0`) 완전 복구 + 취약한 수작업 휴리스틱(`frame-grid/shape/monument`) 제거**:
+  - 슬라이드마다 오탐을 유발하던 수작업 소벨선 휴리스틱 코드를 모두 제거하고, **실제 사전학습 신경망 2종(`BRIA RMBG-1.4 Q8 44MB` + `MobileSAM 45MB`)의 합의 그래프(`docs/neural-graph.js`)**로 전면 전환
+- **Node N0~N2 (신경망 전경·그림자·속빈 조형물 합의 그래프, `docs/neural-graph.js` · `docs/object-worker.js`)**:
+  - **Node N0**: 브라우저 WASM에서 패치 없이 실행되는 `RMBG-1.4 Q8(44MB)` 전경 확률 맵을 생성하고, 독립 전경 박스 프롬프트를 `MobileSAM`에 공급
+  - **Node N1**: 평균 신경망 전경 확률 `< 0.22`인 투영 그림자(회색 구름)·외곽 장식 파편을 100% 신경망 판정으로 차단하고, 본체 이탈 저확률 나무결 점 파편을 자동 정화
+  - **Node N2**: 속빈 복합 조형물(`Ren S05` 등)은 `RMBG-1.4`의 속빈 순수 전경 마스크로 단일 추출, 고질감 물리 소품(회중시계 열린 뚜껑 등)은 맞닿은 고확률 신경망 부속품만 정밀 결합
+- **로컬 무API MCP 서버 (`mcp_neural_cutout.py`) & 에이전트 스킬 (`neural-object-cutout`)**:
+  - FastMCP 기반 로컬 무API 서버로 `segment_foreground_rmbg14`(RMBG-1.4 Q8) 및 `detect_slide_layout_doclayout`(DocLayout-YOLO 75MB) 도구 제공
   - **Node C1**: 경계 지지율·내부 90분위 경사·주변 링 색도 변화(`cShift`)·밝기 비율(`lumRatio`)로 부드러운 투영 그림자(회색 구름)를 100% 차단
   - **Node C2**: 나뭇가지 확장 시 따뜻한 나무결 색(`r-g > 12`) 배제 + 좁은 연결 반경(`jump = 2`) + 본체 이탈 미세 나무결 파편 자동 정화
   - **Node C3**: 국소 배경 링·순수 직선 책 외곽선 가드로 회중시계 열린 뚜껑·이중 베젤·손잡이 등 누락된 물리 부속품을 본체와 하나의 온전한 개체로 복원·통합
@@ -35,12 +40,12 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 ## 빠른 실행 1 — Google Colab 원클릭 무료 GPU 배포 (10~20배 빠름)
 로컬 PC에 GPU가 없다면 아래 버튼을 눌러 **`colab_gpu_launch.ipynb`**를 열고 **[런타임] → [런타임 유형 변경] → [T4 GPU]** 선택 후 셀을 실행하세요.
 
-👉 [**Google Colab에서 v10.5.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
+👉 [**Google Colab에서 v11.0.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 
 ---
 
 ## 빠른 실행 2 — Windows 로컬 실행 (100% 무API 오프라인)
-1. [최신 GitHub Release (`v10.5.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.5.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
+1. [최신 GitHub Release (`v11.0.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v11.0.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
 2. 패키지 설치 (Pillow/OpenCV 버전 충돌 방지를 위해 `simple-lama-inpainting`, `iopaint`는 `--no-deps` 설치):
 ```bash
 pip install -r requirements.txt

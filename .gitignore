@@ -8,6 +8,7 @@ venv/
 # Large AI model weights (auto-downloaded on first run)
 models/*.pt
 models/*.onnx
+models/**/*.onnx
 models/*.pth
 models/*.tmp
 

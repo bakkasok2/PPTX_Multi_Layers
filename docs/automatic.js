@@ -4,8 +4,8 @@ const {min,max,round,abs,floor}=Math;
 let worker,unavailable=false;
 function stop(){worker?.terminate();worker=null}
 function reset(){stop();unavailable=false}
-async function call(message,status,timeout=100000){
- worker??=new Worker('object-worker.js?v=auto14');
+async function call(message,status,timeout=180000){
+ worker??=new Worker('object-worker.js?v=110');
  return new Promise((resolve,reject)=>{
   const handle=setTimeout(()=>{stop();reject(Error('개체 분석 시간 초과'))},timeout);
   worker.onerror=e=>{clearTimeout(handle);reject(Error('개체 모델 실행 오류'))};
@@ -104,14 +104,15 @@ function candidate(mask,W,H,prompt,quality){
   l=min(l,x);r=max(r,x);t=min(t,y);b=max(b,y);count++;if(mask[i]>240)stable++
  }
  const w=r-l+1,h=b-t+1;
- if(count<n*.0014||count>n*.56||w*h>n*.68||count<w*h*.16||min(w,h)<min(W,H)*.034||max(w/h,h/w)>6||stable<count*.59||quality<.55)return;
+ if(count<n*.0014||count>n*.38||w*h>n*.53||count<w*h*.16||min(w,h)<min(W,H)*.034||max(w/h,h/w)>6||stable<count*.59||quality<.55)return;
  if(prompt.box&&count<(prompt.box[2]-prompt.box[0])*(prompt.box[3]-prompt.box[1])*.15)return;
  const data=new Uint8Array(w*h);
  for(let y=0;y<h;y++)data.set(mask.subarray((t+y)*W+l,(t+y)*W+l+w),y*w);
  return {x:l,y:t,w,h,count,data,cluster:prompt.cluster,score:quality+.22*stable/count+(prompt.box?.length?.08:0)}
 }
-async function find(c,cells,status){
- const W=c.width,H=c.height,bag=[],seeds=proposals(c,cells);
+async function find(c,cells,status,extraPrompts=[]){
+ const W=c.width,H=c.height,bag=[],base=proposals(c,cells);
+ const seeds=[...extraPrompts,...base.filter(s=>!s.box||!extraPrompts.some(e=>e.box.every((v,i)=>abs(v-s.box[i])<W*.02)))];
  for(let j=0;j<seeds.length;j++){
   const prompt=seeds[j],pt=prompt.points[0];
   if(pt&&!prompt.ring&&bag.some(a=>pt[0]>=a.x&&pt[0]<a.x+a.w&&pt[1]>=a.y&&pt[1]<a.y+a.h&&a.data[(pt[1]-a.y)*a.w+pt[0]-a.x]))continue;
@@ -120,6 +121,7 @@ async function find(c,cells,status){
   const result=await call({...prompt,automatic:true,bitmap:j===0?await createImageBitmap(c):null},show);
   const a=candidate(result.mask,W,H,prompt,result.quality);if(!a)continue;
   if(prompt.ring&&min(a.w,a.h)>1.55*prompt.ring)a.score+=.45;
+  if(prompt.neural)a.score+=.12;
   bag.push(a)
  }
  return bag
@@ -167,47 +169,28 @@ async function separate(s,status){
     s.trace.push(m.kind+' · '+m.count+'개 영역 계획');
     status(m.kind+' · '+m.count+'개 영역 분리')
    }
+   let fgProb=null;
+   const useNeuralFg=Boolean(document.getElementById('neuralFg')?.checked ?? true);
+   if(!m?.count&&!unavailable&&useNeuralFg&&window.NeuralGraph)try{
+    status('RMBG-1.4 신경망 전경·그림자 분리');
+    const rm=await call({rmbg:true,bitmap:await createImageBitmap(c)},status,180000);
+    if(rm?.mask?.length===W*H) fgProb=rm.mask;
+   }catch(e){s.trace.push('신경망 전경 보류 · '+e.message)}
    if(!m?.count&&!unavailable)try{
-    const bag=await find(c,cells,status);
+    const extra=fgProb?NeuralGraph.proposalsFromFg(fgProb,W,H):[];
+    const bag=await find(c,cells,status,extra);
     if(bag.length){status("전체 윤곽과 부분 후보 비교");m=ObjectDetail.group(combine(ObjectDetail.select(bag,c),W,H),c,cells)}
    }catch(e){stop();unavailable=true;s.warnings.push('AI 탐색 실패 · 색상 분석으로 전환 · '+e.message)}
-   // [v10.3 Fallback] Restore original JiniMasks (cards90 + simpleObjects) first when MobileSAM yields 0
-   if(!parts&&!m?.count){
-    const jm=JiniMasks.plan(c,cells);
-    if(jm?.mask){
-     let jc=0; for(let i=0;i<jm.mask.length;i++) if(jm.mask[i]>jc) jc=jm.mask[i];
-     if(jc) m={...jm, count:jc};
-    }
-   }
-   // [v10.5 Node F0~F2] Unified Structural Frame-Grid Graph (2/3/4-column symmetric framed panels!)
-   // Extracts uniform-spec rectangular frames (both image frames & tall multi-section panels) before ShapeGraph!
-   const textBoxes=s.layers.filter(t=>t.type==='text'&&t.text?.trim()).map(t=>({x:(t.x-l.x)*W/l.w,y:(t.y-l.y)*H/l.h,w:t.w*W/l.w,h:t.h*H/l.h}));
-   if(!parts&&(!m?.kind)&&window.FrameGridGraph){
-    status('대칭 사각형 프레임 규격 분석');
-    const fm=FrameGridGraph.applyFrameGrid(c,m,textBoxes,cells);
-    if(fm?.count&&fm.frameGridN){
-     m=fm;
-     s.trace.push('통일 프레임 그리드 · '+fm.frameGridN+'열 규격');
-    }
-   }
-   // [v10.3 Node B0~B2] Dual-Strategy Text-Anchored Card / Rectangle / Geometric Shape Graph!
-   // Cleanly extracts rectangles, rounded cards, pills & shapes containing text (runs BEFORE monument check!)
-   if(!parts&&(!m?.kind)&&window.ShapeGraph&&textBoxes.length){
-    status('글자 포함 도형·사각형 윤곽 분석');
-    const sm=ShapeGraph.mergeTextShapes(c,m,textBoxes,cells);
-    if(sm?.count){
-     m=sm;
-     if(sm.textShapeAdded)s.trace.push('도형·사각형 그래프 · '+sm.textShapeAdded+'개');
-    }
-   }
-   // [v10.3 Node U0~U2] Surgical Hollow Monument Unification — ONLY when a single large complex monument
-   // (funnel+trophy, arch, gears) was severed mid-cut or missed! Never swallows separate rectangular cards!
-   if(!parts&&(!m?.kind)&&window.MonumentGraph){
-    status('연결 구조물 단일 개체 통합 검사');
-    const um=MonumentGraph.unifySeveredStructures(c,m,cells);
-    if(um?.count&&um.unifiedMonument){
-     m=um;
-     s.trace.push('투명 연결 조형물 통합 · '+um.count+'개');
+   if(!parts&&!m?.count)m=JiniMasks.plan(c,cells);
+   // [v11.0 Node N1~N2] Neural Consensus Graph (RMBG-1.4 + MobileSAM):
+   // Vetoes blurry cast shadows & wood-grain specks, completes severed hollow monuments & watch lids!
+   if(!parts&&(!m?.kind)&&fgProb&&window.NeuralGraph){
+    status('RMBG-1.4 × MobileSAM 신경망 합의 정화');
+    const nm=NeuralGraph.fuse(c,m,fgProb);
+    if(nm?.count){
+     m=nm;
+     const st=nm.neuralStats;
+     if(st) s.trace.push(`신경망 합의(그림자 제거 ${st.vetoed} · 파편 ${st.specks} · 복원 ${st.promoted+st.attached})`);
     }
    }
    status('배경 복원 및 개체 재합성 검사');

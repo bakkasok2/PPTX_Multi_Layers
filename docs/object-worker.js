@@ -7,6 +7,7 @@ const root='https://huggingface.co/Acly/MobileSAM/resolve/0d3b403339b4674a82493d
 const specs={
  encoder:[root+'mobile_sam_image_encoder.onnx','580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749',28157093],
  decoder:[root+'sam_mask_decoder_single.onnx','93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d',16501323],
+ rmbg:['https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx','a6648479275dfd0ede0f3a8abc20aa5c437b394681b05e5af6d268250aaf40f3',44403226],
  refine:['https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx','5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333',224005088]
 };
 const sessions={},status=note=>postMessage({note});
@@ -18,7 +19,7 @@ async function session(key,files){
  let bytes;
  if(file)bytes=await file.arrayBuffer();
  else{
-  if(key!=='refine'){
+  if(key!=='refine'&&key!=='rmbg'){
    try{
     const chunks=await Promise.all((key==='encoder'?[0,1,2]:[0,1]).map(async i=>{const res=await fetch('models/'+key+i+'.bin',{cache:'force-cache'});if(!res.ok)throw Error();return res.arrayBuffer()}));
     if(chunks.reduce((sum,part)=>sum+part.byteLength,0)===size)bytes=await new Blob(chunks).arrayBuffer()
@@ -26,8 +27,9 @@ async function session(key,files){
   }
   if(!bytes){
    let cache;
-   try{cache=await caches.open('jini-model-105');bytes=await (await cache.match(url))?.arrayBuffer()}catch{}
+   try{cache=await caches.open('jini-model-110');bytes=await (await cache.match(url))?.arrayBuffer()}catch{}
    if(!bytes){
+    if(key==='rmbg')status('RMBG-1.4 신경망 모델 내려받는 중 · 44 MB (최초 1회)');
     const response=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer'});
     if(!response.ok)throw Error('모델을 받을 수 없습니다. ONNX 파일을 선택하세요.');
     bytes=await response.arrayBuffer();
@@ -101,7 +103,30 @@ async function refine({mask,files,bitmap}){if(bitmap){image=bitmap;W=image.width
  if(kept<count*.3)throw Error('보정 시 개체가 너무 작아져 이전 윤곽을 유지합니다.');
  return result
 }
+async function runRmbg({bitmap,files}){
+ if(bitmap){image?.close();image=bitmap;W=image.width;H=image.height;embedding=null}
+ status('RMBG-1.4 · 신경망 전경·그림자 분리 중');
+ const net=await session('rmbg',files);
+ const S=1024,N=S*S,p=pixels(0,0,W,H,S,S),d=new Float32Array(N*3);
+ for(let i=0;i<N;i++){
+  d[i]=p[4*i]/255-.5;d[i+N]=p[4*i+1]/255-.5;d[i+2*N]=p[4*i+2]/255-.5
+ }
+ const out=await net.run({[net.inputNames[0]]:new ort.Tensor('float32',d,[1,3,S,S])});
+ const raw=out[net.outputNames[0]].data;
+ let mn=1e9,mx=-1e9;
+ for(let i=0;i<N;i++){const v=raw[i];if(v<mn)mn=v;if(v>mx)mx=v}
+ const span=mx>mn?mx-mn:1, mask=new Uint8ClampedArray(W*H);
+ for(let y=0;y<H;y++){
+  const sy=Math.min(S-1,Math.floor((y+.5)*S/H))*S, row=y*W;
+  for(let x=0;x<W;x++){
+   const sx=Math.min(S-1,Math.floor((x+.5)*S/W));
+   mask[row+x]=Math.round(((raw[sy+sx]-mn)/span)*255)
+  }
+ }
+ quality=1;
+ return mask
+}
 onmessage=async e=>{try{
- const mask=await (e.data.mask?refine: outline)(e.data);
+ const mask=await (e.data.rmbg?runRmbg:(e.data.mask?refine:outline))(e.data);
  postMessage({mask,quality},[mask.buffer])
 }catch(err){postMessage({error:String(err.message||err).slice(0,180)})}};
