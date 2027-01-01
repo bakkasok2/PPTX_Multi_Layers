@@ -179,9 +179,19 @@ async function separate(s,status){
      if(jc) m={...jm, count:jc};
     }
    }
+   // [v10.5 Node F0~F2] Unified Structural Frame-Grid Graph (2/3/4-column symmetric framed panels!)
+   // Extracts uniform-spec rectangular frames (both image frames & tall multi-section panels) before ShapeGraph!
+   const textBoxes=s.layers.filter(t=>t.type==='text'&&t.text?.trim()).map(t=>({x:(t.x-l.x)*W/l.w,y:(t.y-l.y)*H/l.h,w:t.w*W/l.w,h:t.h*H/l.h}));
+   if(!parts&&(!m?.kind)&&window.FrameGridGraph){
+    status('대칭 사각형 프레임 규격 분석');
+    const fm=FrameGridGraph.applyFrameGrid(c,m,textBoxes,cells);
+    if(fm?.count&&fm.frameGridN){
+     m=fm;
+     s.trace.push('통일 프레임 그리드 · '+fm.frameGridN+'열 규격');
+    }
+   }
    // [v10.3 Node B0~B2] Dual-Strategy Text-Anchored Card / Rectangle / Geometric Shape Graph!
    // Cleanly extracts rectangles, rounded cards, pills & shapes containing text (runs BEFORE monument check!)
-   const textBoxes=s.layers.filter(t=>t.type==='text'&&t.text?.trim()).map(t=>({x:(t.x-l.x)*W/l.w,y:(t.y-l.y)*H/l.h,w:t.w*W/l.w,h:t.h*H/l.h}));
    if(!parts&&(!m?.kind)&&window.ShapeGraph&&textBoxes.length){
     status('글자 포함 도형·사각형 윤곽 분석');
     const sm=ShapeGraph.mergeTextShapes(c,m,textBoxes,cells);

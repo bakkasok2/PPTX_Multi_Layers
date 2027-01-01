@@ -56,7 +56,7 @@ function makeRoundedRectMask(w,h,L,R,T,B,cr){
  return m;
 }
 
-function detectTextShapes(c, textBoxes=[], cells=[]){
+function detectTextShapes(c, textBoxes=[], cells=[], lockedMask=null){
  const W=c.width, H=c.height;
  if(!textBoxes.length || W<240 || H<160) return [];
 
@@ -95,6 +95,12 @@ function detectTextShapes(c, textBoxes=[], cells=[]){
   const x0=max(0,floor(a.x*sc)-2), y0=max(0,floor(a.y*sc)-2);
   const x1=min(w,ceil((a.x+a.w)*sc)+2), y1=min(h,ceil((a.y+a.h)*sc)+2);
   for(let y=y0;y<y1;y++) blocked.fill(1, y*w+x0, y*w+x1);
+ }
+ if(lockedMask && lockedMask.length===W*H){
+  for(let y=0;y<h;y++){
+   const sy=min(H-1,floor(y/sc)), row=y*w;
+   for(let x=0;x<w;x++) if(lockedMask[sy*W+min(W-1,floor(x/sc))]) blocked[row+x]=1;
+  }
  }
 
  const seeds=textBoxes
@@ -672,7 +678,12 @@ function detectTextShapes(c, textBoxes=[], cells=[]){
 
 function mergeTextShapes(c, m, textBoxes=[], cells=[]){
  const W=c.width, H=c.height, N=W*H;
- const res=detectTextShapes(c, textBoxes, cells);
+ let lockedMask=null;
+ if(m && m.lockedFrameIds && m.lockedFrameIds.size && m.mask && m.mask.length===N){
+  lockedMask=new Uint8Array(N);
+  for(let i=0;i<N;i++) if(m.lockedFrameIds.has(m.mask[i])) lockedMask[i]=1;
+ }
+ const res=detectTextShapes(c, textBoxes, cells, lockedMask);
  if(!res || !res.shapes || !res.shapes.length) return m;
  const {shapes, w, h, sc}=res;
 
@@ -713,8 +724,11 @@ function mergeTextShapes(c, m, textBoxes=[], cells=[]){
   }
  }
 
+ const lockedFrames=(m && m.lockedFrameIds) ? m.lockedFrameIds : new Set();
+
  const clearedIds=new Set();
  for(const [id, hitSet] of idShapeHits){
+  if(lockedFrames.has(id)) continue; // NEVER destroy a locked uniform FrameGrid panel!
   if(hitSet.size >= 2){
    clearedIds.add(id);
    for(let i=0;i<N;i++) if(ids[i]===id) ids[i]=0;
@@ -728,12 +742,16 @@ function mergeTextShapes(c, m, textBoxes=[], cells=[]){
    if(clearedIds.has(id)) continue;
    const tot=idArea.get(id)||1;
    const iou=cnt / max(1, sh.area + tot - cnt);
-   if(iou >= 0.78){ alreadyGood=true; break; }
+   // Skip if ALREADY represented, enclosed inside a larger unified frame panel,
+   // OR overlapping >= 30% of a locked FrameGrid panel (prevents splitting Slide B / merging Slide A frames!)
+   if(iou >= 0.78 || (cnt >= sh.area*0.75 && tot >= sh.area*1.12) || (lockedFrames.has(id) && cnt >= min(sh.area, tot)*0.28)){
+    alreadyGood=true; break;
+   }
   }
   if(alreadyGood) continue;
 
   for(const [id, cnt] of sh.hitMap){
-   if(clearedIds.has(id)) continue;
+   if(clearedIds.has(id) || lockedFrames.has(id)) continue;
    const tot=idArea.get(id)||1;
    if(cnt >= tot*0.65 && tot < sh.area*0.95){
     clearedIds.add(id);
@@ -755,7 +773,7 @@ function mergeTextShapes(c, m, textBoxes=[], cells=[]){
       const dx=X<fx0+r?(fx0+r-X):(X>fx1-r?(X-(fx1-r)):0);
       if(dx>0 && dx*dx+dy*dy>r2) continue;
      }
-     ids[row+X]=nextId;
+     if(!lockedFrames.has(ids[row+X])) ids[row+X]=nextId;
     }
    }
   }else{
@@ -767,7 +785,7 @@ function mergeTextShapes(c, m, textBoxes=[], cells=[]){
      const gx=X*sc, x0=min(w-1, floor(gx)), x1=min(w-1, x0+1), wx=gx-x0;
      const v=(1-wy)*((1-wx)*sh.mask[y0*w+x0]+wx*sh.mask[y0*w+x1])
             + wy*((1-wx)*sh.mask[y1*w+x0]+wx*sh.mask[y1*w+x1]);
-     if(v>=0.5) ids[Y*W+X]=nextId;
+     if(v>=0.5 && !lockedFrames.has(ids[Y*W+X])) ids[Y*W+X]=nextId;
     }
    }
   }
