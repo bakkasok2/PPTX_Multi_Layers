@@ -1625,6 +1625,17 @@ def extract_v8_semantic_layers(
                 mask_b = new_full
                 used_sdf = True
 
+        if alpha_f is None and o.get("is_hollow_monument"):
+            # [v10.2 Node U2] Preserve perforated hollow background windows 100% transparent
+            # (NEVER let BiRefNet re-fill emerald pockets!) with crisp Joint Bilateral Edge Matting!
+            alpha_f = refine_joint_bilateral_edge_matte_node_g3(
+                img_rgb[ry1:ry2, rx1:rx2],
+                mask_b[ry1:ry2, rx1:rx2].astype(np.float32),
+                band_radius=3,
+                sigma_color=26.0,
+            )
+            used_sdf = False
+
         if alpha_f is None:
             alpha_f, (rx1, ry1, rx2, ry2) = refine_alpha_trimap_whole_intact(
                 img_rgb,
