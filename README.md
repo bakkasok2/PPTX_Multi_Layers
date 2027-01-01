@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v10.3.0)
+# PPTX Multi Layers (Magic Layer Studio v10.4.0)
 
 [![GitHub Pages 바로 실행](https://img.shields.io/badge/GitHub%20Pages-웹에서%20바로%20실행-6947f6?logo=github)](https://bakkasok2.github.io/PPTX_Multi_Layers/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
@@ -10,7 +10,11 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 
 ---
 
-## v10.3.0 핵심 아키텍처 — 통합 그래프 엔지니어링 (`Node B0~B2 · U0~U2 · R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
+## v10.4.0 핵심 아키텍처 — 통합 그래프·루프 엔지니어링 (`Node C1~C3 · B0~B2 · U0~U2 · R0 · G1~G3 · P0~P2 · S0~S2`) + GitHub Pages 브라우저 실행
+- **Node C1~C3 (투영 그림자 차단 · 나무결 파편 제거 · 맞닿은 금속 부속품/뚜껑 복원 그래프, `docs/detail.js` · `src/edge_object_graph.py`)**:
+  - **Node C1**: 경계 지지율·내부 90분위 경사·주변 링 색도 변화(`cShift`)·밝기 비율(`lumRatio`)로 부드러운 투영 그림자(회색 구름)를 100% 차단
+  - **Node C2**: 나뭇가지 확장 시 따뜻한 나무결 색(`r-g > 12`) 배제 + 좁은 연결 반경(`jump = 2`) + 본체 이탈 미세 나무결 파편 자동 정화
+  - **Node C3**: 국소 배경 링·순수 직선 책 외곽선 가드로 회중시계 열린 뚜껑·이중 베젤·손잡이 등 누락된 물리 부속품을 본체와 하나의 온전한 개체로 복원·통합
 - **Node B0~B2 (글자 포함 도형·사각형·둥근카드 색상무관 4면 에지-레이 + 형제 카드 게슈탈트 정렬 그래프, `docs/shape-graph.js`)**:
   - 다중 스케일 방향 에지(`gx`, `gy`)와 4코너 경계 종료 법칙, 형제 카드 그리드 정렬(`Node B1-C`)로 흰색 유리 카드·크림색 책 위 카드·어두운 금테 카드 및 채워진 원·알약·마름모 도형을 아이콘 구멍·이웃 병합·배경 번짐 없이(0%) 깔끔하게 분리
 - **Node U0~U2 (연결 구조물 단일 개체 통합 + 색상 불변 내부 배경 투명화 그래프, `docs/monument-graph.js` · `src/monument_closure_graph.py`)**:
@@ -29,12 +33,12 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 ## 빠른 실행 1 — Google Colab 원클릭 무료 GPU 배포 (10~20배 빠름)
 로컬 PC에 GPU가 없다면 아래 버튼을 눌러 **`colab_gpu_launch.ipynb`**를 열고 **[런타임] → [런타임 유형 변경] → [T4 GPU]** 선택 후 셀을 실행하세요.
 
-👉 [**Google Colab에서 v10.3.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
+👉 [**Google Colab에서 v10.4.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 
 ---
 
 ## 빠른 실행 2 — Windows 로컬 실행 (100% 무API 오프라인)
-1. [최신 GitHub Release (`v10.3.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.3.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
+1. [최신 GitHub Release (`v10.4.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v10.4.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
 2. 패키지 설치 (Pillow/OpenCV 버전 충돌 방지를 위해 `simple-lama-inpainting`, `iopaint`는 `--no-deps` 설치):
 ```bash
 pip install -r requirements.txt

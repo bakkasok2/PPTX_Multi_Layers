@@ -139,6 +139,57 @@ def filter_low_support_torn_blobs_node_g1(
         else:
             edge_support = 1.0
 
+        # [v10.4 Node C1] Cast-Shadow & Blur-Cloud Rejection Gate:
+        # Reject blurry gray shadows (`edge_support < 0.22 && p90_grad < 32`) OR luminance-only
+        # soft shadows (`edge_support < 0.28 && chroma_shift < 0.018 && 0.68 <= lum_ratio <= 0.99`)!
+        in_grads = grad_mag[mb]
+        p90_grad = float(np.percentile(in_grads, 90)) if in_grads.size > 0 else 0.0
+        ring_m = (cv2.dilate(mb.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) > 127) & (
+            ~(cv2.dilate(mb.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127)
+        )
+        c_shift, lum_ratio = 1.0, 1.0
+        if int(ring_m.sum()) >= 24:
+            in_rgb = img_rgb[mb].astype(np.float32).mean(axis=0)
+            out_rgb = img_rgb[ring_m].astype(np.float32).mean(axis=0)
+            in_y = max(20.0, 0.299 * in_rgb[0] + 0.587 * in_rgb[1] + 0.114 * in_rgb[2])
+            out_y = max(20.0, 0.299 * out_rgb[0] + 0.587 * out_rgb[1] + 0.114 * out_rgb[2])
+            c_shift = float(np.linalg.norm(in_rgb / in_y - out_rgb / out_y))
+            lum_ratio = float(in_y / out_y)
+        if (edge_support < 0.22 and p90_grad < 36.0) or (
+            edge_support < 0.30 and p90_grad < 48.0 and c_shift < 0.018 and 0.68 <= lum_ratio <= 0.99
+        ):
+            logger.info(
+                "[v10.4 Node C1] Dropped blurry cast shadow %r (sup=%.2f, p90=%.1f, cShift=%.3f, lumR=%.2f)",
+                o.get("label"), edge_support, p90_grad, c_shift, lum_ratio,
+            )
+            continue
+
+        # [v10.4 Node C2] Purge tiny disconnected wood-grain specks attached to a larger prop mask
+        n_cc, cc_lbl, cc_st, _ = cv2.connectedComponentsWithStats(mb.astype(np.uint8), connectivity=8)
+        if n_cc > 2:
+            main_cc = 1 + int(np.argmax(cc_st[1:, cv2.CC_STAT_AREA]))
+            mx0, my0 = int(cc_st[main_cc, cv2.CC_STAT_LEFT]), int(cc_st[main_cc, cv2.CC_STAT_TOP])
+            mx1, my1 = mx0 + int(cc_st[main_cc, cv2.CC_STAT_WIDTH]), my0 + int(cc_st[main_cc, cv2.CC_STAT_HEIGHT])
+            cleaned_mb = mb.copy()
+            min_fleck = max(85, int(w * h * 0.00035))
+            for ci in range(1, n_cc):
+                if ci == main_cc:
+                    continue
+                ca = int(cc_st[ci, cv2.CC_STAT_AREA])
+                cx0, cy0 = int(cc_st[ci, cv2.CC_STAT_LEFT]), int(cc_st[ci, cv2.CC_STAT_TOP])
+                cw, ch = int(cc_st[ci, cv2.CC_STAT_WIDTH]), int(cc_st[ci, cv2.CC_STAT_HEIGHT])
+                is_wood_dash = (min(cw, ch) <= 8 and max(cw, ch) / max(1, min(cw, ch)) >= 2.2 and ca < max(180, int(w * h * 0.0006)))
+                gx_gap = max(0, max(cx0 - mx1, mx0 - (cx0 + cw)))
+                gy_gap = max(0, max(cy0 - my1, my0 - (cy0 + ch)))
+                if is_wood_dash or (ca < min_fleck and (gx_gap > 4 or gy_gap > 4 or ca < max(55, int(w * h * 0.00018)))):
+                    cleaned_mb[cc_lbl == ci] = False
+            if int(cleaned_mb.sum()) != area and int(cleaned_mb.sum()) >= 64:
+                o = dict(o)
+                o["mask"] = cleaned_mb
+                ys_c, xs_c = np.where(cleaned_mb)
+                if xs_c.size > 0:
+                    o["bbox"] = [float(xs_c.min()), float(ys_c.min()), float(xs_c.max()), float(ys_c.max())]
+
         # Reject torn cloud fragments ripped out of smooth paper/wall (very low edge support + ragged silhouette!)
         lbl_low = str(o.get("label", "")).lower()
         is_text_like_blob = any(k in lbl_low for k in ("ui_container", "inscription", "note", "notice", "placard", "page"))
