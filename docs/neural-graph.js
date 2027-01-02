@@ -273,9 +273,9 @@ function fuse(c,m,fgProb){
   }
  }
 
- if(!vetoed && !specks && !promoted && !attached) return m;
+ if(!vetoed && !specks && !promoted && !attached) return m?{...m, fgProb}:m;
 
- // Compact IDs cleanly
+ // Compact IDs cleanly & attach `fgProb` for Node H0 (clean background heal) and Node N3 (neural edge matting)!
  const remap=new Map();
  let count=0;
  for(let i=0;i<N;i++){
@@ -284,7 +284,7 @@ function fuse(c,m,fgProb){
   if(!nv){ nv=++count; remap.set(v, nv); }
   ids[i]=nv;
  }
- return {mask:ids, photo:true, count, refined:true, kind:m?.kind||'', neuralStats:{vetoed, specks, promoted, attached}};
+ return {mask:ids, photo:true, count, refined:true, kind:m?.kind||'', fgProb, neuralStats:{vetoed, specks, promoted, attached}};
 }
 
 window.NeuralGraph={proposalsFromFg, fuse};

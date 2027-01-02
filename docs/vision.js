@@ -135,7 +135,8 @@ async function process(s,c,cells,status,summary,tiltedLayers){
   for(const b of found){
    if(onArc(b)||b.confidence<70||!/[가-힣0-9A-Za-z]{2}/.test(b.text))continue;
    if(rows.some(a=>overlap(a,b)>.32)||extra.some(a=>overlap(a,b)>.32)){pending.push(b);continue}
-   if(b.confidence<91||cells.some(a=>JiniInk.intersect(a,b)>.14*b.w*b.h)){pending.push(b);continue}
+   const isCleanPhrase=/[가-힣]{2,}|[A-Za-z]{4,}/.test(b.text);
+   if(b.confidence<(isCleanPhrase?78:91)||cells.some(a=>JiniInk.intersect(a,b)>.14*b.w*b.h)){pending.push(b);continue}
    const style=Precise.style(src,c.width,c.height,b);
    const layer=Precise.textLayer({...style,x:b.x,y:b.y,w:b.w,h:b.h,text:b.text});
    layer.needsReview=true;layer.confidence=b.confidence;
@@ -143,6 +144,32 @@ async function process(s,c,cells,status,summary,tiltedLayers){
   }
   if(extra.length){bg=JiniInk.erase(bg,extra,[],audit);more=extra.length}
  }catch{ s.warnings.push('배경 재검사 실패 · 배경만 보기에서 확인') }
+
+ // [v11.1 Node T1] Zoomed-in OCR rescue on remaining crisp text-like `residue` lines (e.g. English labels on gold/dark bg)
+ try{
+  const rem=JiniInk.plan(bg).filter(a=>a.strokes>=4&&a.w>2.2*a.h&&a.h>=10&&a.h<=c.height*.12&&!cells.some(b=>JiniInk.intersect(b,a)>.14*a.w*a.h)).slice(0,6);
+  const rescued=[];
+  for(const a of rem){
+   if(rows.some(r=>overlap(r,a)>.35)||layers.some(r=>r.type==='text'&&overlap(r,a)>.35))continue;
+   const sc=min(4,48/a.h,1600/a.w),rw=round(a.w*sc),rh=round(a.h*sc);
+   const sub=Engine.make(rw+44,rh+36),q=sub.getContext('2d');
+   q.fillStyle='#fff';q.fillRect(0,0,sub.width,sub.height);
+   q.filter=(a.invert?'invert(1) ':'')+'grayscale(1) contrast(175%)';
+   q.drawImage(bg,a.x,a.y,a.w,a.h,22,18,rw,rh);
+   const rr=await JiniOCR.read(sub,7).catch(()=>[]);
+   const txt=rr.map(z=>z.text).join(' ').trim();
+   const conf=rr.length?round(rr.reduce((acc,z)=>acc+z.confidence,0)/rr.length):0;
+   const cleanN=(txt.match(/[가-힣A-Za-z0-9]/g)||[]).length;
+   if(conf>=72&&cleanN>=3&&cleanN>=txt.replace(/\s/g,'').length*.78&&(/[가-힣]{2,}|[A-Za-z]{4,}/.test(txt))){
+    const b={x:a.x,y:a.y,w:a.w,h:a.h,text:txt,confidence:conf,prob:1};
+    const style=Precise.style(src,c.width,c.height,b);
+    const layer=Precise.textLayer({...style,...b});
+    layer.needsReview=true;layer.confidence=conf;
+    rescued.push(b);layers.push(layer);
+   }
+  }
+  if(rescued.length){bg=JiniInk.erase(bg,rescued,[],audit);more+=rescued.length}
+ }catch{}
 
  const residue=JiniInk.plan(bg).filter(a=>a.strokes>=4&&a.w>2.2*a.h);
  s.layers[0].canvas=bg;s.layers.push(...layers);

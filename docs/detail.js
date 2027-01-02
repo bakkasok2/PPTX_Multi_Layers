@@ -182,15 +182,31 @@ function group(m,c){
  });
  m.refined=true;return m
 }
-// Joint bilateral matte restricted to a narrow band at the source resolution.
-// A pale background pixel must not become an opaque rim around a dark object.
-function edge(src,bg,ids,halo,mask,w,h,cells,replacement){
+// [v11.1 Node N3] Neural RMBG-1.4 x Joint Bilateral Matte restricted to a narrow 4px band.
+// Combines local bilateral color similarity with RMBG-1.4 sub-pixel foreground probability
+// when the object sits against a neural background transition, suppressing halo rims cleanly!
+function edge(src,bg,ids,halo,mask,w,h,cells,replacement,fgProb=null){
  const n=w*h,r=max(3,min(6,round(min(w,h)*.005)));
  const protectedArea=new Uint8Array(n);
  for(const a of cells)for(let y=max(0,floor(a.y)-3);y<min(h,a.y+a.h+3);y++)protectedArea.fill(1,y*w+max(0,floor(a.x)-3),y*w+min(w,ceil(a.x+a.w)+3));
  const inside=Uint8Array.from(ids,(v,i)=>v&&mask[i]&&!protectedArea[i]?1:0);
  const band=new Uint8Array(n),steps=[];
  for(let y=-r;y<=r;y++)for(let x=-r;x<=r;x++)if(x*x+y*y<=r*r)steps.push([x,y,Math.exp(-2*(x*x+y*y)/(r*r))]);
+ const useNeuralById=new Map();
+ if(fgProb&&fgProb.length===n){
+  const inSum=new Map(), inCnt=new Map(), outSum=new Map(), outCnt=new Map();
+  for(let i=w+1;i<n-w-1;i++){
+   const id=ids[i];
+   if(!id)continue;
+   if(inside[i]){ inSum.set(id,(inSum.get(id)||0)+fgProb[i]); inCnt.set(id,(inCnt.get(id)||0)+1); }
+   else{ outSum.set(id,(outSum.get(id)||0)+fgProb[i]); outCnt.set(id,(outCnt.get(id)||0)+1); }
+  }
+  for(const [id,cIn] of inCnt){
+   const mIn=(inSum.get(id)||0)/(255*max(1,cIn));
+   const cOut=outCnt.get(id)||0, mOut=cOut?(outSum.get(id)||0)/(255*cOut):1;
+   if(mIn>=0.48 && mIn-mOut>=0.18) useNeuralById.set(id,true);
+  }
+ }
  for(let i=0;i<n;i++)if(inside[i]&&(!inside[i-1]||!inside[i+1]||!inside[i-w]||!inside[i+w])){
   const x=i%w,y=floor(i/w);
   for(let j=max(0,y-r);j<=min(h-1,y+r);j++)band.fill(1,j*w+max(0,x-r),j*w+min(w,x+r+1))
@@ -205,7 +221,13 @@ function edge(src,bg,ids,halo,mask,w,h,cells,replacement){
    const v=weight/(1+d*d/3200);
    all+=v;if(inside[j]&&ids[j]===ids[i])fg+=v
   }
-  const t=min(1,max(0,(fg/all-.22)/.58)),a=round(255*t*t*(3-2*t));
+  let frac=fg/all;
+  if(useNeuralById.get(ids[i])){
+   const pFg=fgProb[i]/255;
+   if(pFg<0.08&&frac<0.58) frac=0;
+   else frac=0.60*frac+0.40*pFg;
+  }
+  const t=min(1,max(0,(frac-.18)/.64)),a=round(255*t*t*(3-2*t));
   if(!a)ids[i]=0;
   halo[i]=a;
   for(let q=k;q<k+3;q++)bg[q]=src[q]+a/255*(replacement[q]-src[q])

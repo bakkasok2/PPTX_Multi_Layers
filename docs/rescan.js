@@ -70,7 +70,8 @@ async function read(c,plan,excluded,status=()=>{}){
    const text=r.text.trim(),n=(text.match(/[가-힣a-zA-Z0-9]/g)||[]).length;
    const single=n===1&&/^[가-힣0-9]$/.test(text)&&r.confidence>=93&&r.w>W*.58;
    if(r.confidence<76||(!single&&n<2)||n<text.replace(/\s/g,'').length*.72||r.h<H*.42||r.w<H*(single?.28:.6)||r.w>H*(n+2)*1.65||r.w<H*n*.23)continue;
-   if(!/[가-힣]/.test(text)&&r.confidence<89)continue;
+   const isEngPhrase=/[A-Za-z]{4,}/.test(text)&&n>=4&&n>=text.replace(/\s/g,'').length*.82;
+   if(!/[가-힣]/.test(text)&&r.confidence<(isEngPhrase?74:89))continue;
    const a={x:x+max(0,floor((r.x-22)*w/W)),y:y+max(0,floor((r.y-18)*h/H)),w:ceil(r.w*w/W),h:ceil(r.h*h/H),text,confidence:r.confidence,recovered:true};
    a.w=min(a.w,x+w-a.x);a.h=min(a.h,y+h-a.y);
    if(a.w<4||a.h<4||[...fixed,...rows].some(t=>overlap(a,t)>.12*min(a.w*a.h,t.w*t.h)))continue;

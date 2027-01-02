@@ -223,8 +223,19 @@ function plaqueJobs(src,W,H,rows){
    for(let j=y;j<b;j+=2)inside.push(lum(j*W+i))
   }
   inside.sort((a,b)=>a-b);outside.sort((a,b)=>a-b);
+  // [v11.1 Node T1] Real bright plaque with dark text MUST have a bright MEDIAN (`inside[0.45] >= 130`)
+  // AND bright top/bottom border rows (>= 65%), preventing bright gold text on dark emerald (`Talent Journey`)
+  // from being misclassified as a bright plaque and painted yellow!
   const ref=inside[floor(inside.length*.64)];
-  if(ref<130||inside[floor(inside.length*.12)]>ref-65||outside[floor(outside.length*.32)]>ref-55)continue;
+  const medIn=inside[floor(inside.length*.45)];
+  if(ref<130||medIn<125||inside[floor(inside.length*.12)]>ref-65||outside[floor(outside.length*.32)]>ref-55)continue;
+  let bBright=0, bTot=0;
+  for(let i=x;i<r;i+=2){
+   bTot+=2;
+   if(lum(y*W+i)>=ref-48)bBright++;
+   if(lum((b-1)*W+i)>=ref-48)bBright++;
+  }
+  if(!bTot||bBright/bTot<0.62)continue;
   const inset=max(2,round(a.h*.1)),top=y+inset,bot=b-inset;
   // Follow the plaque to include clipped trailing glyphs, stopping at its end cap.
   const face=i=>lum(top*W+i)>ref-77&&lum((bot-1)*W+i)>ref-77;

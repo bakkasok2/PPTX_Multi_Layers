@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v11.0.0)
+# PPTX Multi Layers (Magic Layer Studio v11.1.0)
 
 [![GitHub Pages 바로 실행](https://img.shields.io/badge/GitHub%20Pages-웹에서%20바로%20실행-6947f6?logo=github)](https://bakkasok2.github.io/PPTX_Multi_Layers/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
@@ -10,9 +10,13 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 
 ---
 
-## v11.0.0 핵심 아키텍처 — 순수 신경망 합의 그래프 (`BRIA RMBG-1.4 Q8 · MobileSAM · DocLayout-YOLO`, `Node N0~N2`) + 로컬 무API MCP 서버 & 스킬
-- **안정 기준선(`v10.0`) 완전 복구 + 취약한 수작업 휴리스틱(`frame-grid/shape/monument`) 제거**:
-  - 슬라이드마다 오탐을 유발하던 수작업 소벨선 휴리스틱 코드를 모두 제거하고, **실제 사전학습 신경망 2종(`BRIA RMBG-1.4 Q8 44MB` + `MobileSAM 45MB`)의 합의 그래프(`docs/neural-graph.js`)**로 전면 전환
+## v11.1.0 핵심 아키텍처 — 순수 신경망 합의·배경정화·경계매팅 그래프 (`Node T1 · H0 · N0~N3`) + 로컬 무API MCP 서버 & 스킬
+- **Node T1 (어두운 배경 위 밝은 영문/한글 명판 오분류 수정 & 잔여 글자 자동 구출, `docs/ink.js` · `docs/vision.js` · `docs/rescan.js`)**:
+  - `plaqueJobs()`에 내부 중앙값 밝기(`inside[0.45] >= 125`) 및 상·하단 테두리 밝기 비율(`>= 62%`) 검증을 추가해, 어두운 배경 위 밝은 금색 영문(`Talent Journey` 등)이 밝은 명판으로 오인되어 노란 박스와 글자 잔상이 남던 버그 완전 해결 + 배경 잔여 글자 확대 재인식 구출
+- **Node H0 (신경망 전경 배제 순수 배경 복원, `docs/restore.js`)**:
+  - 개체 제거 뒤 구멍을 메울 때 `RMBG-1.4` 고전경 영역(`fgProb >= 95` — 금색 테두리·광택 할로)을 샘플링에서 배제해, 화살표·패널 제거 자리가 카키색 얼룩 대신 순수한 원본 배경색으로 깔끔하게 복원
+- **Node N3 (`RMBG-1.4` × 조인트 바이래터럴 서브픽셀 경계 매팅, `docs/detail.js`)**:
+  - 개체 외곽 4px 협대역에 조인트 바이래터럴 색 유사도와 `RMBG-1.4` 신경망 확률을 결합해 배경색 할로 테두리를 제거하고 매끈한 경계 생성
 - **Node N0~N2 (신경망 전경·그림자·속빈 조형물 합의 그래프, `docs/neural-graph.js` · `docs/object-worker.js`)**:
   - **Node N0**: 브라우저 WASM에서 패치 없이 실행되는 `RMBG-1.4 Q8(44MB)` 전경 확률 맵을 생성하고, 독립 전경 박스 프롬프트를 `MobileSAM`에 공급
   - **Node N1**: 평균 신경망 전경 확률 `< 0.22`인 투영 그림자(회색 구름)·외곽 장식 파편을 100% 신경망 판정으로 차단하고, 본체 이탈 저확률 나무결 점 파편을 자동 정화
@@ -40,12 +44,12 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 ## 빠른 실행 1 — Google Colab 원클릭 무료 GPU 배포 (10~20배 빠름)
 로컬 PC에 GPU가 없다면 아래 버튼을 눌러 **`colab_gpu_launch.ipynb`**를 열고 **[런타임] → [런타임 유형 변경] → [T4 GPU]** 선택 후 셀을 실행하세요.
 
-👉 [**Google Colab에서 v11.0.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
+👉 [**Google Colab에서 v11.1.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 
 ---
 
 ## 빠른 실행 2 — Windows 로컬 실행 (100% 무API 오프라인)
-1. [최신 GitHub Release (`v11.0.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v11.0.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
+1. [최신 GitHub Release (`v11.1.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v11.1.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
 2. 패키지 설치 (Pillow/OpenCV 버전 충돌 방지를 위해 `simple-lama-inpainting`, `iopaint`는 `--no-deps` 설치):
 ```bash
 pip install -r requirements.txt

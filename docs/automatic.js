@@ -182,8 +182,9 @@ async function separate(s,status){
     if(bag.length){status("전체 윤곽과 부분 후보 비교");m=ObjectDetail.group(combine(ObjectDetail.select(bag,c),W,H),c,cells)}
    }catch(e){stop();unavailable=true;s.warnings.push('AI 탐색 실패 · 색상 분석으로 전환 · '+e.message)}
    if(!parts&&!m?.count)m=JiniMasks.plan(c,cells);
-   // [v11.0 Node N1~N2] Neural Consensus Graph (RMBG-1.4 + MobileSAM):
-   // Vetoes blurry cast shadows & wood-grain specks, completes severed hollow monuments & watch lids!
+   // [v11.1 Node N1~N3] Neural Consensus Graph (RMBG-1.4 + MobileSAM):
+   // Vetoes blurry cast shadows & wood-grain specks, completes severed hollow monuments & watch lids,
+   // and supplies `fgProb` for Node H0 (clean background heal) and Node N3 (neural edge matting)!
    if(!parts&&(!m?.kind)&&fgProb&&window.NeuralGraph){
     status('RMBG-1.4 × MobileSAM 신경망 합의 정화');
     const nm=NeuralGraph.fuse(c,m,fgProb);
@@ -191,7 +192,7 @@ async function separate(s,status){
      m=nm;
      const st=nm.neuralStats;
      if(st) s.trace.push(`신경망 합의(그림자 제거 ${st.vetoed} · 파편 ${st.specks} · 복원 ${st.promoted+st.attached})`);
-    }
+    }else if(m&&!m.fgProb){ m={...m, fgProb}; }
    }
    status('배경 복원 및 개체 재합성 검사');
    const protectedCells=m.kind?cells.filter(b=>b.w*b.h<W*H*.016&&cells.length>=6):cells;

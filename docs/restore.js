@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const {min,max,abs,ceil,floor}=Math;
-  function split(c,{mask,plane,photo,refined},cells=[]){
+  function split(c,{mask,plane,photo,refined,fgProb},cells=[]){
     const w=c.width,h=c.height,n=w*h;
     if(!n||mask?.length!==n||(plane&&plane.length!==4*n))
       throw Error('개체 마스크와 슬라이드 크기가 다릅니다.');
@@ -56,7 +56,20 @@
           if(y>=0){hole[y*w+x]=total>0;if(!total)valid++}
         }
       }
-      replacement=ops.heal(src,valid>n*.1?hole:Uint8Array.from(ids,Boolean),w,h);
+      // [v11.1 Node H0] Neural Background-Clean Healing:
+      // Exclude bright neural foreground rims/frames (`fgProb >= 95`) from healing donor pixels
+      // so removed objects heal from true background color (e.g. pure dark emerald) instead of smearing gold rims!
+      let healMask=valid>n*.1?hole:Uint8Array.from(ids,Boolean);
+      if(fgProb&&fgProb.length===n){
+        const nh=new Uint8Array(n);
+        let cleanBg=0;
+        for(let i=0;i<n;i++){
+          if(healMask[i]||fgProb[i]>=95)nh[i]=1;
+          else cleanBg++;
+        }
+        if(cleanBg>n*.12)healMask=nh;
+      }
+      replacement=ops.heal(src,healMask,w,h);
     }
     for(let i=0;i<n;i++)if(ids[i]){
       const k=4*i;
@@ -93,7 +106,7 @@
         }
       }
     }
-    if(refined)ObjectDetail.edge(src,bg,ids,halo,mask,w,h,cells,replacement);
+    if(refined)ObjectDetail.edge(src,bg,ids,halo,mask,w,h,cells,replacement,fgProb);
     const objects=ops.separate(src,bg,ids,w,h,'object',true,halo);
     const background=ops.canvas(w,h,bg);
     // 실제 브라우저의 알파 합성 및 양자화까지 포함해 원본과 비교한다.
