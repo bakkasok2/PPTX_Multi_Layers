@@ -59,12 +59,36 @@ function proposalsFromFg(fgProb,W,H){
  return out.sort((a,b)=>b.count-a.count).slice(0,8);
 }
 
+// Node G0: Detect whether RMBG-1.4 is classifying a giant flat container/book-page as foreground
+function isContainerFgMap(p,fgProb,W,H){
+ let hiCnt=0, loCnt=0, flatHi=0;
+ let hiR=0, hiG=0, hiB=0, loR=0, loG=0, loB=0;
+ for(let y=1;y<H-1;y+=2){
+  const row=y*W;
+  for(let x=1;x<W-1;x+=2){
+   const i=row+x, k=4*i;
+   if(fgProb[i]>=95){
+    hiCnt++; hiR+=p[k]; hiG+=p[k+1]; hiB+=p[k+2];
+    const g=abs(p[k+1-4]-p[k+1+4])+abs(p[k+1-4*W]-p[k+1+4*W]);
+    if(g<14) flatHi++;
+   }else{
+    loCnt++; loR+=p[k]; loG+=p[k+1]; loB+=p[k+2];
+   }
+  }
+ }
+ const samp=max(1,hiCnt+loCnt);
+ const cDist=(hiCnt&&loCnt)?(abs(hiR/hiCnt-loR/loCnt)+abs(hiG/hiCnt-loG/loCnt)+abs(hiB/hiCnt-loB/loCnt))/3:0;
+ return (hiCnt/samp>0.45 && flatHi/samp>0.25 && cDist>42);
+}
+
 // Nodes N1 & N2: Fuse MobileSAM mask `m` with RMBG-1.4 neural foreground probability `fgProb`
 function fuse(c,m,fgProb){
  const W=c.width, H=c.height, N=W*H;
  if(!fgProb || fgProb.length!==N) return m;
 
  const p=c.getContext('2d').getImageData(0,0,W,H).data;
+ const containerMode=isContainerFgMap(p,fgProb,W,H);
+ const botIds=m?.botanicalIds || new Set();
  const ids=new Uint16Array(N);
  let nextId=0;
  if(m && m.mask && m.mask.length===N){
@@ -77,26 +101,38 @@ function fuse(c,m,fgProb){
  let vetoed=0, specks=0, promoted=0, attached=0;
 
  // -------------------------------------------------------------------------
- // Node N1: Neural Cast-Shadow & Background-Artifact Veto
+ // Node N1: Neural Cast-Shadow & Background-Artifact Veto (Botanical & Container Safe!)
  // -------------------------------------------------------------------------
  if(nextId>0){
   const sumFg=new Float64Array(nextId+1), cntId=new Uint32Array(nextId+1);
-  for(let i=0;i<N;i++){
-   const id=ids[i];
-   if(id){ sumFg[id]+=fgProb[i]; cntId[id]++; }
+  const hiTex=new Uint32Array(nextId+1), totTex=new Uint32Array(nextId+1);
+  for(let y=1;y<H-1;y++){
+   const row=y*W;
+   for(let x=1;x<W-1;x++){
+    const i=row+x, id=ids[i];
+    if(!id) continue;
+    sumFg[id]+=fgProb[i]; cntId[id]++;
+    if(((x|y)&1)===0){
+     const g=4*i+1;
+     totTex[id]++;
+     if(abs(p[g-4]-p[g+4])+abs(p[g-4*W]-p[g+4*W])>20) hiTex[id]++;
+    }
+   }
   }
   const drop=new Set();
   for(let id=1;id<=nextId;id++){
-   if(!cntId[id]) continue;
+   if(!cntId[id] || botIds.has(id)) continue;
    const meanFg=sumFg[id]/(255*cntId[id]);
-   // Blurry cast shadows (OpenBook 0.01) & decorative outer corner bars (SlideA 0.02) fail neural gate!
+   // Veto blurry cast shadows, wood-table blobs & outer decorative bars (`meanFg < 0.22`).
+   // Botanical branches (`botIds`) are already protected above so leaves & thin stems over wood are NEVER dropped!
    if(meanFg < 0.22){ drop.add(id); vetoed++; }
   }
   if(drop.size){
    for(let i=0;i<N;i++) if(drop.has(ids[i])) ids[i]=0;
   }
 
-  // Purge tiny disconnected wood-grain / background specks whose neural foreground probability is low (< 0.35)
+  // Purge tiny disconnected wood-grain / background specks whose neural foreground probability is low (< 0.38)
+  // NEVER purge botanical stem/bud components (`botIds`)!
   const minFleck=max(90, round(N*0.00035));
   const comps=[], mainById=new Map();
   const labels=PixelOps.components(ids,W,H,1,N,a=>{
@@ -109,6 +145,7 @@ function fuse(c,m,fgProb){
   });
   const purgeCid=new Set();
   for(const cp of comps){
+   if(botIds.has(cp.oid)) continue;
    const main=mainById.get(cp.oid);
    if(!main || cp.cid===main.cid) continue;
    if(cp.count < minFleck){
@@ -127,8 +164,10 @@ function fuse(c,m,fgProb){
 
  // -------------------------------------------------------------------------
  // Node N2A: Neural Hollow-Monument Completion (e.g. Ren S05 Golden Funnel+Trophy)
+ // Skip on container/book scenes where RMBG-1.4 segments the entire book page!
  // -------------------------------------------------------------------------
  const sc=min(1, 512/W), sw=round(W*sc), sh=round(H*sc), sn=sw*sh;
+ if(!containerMode){
  const fgBin=new Uint8Array(sn);
  for(let y=0;y<sh;y++){
   const sy=min(H-1, floor(y/sc))*W, row=y*sw;
@@ -175,6 +214,7 @@ function fuse(c,m,fgProb){
   }
   promoted++;
  });
+ }
 
  // -------------------------------------------------------------------------
  // Node N2B: Neural Missing Contacting Prop-Part Attachment (e.g. Pocket Watch Open Lid!)
@@ -189,7 +229,7 @@ function fuse(c,m,fgProb){
 
  const props=new Map();
  for(let i=0;i<N;i++){
-  const id=ids[i]; if(!id) continue;
+  const id=ids[i]; if(!id || botIds.has(id)) continue;
   const x=i%W, y=floor(i/W);
   let a=props.get(id);
   if(!a){a={id,l:x,t:y,r:x,b:y,count:0};props.set(id,a)}

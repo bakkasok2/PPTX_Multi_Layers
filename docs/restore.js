@@ -56,18 +56,43 @@
           if(y>=0){hole[y*w+x]=total>0;if(!total)valid++}
         }
       }
-      // [v11.1 Node H0] Neural Background-Clean Healing:
-      // Exclude bright neural foreground rims/frames (`fgProb >= 95`) from healing donor pixels
-      // so removed objects heal from true background color (e.g. pure dark emerald) instead of smearing gold rims!
+      // [v11.2 Node H0-Safe] Container-Aware Neural Background-Clean Healing:
+      // Detect when RMBG-1.4 classifies a giant flat container/book-page as foreground (`isContainerFg`):
+      // if so, NEVER exclude `fgProb >= 95` (otherwise holes on white paper would heal from brown wood!).
+      // Only exclude bright neural foreground rims when `fgProb` truly isolates foreground objects (e.g. dark emerald slides).
       let healMask=valid>n*.1?hole:Uint8Array.from(ids,Boolean);
       if(fgProb&&fgProb.length===n){
-        const nh=new Uint8Array(n);
-        let cleanBg=0;
-        for(let i=0;i<n;i++){
-          if(healMask[i]||fgProb[i]>=95)nh[i]=1;
-          else cleanBg++;
+        let hiCnt=0, loCnt=0, flatHi=0;
+        let hiR=0, hiG=0, hiB=0, loR=0, loG=0, loB=0;
+        for(let y=1;y<h-1;y+=2){
+          const row=y*w;
+          for(let x=1;x<w-1;x+=2){
+            const i=row+x, k=4*i;
+            if(fgProb[i]>=95){
+              hiCnt++; hiR+=src[k]; hiG+=src[k+1]; hiB+=src[k+2];
+              const g=abs(src[k+1-4]-src[k+1+4])+abs(src[k+1-4*w]-src[k+1+4*w]);
+              if(g<14)flatHi++;
+            }else{
+              loCnt++; loR+=src[k]; loG+=src[k+1]; loB+=src[k+2];
+            }
+          }
         }
-        if(cleanBg>n*.12)healMask=nh;
+        const samp=max(1,hiCnt+loCnt);
+        const hiFrac=hiCnt/samp, flatFrac=flatHi/samp;
+        let cDist=0;
+        if(hiCnt&&loCnt){
+          cDist=(abs(hiR/hiCnt-loR/loCnt)+abs(hiG/hiCnt-loG/loCnt)+abs(hiB/hiCnt-loB/loCnt))/3;
+        }
+        const isContainerFg=(hiFrac>0.45 && flatFrac>0.25 && cDist>42);
+        if(!isContainerFg){
+          const nh=new Uint8Array(n);
+          let cleanBg=0;
+          for(let i=0;i<n;i++){
+            if(healMask[i]||fgProb[i]>=95)nh[i]=1;
+            else cleanBg++;
+          }
+          if(cleanBg>n*.12)healMask=nh;
+        }
       }
       replacement=ops.heal(src,healMask,w,h);
     }

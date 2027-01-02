@@ -65,7 +65,8 @@ function proposals(c,cells){
   }
   if(pt&&count>5&&best>4)probes.push({points:[pt],rank:best+count*.03})
  }
- // Radial gradient votes supply separate prompts for touching round objects.
+ // Radial gradient votes supply separate prompts for touching round objects,
+ // plus concentric outer-housing box prompts for large circular dials/watches (e.g. pocket watch bezels + crowns).
  const votes=new Uint16Array(n),lo=max(12,round(min(w,h)*.063)),hi=round(min(w,h)*.29);
  for(let i=w+1;i<n-w-1;i++)if(edge[i]>145){
   const j=i*4+1,dx=p[j+4]-p[j-4],dy=p[j+4*w]-p[j-4*w],len=Math.hypot(dx,dy);
@@ -92,7 +93,12 @@ function proposals(c,cells){
   if(!radius||rings.some(a=>Math.hypot(x-a.x,y-a.y)<.82*(a.radius+radius)))continue;
   const d=round(radius*1.16);
   rings.push({x,y,radius,ring:radius/k,points:[[round(x/k),round(y/k),1]],box:[max(0,round((x-d)/k)),max(0,round((y-d)/k)),min(W-1,round((x+d)/k)),min(H-1,round((y+d)/k))]});
-  if(rings.length>=8)break
+  // [v11.2 Node P0] For large bottom/edge-clipped nested circular dials (e.g. giant pocket watch), also emit an enclosing outer-housing box prompt!
+  if(radius>=min(w,h)*.125 && y+radius*2.3>h){
+   const ox=round(radius*2.35), ot=round(radius*4.1);
+   rings.push({x,y,radius:radius*2.2,ring:radius*2.2/k,points:[],box:[max(0,round((x-ox)/k)),max(0,round((y-ot)/k)),min(W-1,round((x+ox)/k)),min(H-1,round((y+ox)/k))]});
+  }
+  if(rings.length>=10)break
  }
  const whole=ObjectDetail.clusters(edge,w,h,k,W,H);
  return [...whole,...rings,...seeds.filter(s=>!whole.some(a=>a.box.every((v,i)=>abs(v-s.box[i])<W*.014))).slice(0,16),...probes.sort((a,b)=>b.rank-a.rank).slice(0,22)]

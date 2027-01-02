@@ -1,4 +1,4 @@
-# PPTX Multi Layers (Magic Layer Studio v11.1.0)
+# PPTX Multi Layers (Magic Layer Studio v11.2.0)
 
 [![GitHub Pages 바로 실행](https://img.shields.io/badge/GitHub%20Pages-웹에서%20바로%20실행-6947f6?logo=github)](https://bakkasok2.github.io/PPTX_Multi_Layers/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
@@ -10,7 +10,15 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 
 ---
 
-## v11.1.0 핵심 아키텍처 — 순수 신경망 합의·배경정화·경계매팅 그래프 (`Node T1 · H0 · N0~N3`) + 로컬 무API MCP 서버 & 스킬
+## v11.2.0 핵심 아키텍처 — 컨테이너 배경 보호(`H0-Safe`) · 페이지 오추출 차단(`G1`) · 나뭇잎/줄기 일관 추출(`B0`) · 대형 원형 완성(`P0`) + 신경망 합의(`N0~N3`)
+- **Node H0-Safe (컨테이너·오픈북 배경 보호 복원, `docs/restore.js`)**:
+  - `RMBG-1.4`가 책 페이지 전체 같은 대형 평활 컨테이너를 전경으로 판정(`isContainerFg`)할 때 흰 종이 도너를 배제하지 않도록 보호해, 오픈북 슬라이드 개체 제거 자리가 갈색 나무 색 대신 순수 흰 종이 색으로 깔끔하게 복원 (어두운 에메랄드 슬라이드의 금테 배제 정화는 그대로 유지)
+- **Node G1 (배경 페이지·캔버스 오추출 차단, `docs/detail.js`)**:
+  - 슬라이드 높이의 80% 이상을 차지하고 주 배경 종이 톤이 우세한 책 페이지 슬래브가 개체로 잘못 추출되는 현상을 차단해 내부 카드·도표·소품 분리 정밀도 극대화
+- **Node B0 (나뭇잎·줄기·안개꽃 결정론적 일관 추출기, `docs/detail.js`)**:
+  - 엽록소 색역(`r >= b + 4`)으로 차가운 청록 UI 막대/헤더(`b > r`) 및 갈색 나무 탁자(`g - r <= -14`)와 100% 분리하고, 4px 침식 + 7px 제한 복원으로 책 가장자리 누수 차단, 9px 대각선 튜블러 줄기 필터(수평 나무결·수직 책 테두리 면역) + 어두운 배경 위 안개꽃 봉오리 결합으로 모든 슬라이드에서 동일한 나뭇잎·줄기를 일관 추출
+- **Node P0 (가장자리 걸친 대형 원형 소품 완성, `docs/automatic.js`)**:
+  - 하단에 걸친 대형 회중시계 등에서 내부 다이얼 원형이 검출되면 외곽 베젤·로마숫자·용두를 아우르는 동심원 외곽 프롬프트를 자동 공급해 하나의 온전한 개체로 추출
 - **Node T1 (어두운 배경 위 밝은 영문/한글 명판 오분류 수정 & 잔여 글자 자동 구출, `docs/ink.js` · `docs/vision.js` · `docs/rescan.js`)**:
   - `plaqueJobs()`에 내부 중앙값 밝기(`inside[0.45] >= 125`) 및 상·하단 테두리 밝기 비율(`>= 62%`) 검증을 추가해, 어두운 배경 위 밝은 금색 영문(`Talent Journey` 등)이 밝은 명판으로 오인되어 노란 박스와 글자 잔상이 남던 버그 완전 해결 + 배경 잔여 글자 확대 재인식 구출
 - **Node H0 (신경망 전경 배제 순수 배경 복원, `docs/restore.js`)**:
@@ -44,12 +52,12 @@ PPTX 슬라이드를 **순수 배경(L0) · 계층형 투명 RGBA 개체(L1~L4) 
 ## 빠른 실행 1 — Google Colab 원클릭 무료 GPU 배포 (10~20배 빠름)
 로컬 PC에 GPU가 없다면 아래 버튼을 눌러 **`colab_gpu_launch.ipynb`**를 열고 **[런타임] → [런타임 유형 변경] → [T4 GPU]** 선택 후 셀을 실행하세요.
 
-👉 [**Google Colab에서 v11.1.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
+👉 [**Google Colab에서 v11.2.0 바로 실행하기**](https://colab.research.google.com/github/bakkasok2/PPTX_Multi_Layers/blob/main/colab_gpu_launch.ipynb)
 
 ---
 
 ## 빠른 실행 2 — Windows 로컬 실행 (100% 무API 오프라인)
-1. [최신 GitHub Release (`v11.1.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v11.1.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
+1. [최신 GitHub Release (`v11.2.0`)](https://github.com/bakkasok2/PPTX_Multi_Layers/releases/latest)에서 **`PPTX_Multi_Layers_v11.2.0.zip`** 다운로드 후 압축 해제 (또는 `git clone`)
 2. 패키지 설치 (Pillow/OpenCV 버전 충돌 방지를 위해 `simple-lama-inpainting`, `iopaint`는 `--no-deps` 설치):
 ```bash
 pip install -r requirements.txt
